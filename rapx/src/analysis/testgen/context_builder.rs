@@ -25,6 +25,7 @@ pub fn is_ty_moved_on_call<'tcx>(ty: Ty<'tcx>, tcx: TyCtxt<'tcx>) -> bool {
 }
 
 pub fn is_ty_impl_debug<'tcx>(infcx: &InferCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
+    let ty = infcx.tcx.erase_and_anonymize_regions(ty);
     let Some(debug_def_id) = infcx.tcx.get_diagnostic_item(rustc_span::sym::Debug) else {
         return false;
     };

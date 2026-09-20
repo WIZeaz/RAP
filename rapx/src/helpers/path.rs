@@ -159,26 +159,25 @@ impl<'tcx> PathResolver<'tcx> {
             TyKind::Slice(inner_ty) => {
                 format!("[{}]", self.ty_str(*inner_ty))
             }
-            TyKind::Alias(is_rigid, alias_ty) => {
-                let ty = alias_ty.to_ty(self.tcx, *is_rigid);
-                todo!("help me fix this function");
-                // match alias_ty.kind {
-                //     ty::AliasTyKind::Projection { def_id } => {
-                //         self.path_str_with_args(def_id, alias_ty.args)
-                //     }
-                //     ty::AliasTyKind::Opaque => {
-                //         let ty_str = alias_ty.to_string();
-                //         rap_warn!(
-                //             "encounter opaque type {}, type string might be private",
-                //             alias_ty
-                //         );
-                //         ty_str
-                //     }
-                //     _ => {
-                //         panic!("unexpected alias kind: {:?} for ty: {:?}", kind, alias_ty);
-                //     }
-                // }
-            }
+            TyKind::Alias(is_rigid, alias_ty) => match alias_ty.kind {
+                ty::AliasTyKind::Projection { def_id } => {
+                    self.path_str_with_args(def_id, alias_ty.args)
+                }
+                ty::AliasTyKind::Opaque { .. } => {
+                    let ty_str = alias_ty.to_ty(self.tcx, *is_rigid).to_string();
+                    rap_warn!(
+                        "encounter opaque type {}, type string might be private",
+                        ty_str
+                    );
+                    ty_str
+                }
+                kind => {
+                    panic!(
+                        "unexpected alias kind: {:?} for alias_ty: {:?}",
+                        kind, alias_ty
+                    );
+                }
+            },
             _ => ty.to_string(),
         }
     }
