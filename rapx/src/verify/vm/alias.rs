@@ -9,7 +9,8 @@ use super::alias_hazard::{self, AliasProducer, HazardKind};
 use crate::analysis::alias::collect_local_origins;
 use crate::helpers::mir_scan::Checkpoint;
 use crate::verify::api_classify;
-use crate::verify::{contract::Property, def_use::PlaceKey};
+use crate::verify::contract::{Property, PropertyKind};
+use crate::verify::def_use::PlaceKey;
 use rustc_hir::def_id::DefId;
 use rustc_middle::mir::{Local, Operand, ProjectionElem, Rvalue, StatementKind};
 
@@ -28,8 +29,10 @@ pub(crate) struct VmOrigin {
 pub(crate) enum VmOriginKind {
     MutRef,
     SharedRef,
-    RawMutPtr,
-    RawConstPtr,
+    /// A raw pointer (`*const T` / `*mut T`). The const/mut distinction is
+    /// compile-time-only (the casts are safe in both directions), so both are
+    /// treated as one origin kind for alias analysis.
+    RawPtr,
     Owned(DefId),
     Unknown,
 }
@@ -82,25 +85,27 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
                 kind,
             };
 
-            // Prefer parameter locals and owned origins (Box/Vec)
-            let is_param = local.as_usize() <= self.body.arg_count;
+            // Prefer parameter locals and owned origins (Box/Vec), then the
+            // lower local index.
+            let is_param = local.as_usize() >= 1 && local.as_usize() <= self.body.arg_count;
             let is_owned = candidate.is_owned();
 
             match &best {
                 None => best = Some(candidate),
                 Some(existing) => {
-                    let ex_is_param = existing.local.as_usize() <= self.body.arg_count;
+                    let ex_is_param =
+                        existing.local.as_usize() >= 1
+                            && existing.local.as_usize() <= self.body.arg_count;
                     let ex_is_owned = existing.is_owned();
-                    // Parameters preferred over non-params
-                    if is_param && !ex_is_param {
+                    let rank = |p: bool, o: bool| if p { 0 } else if o { 1 } else { 2 };
+                    let cand_rank = rank(is_param, is_owned);
+                    let ex_rank = rank(ex_is_param, ex_is_owned);
+                    if cand_rank < ex_rank {
                         best = Some(candidate);
-                    } else if is_owned && !ex_is_owned {
+                    } else if cand_rank == ex_rank
+                        && local.as_usize() < existing.local.as_usize()
+                    {
                         best = Some(candidate);
-                    } else if is_param == ex_is_param && is_owned == ex_is_owned {
-                        // If equal priority, prefer the one with lower local index
-                        if local.as_usize() < existing.local.as_usize() {
-                            best = Some(candidate);
-                        }
                     }
                 }
             }
@@ -119,10 +124,7 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
             rustc_middle::ty::TyKind::Ref(_, _, rustc_middle::ty::Mutability::Not) => {
                 VmOriginKind::SharedRef
             }
-            rustc_middle::ty::TyKind::RawPtr(_, rustc_middle::ty::Mutability::Mut) => {
-                VmOriginKind::RawMutPtr
-            }
-            rustc_middle::ty::TyKind::RawPtr(..) => VmOriginKind::RawConstPtr,
+            rustc_middle::ty::TyKind::RawPtr(..) => VmOriginKind::RawPtr,
             rustc_middle::ty::TyKind::Adt(adt_def, _) => VmOriginKind::Owned(adt_def.did()),
             _ => VmOriginKind::Unknown,
         }
@@ -136,6 +138,26 @@ pub(crate) enum VmAliasResult {
     Proved,
     Failed(String),
     Unknown,
+}
+
+/// Whether a contract property tree contains an `Alias` atom (used to detect a
+/// caller-declared `Alias`/`Ptr2Ref` precondition).
+fn property_contains_alias(property: &Property<'_>) -> bool {
+    match property {
+        Property::Atom(a) => a.kind == PropertyKind::Alias,
+        Property::And(and) => and.conjuncts.iter().any(|p| property_contains_alias(p)),
+        Property::Or(or) => or.disjuncts.iter().any(|p| property_contains_alias(p)),
+    }
+}
+
+/// Whether the caller declares an `Alias` assumption in its `#[rapx::requires]`
+/// (directly or via a compound like `Ptr2Ref`). Such a function relies on its
+/// caller-guaranteed precondition rather than on field encapsulation, so the
+/// field-encapsulation escape check must not fire on it.
+fn fn_has_alias_requires(tcx: rustc_middle::ty::TyCtxt<'_>, def_id: DefId) -> bool {
+    crate::verify::target::get_contract_from_annotation(tcx, def_id)
+        .iter()
+        .any(property_contains_alias)
 }
 
 /// Run the full alias hazard check for the VM backend.
@@ -155,22 +177,143 @@ pub(crate) fn check_alias_vm<'ctx, 'tcx>(
             };
             let origin_val = vm_state.value_of_operand(origin_arg);
             if let Some(origin) = vm_state.resolve_origin(&origin_val) {
-                if origin.is_mut_ref() || origin.is_shared_ref() {
+                if origin.is_mut_ref() {
+                    // A mut view produced through a raw field of a reference
+                    // parameter (`(*self).next`). When it escapes, trace to the
+                    // root parameter and reject a shared-reference origin.
+                    let dest_escapes = alias_hazard::destination_flows_to_return(
+                        vm_state.tcx,
+                        checkpoint.caller,
+                        checkpoint.destination,
+                    );
+                    if dest_escapes
+                        && let Some(mir_place) =
+                            crate::helpers::mir_utils::operand_mir_place(origin_arg)
+                    {
+                        let origin_map = collect_local_origins(vm_state.tcx, checkpoint.caller);
+                        let (root, fields) = alias_hazard::deep_resolve_place(
+                            mir_place.local.as_usize(),
+                            &origin_map,
+                        );
+                        if !fields.is_empty()
+                            && root >= 1
+                            && root <= vm_state.body.arg_count
+                        {
+                            let root_ty = vm_state.body.local_decls
+                                [rustc_middle::mir::Local::from_usize(root)]
+                                .ty;
+                            if let rustc_middle::ty::TyKind::Ref(
+                                _,
+                                _,
+                                rustc_middle::ty::Mutability::Not,
+                            ) = root_ty.kind()
+                                && checkpoint.is_mut_ref
+                            {
+                                return VmAliasResult::Failed(
+                                    "&mut deref through a shared reference writes immutable data"
+                                        .into(),
+                                );
+                            }
+                        }
+                    }
+                    return VmAliasResult::Proved;
+                }
+                if origin.is_shared_ref() {
+                    if checkpoint.is_mut_ref {
+                        return VmAliasResult::Failed(
+                            "&mut deref through a shared reference writes immutable data".into(),
+                        );
+                    }
+                    // A shared view (`&*self.next`) produced through a raw field
+                    // of a reference parameter. When the view escapes (flows to
+                    // the return place), deep-resolve to that field and apply the
+                    // same encapsulation check used by the view-producer path: a
+                    // public or safe-code-exposed raw field cannot uphold the
+                    // returned `&T`.
+                    let dest_escapes = alias_hazard::destination_flows_to_return(
+                        vm_state.tcx,
+                        checkpoint.caller,
+                        checkpoint.destination,
+                    );
+                    if dest_escapes
+                        && let Some(mir_place) =
+                            crate::helpers::mir_utils::operand_mir_place(origin_arg)
+                    {
+                        let origin_map =
+                            collect_local_origins(vm_state.tcx, checkpoint.caller);
+                        let (root, fields) =
+                            alias_hazard::deep_resolve_place(mir_place.local.as_usize(), &origin_map);
+                        if !fields.is_empty() && root >= 1 && root <= vm_state.body.arg_count {
+                            let resolved = PlaceKey::from_origin(root, fields);
+                            if let Some(sfo) =
+                                alias_hazard::self_field_origin(vm_state.tcx, checkpoint.caller, &resolved)
+                            {
+                                // A caller that already declares an `Alias`
+                                // precondition (e.g. `Ptr2Ref`) relies on its
+                                // caller rather than field encapsulation, so the
+                                // encapsulation check must not fire there.
+                                if !fn_has_alias_requires(vm_state.tcx, checkpoint.caller) {
+                                    if let Some(reason) =
+                                        alias_hazard::escaped_self_field_violation(
+                                            vm_state.tcx,
+                                            checkpoint.caller,
+                                            &sfo,
+                                        )
+                                    {
+                                        return VmAliasResult::Failed(reason);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     return VmAliasResult::Proved;
                 }
                 if origin.is_owned() {
                     return VmAliasResult::Proved;
                 }
+                // An *independent* raw-pointer *parameter* (`*const T` / `*mut T`)
+                // carries no borrow information. An `Alias`/`Ptr2Ref` precondition
+                // discharges the hazard (the caller guarantees no aliasing), and a
+                // local (non-escaping) view is safe; only an escaping view without
+                // such a precondition remains an unresolved hazard. A raw-pointer
+                // *field copy* (`_tmp = self.head`) is a temp local above
+                // `arg_count`, derived from a borrow field — it falls through to
+                // the field-type-aware check below.
+                if matches!(origin.kind, VmOriginKind::RawPtr)
+                    && origin.local.as_usize() <= vm_state.body.arg_count
+                {
+                    if fn_has_alias_requires(vm_state.tcx, checkpoint.caller) {
+                        return VmAliasResult::Proved;
+                    }
+                    if !alias_hazard::destination_flows_to_return(
+                        vm_state.tcx,
+                        checkpoint.caller,
+                        checkpoint.destination,
+                    ) {
+                        return VmAliasResult::Proved;
+                    }
+                    return VmAliasResult::Unknown;
+                }
             }
             // A raw-pointer deref in a method whose `self` is a *by-value*
             // `NonNull<T>` is safe: consuming the `NonNull` transfers exclusive
             // ownership of its pointer (e.g. `NonNull::as_uninit_mut(self)`).
+            // A *by-reference* `&NonNull<T>` / `&mut NonNull<T>` self is equally
+            // safe (`NonNull::as_ref`/`as_mut`): the reference carries the borrow
+            // (shared or exclusive) over the `NonNull`, whose pointer is the only
+            // source of the deref.
             if vm_state.body.arg_count >= 1 {
                 let self_ty = vm_state.body.local_decls[Local::from_usize(1)].ty;
-                if let rustc_middle::ty::TyKind::Adt(adt_def, _) = self_ty.kind() {
-                    if api_classify::is_std_nonnull(adt_def.did()) {
-                        return VmAliasResult::Proved;
-                    }
+                let nonnull_adt = match self_ty.kind() {
+                    rustc_middle::ty::TyKind::Adt(adt_def, _) => Some(*adt_def),
+                    rustc_middle::ty::TyKind::Ref(_, pointee, _) => match pointee.kind() {
+                        rustc_middle::ty::TyKind::Adt(adt_def, _) => Some(*adt_def),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if nonnull_adt.is_some_and(|adt| api_classify::is_std_nonnull(adt.did())) {
+                    return VmAliasResult::Proved;
                 }
             }
             // Pointer has provenance: check if it's safe.
@@ -311,17 +454,16 @@ fn check_view_alias<'ctx, 'tcx>(
         match (kind, origin.kind) {
             (HazardKind::UniqueView, VmOriginKind::MutRef) => return VmAliasResult::Proved,
             (HazardKind::SharedView, VmOriginKind::SharedRef) => return VmAliasResult::Proved,
-            // Shared view from const raw pointer is safe: can't write through *const.
-            (HazardKind::SharedView, VmOriginKind::RawConstPtr) => return VmAliasResult::Proved,
-            (HazardKind::UniqueView, VmOriginKind::RawConstPtr) => {
+            (HazardKind::UniqueView, VmOriginKind::SharedRef) => {
+                // `&T` → `&mut T` violates shared-XOR-mutable regardless of
+                // field encapsulation: the caller can re-enter the method and
+                // obtain a second `&mut` to the same data.
                 return VmAliasResult::Failed(
-                    "const raw pointer cannot safely create a unique mutable view".into(),
+                    "shared reference cannot produce a unique mutable view".into(),
                 );
             }
-            (HazardKind::UniqueView, VmOriginKind::SharedRef) => {
-                // Shared-ref + unique view is only safe when backed by a private
-                // struct field — defer to the struct field / escape analysis below.
-            }
+            // Raw-pointer origins (*const / *mut, compile-time-equivalent)
+            // defer: the local hazard scan / escape / field analysis decides.
             _ => {}
         }
         if origin.is_owned() {
@@ -409,6 +551,13 @@ fn check_view_alias<'ctx, 'tcx>(
             if let Some(reason) = alias_hazard::escaped_self_field_violation(tcx, caller, &sfo) {
                 return VmAliasResult::Failed(reason);
             }
+            if kind == HazardKind::UniqueView {
+                // A `&mut` escaping through a private raw field is still unsound:
+                // the caller can re-enter the method and obtain a second `&mut`.
+                return VmAliasResult::Failed(
+                    "unique view escapes through a private raw field".into(),
+                );
+            }
             return VmAliasResult::Proved;
         }
         let any_field = alias_hazard::any_struct_field_origin(tcx, caller, &resolved_origin)
@@ -416,6 +565,11 @@ fn check_view_alias<'ctx, 'tcx>(
         if let Some(sfo) = any_field {
             if let Some(reason) = alias_hazard::escaped_self_field_violation(tcx, caller, &sfo) {
                 return VmAliasResult::Failed(reason);
+            }
+            if kind == HazardKind::UniqueView {
+                return VmAliasResult::Failed(
+                    "unique view escapes through a private raw field".into(),
+                );
             }
             return VmAliasResult::Proved;
         }
@@ -456,14 +610,9 @@ fn check_view_alias<'ctx, 'tcx>(
                 return VmAliasResult::Proved;
             }
         }
-        // For &self/&mut self methods, the borrow prevents concurrent access
-        // so a local-only view is safe even when we can't identify the field.
         let body = tcx.optimized_mir(caller);
         if body.arg_count >= 1 {
             let self_ty = body.local_decls[Local::from_usize(1)].ty;
-            if matches!(self_ty.kind(), rustc_middle::ty::TyKind::Ref(..)) {
-                return VmAliasResult::Proved;
-            }
             // A `NonNull<T>` consumed by value (e.g. `NonNull::as_uninit_mut(self)`)
             // transfers exclusive ownership of its pointer, so producing a unique
             // view is safe even though the receiver is not a `&mut self`.

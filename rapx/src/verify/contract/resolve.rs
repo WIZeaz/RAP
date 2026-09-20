@@ -59,6 +59,16 @@ pub(crate) fn parse_contract_expr<'tcx>(
     if let Some(value) = parse_expr_into_number(expr) {
         return ContractExpr::new_value(value);
     }
+    // A `const` item (e.g. `CAPACITY` in `ValidNum(len <= CAPACITY)`).
+    if let Expr::Path(expr_path) = expr
+        && let Some(ident) = expr_path.path.get_ident()
+        && let Some(value) = crate::helpers::mir_utils::resolve_const_item_value(
+            tcx,
+            &ident.to_string(),
+        )
+    {
+        return ContractExpr::Const(value);
+    }
     rap_debug!(
         "Numeric expression in {:?} could not be resolved: {:?}",
         sp,
@@ -321,12 +331,21 @@ fn parse_interval_predicates<'tcx>(
                 tcx, def_id, value, lower, true, upper, true,
             ))
         }
-        Expr::Lit(expr_lit) => {
-            let Lit::Str(range_lit) = &expr_lit.lit else {
-                return None;
-            };
-            parse_string_interval(tcx, def_id, value, &range_lit.value())
-        }
+        Expr::Lit(expr_lit) => match &expr_lit.lit {
+            Lit::Str(range_lit) => {
+                parse_string_interval(tcx, def_id, value, &range_lit.value())
+            }
+            Lit::Int(int_lit) => {
+                // A bare integer `ValidNum(v, n)` is shorthand for the singleton
+                // interval `[n, n]`, i.e. `v == n`.
+                let n = int_lit.base10_parse::<u64>().ok()?;
+                let n_expr = syn::parse_str::<Expr>(&n.to_string()).ok()?;
+                Some(build_interval_predicates(
+                    tcx, def_id, value, &n_expr, true, &n_expr, true,
+                ))
+            }
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -338,7 +357,7 @@ fn parse_string_interval<'tcx>(
     raw_range: &str,
 ) -> Option<Vec<NumericPredicate<'tcx>>> {
     let trimmed = raw_range.trim();
-    if trimmed.len() < 5 {
+    if trimmed.len() < 3 {
         return None;
     }
 
@@ -352,18 +371,37 @@ fn parse_string_interval<'tcx>(
 
     let body = &trimmed[1..trimmed.len() - 1];
     let (lower_raw, upper_raw) = body.split_once(',')?;
-    let lower = syn::parse_str::<Expr>(lower_raw.trim()).ok()?;
-    let upper = syn::parse_str::<Expr>(upper_raw.trim()).ok()?;
+    let lower_raw = lower_raw.trim();
+    let upper_raw = upper_raw.trim();
 
-    Some(build_interval_predicates(
-        tcx,
-        def_id,
-        value,
-        &lower,
-        lower_inclusive,
-        &upper,
-        upper_inclusive,
-    ))
+    // An unbounded side is written as an empty bound, e.g. `[1,)` (no upper
+    // bound) or `(,5]` (no lower bound). Reject an entirely empty interval.
+    if lower_raw.is_empty() && upper_raw.is_empty() {
+        return None;
+    }
+
+    let value_expr = expr_to_pest(tcx, def_id, value);
+    let mut predicates = Vec::with_capacity(2);
+
+    if !lower_raw.is_empty() {
+        let lower = syn::parse_str::<Expr>(lower_raw).ok()?;
+        predicates.push(NumericPredicate::new(
+            expr_to_pest(tcx, def_id, &lower),
+            if lower_inclusive { RelOp::Le } else { RelOp::Lt },
+            value_expr.clone(),
+        ));
+    }
+
+    if !upper_raw.is_empty() {
+        let upper = syn::parse_str::<Expr>(upper_raw).ok()?;
+        predicates.push(NumericPredicate::new(
+            value_expr,
+            if upper_inclusive { RelOp::Le } else { RelOp::Lt },
+            expr_to_pest(tcx, def_id, &upper),
+        ));
+    }
+
+    Some(predicates)
 }
 
 fn build_interval_predicates<'tcx>(

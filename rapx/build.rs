@@ -3,6 +3,7 @@ use std::process::Command;
 fn main() {
     let (_major, minor, _patch) = detect_rustc_version();
 
+    emit_check_cfg("rapx_ge_95");
     emit_check_cfg("rapx_ge_99");
     emit_check_cfg("rapx_ge_100");
     emit_check_cfg("rapx_has_public_adts");
@@ -15,7 +16,11 @@ fn main() {
     emit_check_cfg("rapx_has_fnptr_asptr");
     emit_check_cfg("rapx_has_maybe_dangling_lang_item");
     emit_check_cfg("rapx_rvalue_has_nullary_op");
+    emit_check_cfg("rapx_constkind_alias");
+    emit_check_cfg("rapx_alias_const_inherent_self");
+    emit_check_cfg("rapx_has_deeply_resolve_ignoring_regions");
 
+    emit_cfg("rapx_ge_95", minor >= 95);
     emit_cfg("rapx_ge_99", minor >= 99);
     emit_cfg("rapx_ge_100", minor >= 100);
     emit_cfg(
@@ -66,6 +71,33 @@ fn main() {
         rustc_src_contains_path(
             "compiler/rustc_middle/src/mir/syntax.rs",
             "NullaryOp(NullOp)",
+        ),
+    );
+    // `ty::ConstKind` renamed its unevaluated-const variant from `Unevaluated`
+    // to `Alias` (with `IsRigid` + `AliasConst`) around 2026-07.
+    emit_cfg(
+        "rapx_constkind_alias",
+        rustc_src_contains_path(
+            "compiler/rustc_type_ir/src/const_kind.rs",
+            "Alias(ty::IsRigid",
+        ),
+    );
+    // `AliasConstKind::Inherent` split into `InherentSelf` + `InherentImpl` and
+    // `opt_def_id` was dropped (extract the def_id by matching) around 2026-09.
+    emit_cfg(
+        "rapx_alias_const_inherent_self",
+        rustc_src_contains_path(
+            "compiler/rustc_type_ir/src/const_kind.rs",
+            "InherentSelf",
+        ),
+    );
+    // `InferCtxt::resolve_vars_if_possible` was renamed to
+    // `deeply_resolve_ignoring_regions` in nightly 2026-09-11.
+    emit_cfg(
+        "rapx_has_deeply_resolve_ignoring_regions",
+        rustc_src_contains_path(
+            "compiler/rustc_infer/src/infer/mod.rs",
+            "deeply_resolve_ignoring_regions",
         ),
     );
 }

@@ -96,7 +96,7 @@
     {
       "tag": "Layout",
       "args": [
-        "self",
+        "ptr",
         "old_layout"
       ]
     },
@@ -119,7 +119,7 @@
     {
       "tag": "Layout",
       "args": [
-        "self",
+        "ptr",
         "old_layout"
       ]
     },
@@ -142,7 +142,7 @@
     {
       "tag": "Layout",
       "args": [
-        "self",
+        "ptr",
         "old_layout"
       ]
     },
@@ -165,7 +165,7 @@
     {
       "tag": "Layout",
       "args": [
-        "self",
+        "ptr",
         "layout"
       ]
     }
@@ -1225,7 +1225,7 @@
       ]
     },
     {
-      "tag": "Ptr2Ref",
+      "tag": "Ptr2RefUninit",
       "args": [
         "self",
         "T"
@@ -1240,7 +1240,7 @@
       ]
     },
     {
-      "tag": "Ptr2Ref",
+      "tag": "Ptr2RefUninit",
       "args": [
         "self",
         "T"
@@ -2041,7 +2041,7 @@
       ]
     },
     {
-      "tag": "Ptr2Ref",
+      "tag": "Ptr2RefUninit",
       "args": [
         "self",
         "T"
@@ -2541,7 +2541,7 @@
       ]
     },
     {
-      "tag": "Ptr2Ref",
+      "tag": "Ptr2RefUninit",
       "args": [
         "self",
         "T"
@@ -2584,7 +2584,7 @@
       ]
     },
     {
-      "tag": "Ptr2Ref",
+      "tag": "Ptr2RefUninit",
       "args": [
         "self",
         "T"
@@ -3544,15 +3544,6 @@
         "y",
         "T"
       ]
-    },
-    {
-      "tag": "NonOverlap",
-      "args": [
-        "x",
-        "y",
-        "T",
-        "1"
-      ]
     }
   ],
   "core::ptr::swap_nonoverlapping": [
@@ -3907,7 +3898,7 @@
       "args": [
         "mid",
         "T",
-        "1"
+        "right"
       ]
     }
   ],
@@ -4691,14 +4682,6 @@
   ],
   "alloc::vec::set_len": [
     {
-      "tag": "InBound",
-      "args": [
-        "self",
-        "T",
-        "new_len"
-      ]
-    },
-    {
       "tag": "ValidNum",
       "args": [
         "new_len <= self.capacity()"
@@ -5371,16 +5354,7 @@
       ]
     }
   ],
-  "alloc::string::as_mut_vec": [
-    {
-      "tag": "ValidString",
-      "args": [
-        "self",
-        "u8",
-        "len(self)"
-      ]
-    }
-  ],
+  "alloc::string::as_mut_vec": [],
   "alloc::sync::get_mut_unchecked": [
     {
       "tag": "Typed",
@@ -6404,6 +6378,29 @@
       "args": [
         "[T; N]",
         "T"
+      ]
+    }
+  ],
+  "alloc::raw_vec::from_nonnull_in": [
+    {
+      "tag": "Allocated",
+      "args": [
+        "ptr",
+        "T",
+        "capacity"
+      ]
+    },
+    {
+      "tag": "Align",
+      "args": [
+        "ptr",
+        "T"
+      ]
+    },
+    {
+      "tag": "ValidNum",
+      "args": [
+        "size_of(T) * capacity <= isize::MAX"
       ]
     }
   ]

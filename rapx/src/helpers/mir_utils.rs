@@ -34,6 +34,11 @@ use super::def_use::PlaceKey;
 pub(crate) fn pointee_ty<'tcx>(ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
     match ty.kind() {
         TyKind::RawPtr(ty, _) | TyKind::Ref(_, ty, _) => Some(*ty),
+        // `NonNull<T>` is a raw-pointer wrapper; unwrap it so pointer-arith
+        // effects (`NonNull::add`/`sub`/`offset`) keep their provenance.
+        TyKind::Adt(adt, args) if crate::def_id::nonnull_types().contains(&adt.did()) => {
+            args.types().next()
+        }
         _ => None,
     }
 }
@@ -142,6 +147,13 @@ pub(crate) fn is_post_inc_start(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
     name.as_str() == "post_inc_start"
 }
 
+/// Whether `def_id` is `pre_dec_end` (the end-decrementing sibling of
+/// `post_inc_start`).
+pub(crate) fn is_pre_dec_end(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
+    let name = tcx.item_name(def_id);
+    name.as_str() == "pre_dec_end"
+}
+
 /// Whether `def_id` is one of `post_inc_start` / `pre_dec_end`.
 pub(crate) fn is_iter_ptr_adj(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
     let name = tcx.item_name(def_id);
@@ -213,6 +225,17 @@ pub fn collect_return_block_indices(tcx: TyCtxt<'_>, def_id: DefId) -> Vec<Basic
         }
     }
     blocks
+}
+
+/// Whether `block` ends in a `Return` terminator (a normal exit point).
+pub fn is_return_block(tcx: TyCtxt<'_>, def_id: DefId, block: BasicBlock) -> bool {
+    if !tcx.is_mir_available(def_id) {
+        return false;
+    }
+    let body = tcx.optimized_mir(def_id);
+    body.basic_blocks
+        .get(block)
+        .is_some_and(|data| matches!(data.terminator().kind, TerminatorKind::Return))
 }
 
 /// Return the callee argument index represented by a MIR local.
@@ -494,7 +517,7 @@ pub fn rvalue_any_place_matching<'tcx>(
         Rvalue::Aggregate(_, operands) => operands.iter().any(|operand| match operand {
             Operand::Copy(place) | Operand::Move(place) => pred(place),
             Operand::Constant(_) => false,
-            #[cfg(rapx_ge_99)]
+            #[cfg(rapx_ge_95)]
             Operand::RuntimeChecks(_) => false,
         }),
         _ => rvalue_source_place(rvalue).map_or(false, |place| pred(place)),
@@ -510,6 +533,39 @@ pub fn trace_place_root(origins: &LocalOriginMap, place: &PlaceKey) -> Option<(u
     };
     let (root_local, root_fields) = deep_resolve_place(local.as_usize(), origins);
     Some((root_local, root_fields))
+}
+
+/// Resolve a `const` item (e.g. `const CAPACITY: usize = 2 * B - 1`) by name in
+/// the local crate to its evaluated unsigned-integer value, for use in the
+/// contract DSL (`ValidNum(len <= CAPACITY)`).
+pub(crate) fn resolve_const_item_value<'tcx>(tcx: TyCtxt<'tcx>, name: &str) -> Option<u128> {
+    for item_id in tcx.hir_crate_items(()).free_items() {
+        let def_id = item_id.owner_id.to_def_id();
+        let Some(item_name) = tcx.opt_item_name(def_id) else {
+            continue;
+        };
+        if item_name.as_str() != name {
+            continue;
+        }
+        if !matches!(tcx.def_kind(def_id), rustc_hir::def::DefKind::Const { .. }) {
+            continue;
+        }
+        let instance = rustc_middle::ty::Instance::mono(tcx, def_id);
+        let cid = rustc_middle::mir::interpret::GlobalId {
+            instance,
+            promoted: None,
+        };
+        let Ok(val) =
+            tcx.const_eval_global_id(TypingEnv::fully_monomorphized(), cid, DUMMY_SP)
+        else {
+            continue;
+        };
+        let Some(scalar) = val.try_to_scalar_int() else {
+            continue;
+        };
+        return Some(scalar.to_bits(scalar.size()) as u128);
+    }
+    None
 }
 
 /// Extract raw bytes from a `ConstValue`, following reference indirection.
@@ -712,7 +768,25 @@ pub fn destination_stride<'tcx>(
 ) -> Option<u64> {
     let d = dest?;
     let pointee = pointee_ty(tcx.optimized_mir(caller).local_decls[d].ty)?;
-    type_layout(tcx, caller, pointee).map(|(_, s)| s)
+    let (_, s) = type_layout(tcx, caller, pointee)?;
+    // A generic pointee (`T`) has no concrete size; signal "symbolic stride" by
+    // returning None so the VM supplies the shared `sizeof_T` constant instead
+    // of collapsing it to 0 (which would drop the element offset entirely).
+    if s == 0 && ty_has_type_param(pointee) {
+        return None;
+    }
+    Some(s)
+}
+
+/// Whether `ty` mentions a (type) generic parameter anywhere in its structure,
+/// e.g. `T`, `*mut T`, `Option<T>`.
+pub(crate) fn ty_has_type_param(ty: Ty<'_>) -> bool {
+    ty.walk().any(|t| {
+        matches!(
+            t.kind(),
+            GenericArgKind::Type(inner) if matches!(inner.kind(), TyKind::Param(_))
+        )
+    })
 }
 
 pub fn pointee_alignment<'tcx>(
@@ -779,7 +853,12 @@ pub fn eval_const_scalar_int<'tcx>(
     // Resolve `T::{BITS,MAX,MIN}` associated constants of small integer types,
     // used in numeric bounds (`u32::MAX`) and shift-width masks (`u32::BITS`).
     let is_num_bound = text.contains("::BITS") || text.contains("::MAX") || text.contains("::MIN");
-    if !is_num_bound && offset_of_container(tcx, constant).is_none() {
+    // An unevaluated `const` item (e.g. `const CAPACITY: usize = 2 * B - 1`)
+    // must be const-evaluated to its scalar value, so comparisons like
+    // `idx < CAPACITY` are modeled as `idx < 11` rather than an opaque symbol.
+    let is_unevaluated =
+        matches!(*constant, rustc_middle::mir::Const::Unevaluated(..));
+    if !is_num_bound && !is_unevaluated && offset_of_container(tcx, constant).is_none() {
         return None;
     }
     let typing_env = TypingEnv::fully_monomorphized();
@@ -804,6 +883,62 @@ pub fn eval_const_scalar_int<'tcx>(
     } else {
         Some(raw)
     }
+}
+
+/// Resolve an array length const (`ty::Const`) to a concrete `u64`. Unlike
+/// `try_to_target_usize`, this also evaluates unevaluated const expressions
+/// (e.g. `[MaybeUninit<K>; CAPACITY]` where `CAPACITY = 2 * B - 1`), so the
+/// VM can allocate the array with its true element count instead of a
+/// collapsed zero-size fallback.
+pub(crate) fn eval_array_len<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    c: &rustc_middle::ty::Const<'tcx>,
+) -> Option<u64> {
+    if let Some(v) = c.try_to_target_usize(tcx) {
+        return Some(v);
+    }
+    // An unevaluated array length (`[MaybeUninit<K>; CAPACITY]` where
+    // `CAPACITY = 2 * B - 1`) is an anonymous const. Its `ConstKind`
+    // representation differs across toolchains: `Unevaluated` before the
+    // `Alias` rename (~2026-07), `Alias` afterwards.
+    #[cfg(rapx_constkind_alias)]
+    let def_id = {
+        let ConstKind::Alias(_, alias_const) = c.kind() else {
+            return None;
+        };
+        #[cfg(not(rapx_alias_const_inherent_self))]
+        let def_id = alias_const.kind.opt_def_id()?;
+        #[cfg(rapx_alias_const_inherent_self)]
+        let def_id = {
+            use rustc_middle::ty::AliasConstKind;
+            match alias_const.kind {
+                AliasConstKind::Projection { def_id } => def_id.into(),
+                AliasConstKind::InherentSelf { def_id } => def_id.into(),
+                AliasConstKind::InherentImpl { def_id } => def_id.into(),
+                AliasConstKind::Free { def_id } => def_id.into(),
+                AliasConstKind::Anon { def_id } => def_id.into(),
+            }
+        };
+        def_id
+    };
+    #[cfg(not(rapx_constkind_alias))]
+    let def_id = {
+        let ConstKind::Unevaluated(uneval) = c.kind() else {
+            return None;
+        };
+        uneval.def
+    };
+    let instance = rustc_middle::ty::Instance::mono(tcx, def_id);
+    let cid = rustc_middle::mir::interpret::GlobalId {
+        instance,
+        promoted: None,
+    };
+    if let Ok(val) = tcx.const_eval_global_id(TypingEnv::fully_monomorphized(), cid, DUMMY_SP) {
+        if let Some(scalar) = val.try_to_scalar_int() {
+            return Some(scalar.to_target_usize(tcx));
+        }
+    }
+    None
 }
 
 /// Try to extract raw bytes from a MIR constant operand that is a reference
@@ -867,7 +1002,7 @@ pub fn is_u8_array_or_slice(ty: Ty<'_>) -> bool {
 /// Whether a type transitively contains a reference.
 ///
 /// This is a shallow check: it recurses only through `Adt` generic arguments,
-/// not through tuple elements or `Adt` fields. See [`type_contains_ref_or_ptr`]
+/// not through tuple elements or `Adt` fields. See [`type_contains_raw_ptr`]
 /// for a deeper check that also matches raw pointers.
 pub fn type_contains_reference(ty: Ty<'_>) -> bool {
     match ty.kind() {
@@ -877,17 +1012,18 @@ pub fn type_contains_reference(ty: Ty<'_>) -> bool {
     }
 }
 
-/// Whether a type transitively contains a reference or raw pointer,
-/// recursing through tuple elements and `Adt` fields. Unlike
-/// [`type_contains_reference`], this also matches raw pointers.
-pub fn type_contains_ref_or_ptr<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
+/// Whether a type transitively contains a raw pointer, recursing through tuple
+/// elements and `Adt` fields. Unlike [`type_contains_reference`], this does not
+/// match references — a method returning `&*self.raw` re-borrows the pointee
+/// (safe) rather than leaking the raw pointer value itself (unsafe).
+pub fn type_contains_raw_ptr<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
     match ty.kind() {
-        TyKind::Ref(_, _, _) | TyKind::RawPtr(_, _) => true,
-        TyKind::Tuple(elems) => elems.iter().any(|t| type_contains_ref_or_ptr(tcx, t)),
+        TyKind::RawPtr(_, _) => true,
+        TyKind::Tuple(elems) => elems.iter().any(|t| type_contains_raw_ptr(tcx, t)),
         TyKind::Adt(def, args) => {
             if args.iter().any(|arg| {
                 if let Some(t) = arg.as_type() {
-                    type_contains_ref_or_ptr(tcx, t)
+                    type_contains_raw_ptr(tcx, t)
                 } else {
                     false
                 }
@@ -895,8 +1031,7 @@ pub fn type_contains_ref_or_ptr<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
                 return true;
             }
             let adt = tcx.adt_def(def.did());
-            adt.all_fields()
-                .any(|field| type_contains_ref_or_ptr(tcx, field_ty(tcx, field, args)))
+            adt.all_fields().any(|field| type_contains_raw_ptr(tcx, field_ty(tcx, field, args)))
         }
         _ => false,
     }
@@ -985,6 +1120,17 @@ pub fn min_align_of_generic_param<'tcx>(tcx: TyCtxt<'tcx>, caller: DefId, ty: Ty
         .into_iter()
         .map(|l| l.align.abi.bytes())
         .min()
+        .unwrap_or(0)
+}
+
+/// Max `align_of` over all implementors of a generic type parameter's trait
+/// bounds (0 for non-param types or a parameter without a bounded set of
+/// implementors).
+pub fn max_align_of_generic_param<'tcx>(tcx: TyCtxt<'tcx>, caller: DefId, ty: Ty<'tcx>) -> u64 {
+    generic_param_impl_layouts(tcx, caller, ty)
+        .into_iter()
+        .map(|l| l.align.abi.bytes())
+        .max()
         .unwrap_or(0)
 }
 

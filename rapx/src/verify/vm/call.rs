@@ -66,6 +66,12 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
             return;
         }
 
+        // Slice range `get`: `<[T]>::get(range)` returns `Option<&[T]>` whose
+        // `Some` payload is the sub-slice.
+        if self.try_slice_get(callee, &arg_values, args, destination) {
+            return;
+        }
+
         // Iter::len() / Iter::is_empty(): compute from struct fields.
         if self.try_iter_len_is_empty(&name, &arg_values, args, destination) {
             return;
@@ -114,6 +120,48 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
                     self.materialize_const_bytes_after_call(args, destination);
                     return;
                 }
+                if let Some(effect) =
+                    crate::verify::call_summary::interprocedural::try_ptr_field_return_effect(
+                        self.tcx, c,
+                    )
+                {
+                    self.apply_call_effect(&effect, &arg_values, &caller_arg_locals, destination);
+                    self.last_call_name = name.clone();
+                    self.last_call_callee = callee;
+                    self.materialize_const_bytes_after_call(args, destination);
+                    return;
+                }
+                if let Some(effect) =
+                    crate::verify::call_summary::interprocedural::try_branch_effect(self.tcx, c)
+                {
+                    self.apply_call_effect(&effect, &arg_values, &caller_arg_locals, destination);
+                    self.last_call_name = name.clone();
+                    self.last_call_callee = callee;
+                    self.materialize_const_bytes_after_call(args, destination);
+                    return;
+                }
+                if let Some(effect) =
+                    crate::verify::call_summary::interprocedural::try_slice_bounded_return_effect(
+                        self.tcx, c,
+                    )
+                {
+                    self.apply_call_effect(&effect, &arg_values, &caller_arg_locals, destination);
+                    self.last_call_name = name.clone();
+                    self.last_call_callee = callee;
+                    self.materialize_const_bytes_after_call(args, destination);
+                    return;
+                }
+                if let Some(effect) =
+                    crate::verify::call_summary::interprocedural::try_decode_length_return_effect(
+                        self.tcx, c,
+                    )
+                {
+                    self.apply_call_effect(&effect, &arg_values, &caller_arg_locals, destination);
+                    self.last_call_name = name.clone();
+                    self.last_call_callee = callee;
+                    self.materialize_const_bytes_after_call(args, destination);
+                    return;
+                }
                 let has_fn_sim = crate::verify::call_summary::builtin_models::lookup_effect(
                     self.tcx,
                     caller_def_id,
@@ -133,6 +181,18 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
         }
 
         let summary = call_summary::effect_summary(self.tcx, caller_def_id, func, destination);
+
+        // A `size_of::<T>()` / `align_of::<T>()` on a *generic* `T` has no
+        // concrete layout, so `eff_layout_const` produces no effect and the
+        // result would otherwise be an unrelated fresh value.  Bind it to the
+        // shared symbolic `sizeof_T` / `align_T` so it agrees with allocation
+        // sizes and pointer strides.
+        if self.try_size_align_effect(func, destination) {
+            self.last_call_name = summary.name.clone();
+            self.last_call_callee = callee;
+            self.materialize_const_bytes_after_call(args, destination);
+            return;
+        }
 
         self.last_call_name = summary.name.clone();
         self.last_call_callee = callee;
@@ -170,7 +230,6 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
                     invariants: ValueInvariants::default(),
                 },
             );
-            return;
         }
 
         self.materialize_const_bytes_after_call(args, destination);
@@ -264,7 +323,7 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
             },
             _ => (arg_values[0].ty, 1),
         };
-        let elem_align = self.align_of_ty(elem_ty).max(1);
+        let elem_align = self.align_sym(elem_ty);
         // The range argument is an aggregate whose field layout determines the
         // slice extent (start element offset and element count):
         //   RangeTo { end }        -> start = 0, len = end
@@ -316,8 +375,16 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
             _ => (zero.clone(), total_len.clone()),
         };
         let elem_size_term = Int::from_u64(self.ctx, elem_size);
-        let start_bytes = Int::mul(self.ctx, &[&start, &elem_size_term]);
-        let size_bytes = Int::mul(self.ctx, &[&len, &elem_size_term]);
+        let start_bytes = if elem_size == 1 {
+            start.clone()
+        } else {
+            Int::mul(self.ctx, &[&start, &elem_size_term])
+        };
+        let size_bytes = if elem_size == 1 {
+            len.clone()
+        } else {
+            Int::mul(self.ctx, &[&len, &elem_size_term])
+        };
         let dest_term = Int::add(self.ctx, &[&array_term, &start_bytes]);
         let (alloc_id, _) = self.allocate(size_bytes, elem_align, Some(elem_ty));
         self.alloc_mut(alloc_id).parent = Some(prov.alloc_id);
@@ -330,6 +397,136 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
                     alloc_id,
                     offset: Int::from_u64(self.ctx, 0),
                     is_field_offset: false,
+                    element_offset: None,
+                }),
+                invariants: ValueInvariants {
+                    non_null: true,
+                    aligned: true,
+                    init: true,
+                    in_bounds: true,
+                    ..Default::default()
+                },
+            },
+        );
+        true
+    }
+
+    /// Slice range `get` `<[T]>::get(range)` / `::get_mut(range)`: returns
+    /// `Option<&[T]>` whose `Some` payload is a sub-slice with the range's
+    /// extent.  Mirrors [`try_slice_index`](Self::try_slice_index), but stores
+    /// the sub-slice under field 0 (the `Some` payload) so a downstream
+    /// `slice.len()` / `memchr(x, subslice)` sees the correct element count and
+    /// provenance.
+    fn try_slice_get(
+        &mut self,
+        callee: Option<DefId>,
+        arg_values: &[VmValue<'ctx, 'tcx>],
+        args: &[Spanned<Operand<'tcx>>],
+        destination: Local,
+    ) -> bool {
+        let Some(c) = callee else {
+            return false;
+        };
+        let Some(assoc) = self.tcx.opt_associated_item(c) else {
+            return false;
+        };
+        if !matches!(assoc.name().as_str(), "get" | "get_mut") || arg_values.len() < 2 {
+            return false;
+        }
+        let dest_ty = self.body.local_decls[destination].ty;
+        let TyKind::Adt(adt, substs) = dest_ty.kind() else {
+            return false;
+        };
+        if !self.tcx.is_diagnostic_item(rustc_span::sym::Option, adt.did()) {
+            return false;
+        }
+        let payload_ty = substs.type_at(0);
+        let TyKind::Ref(_, slice_ty, _) = payload_ty.kind() else {
+            return false;
+        };
+        if !matches!(slice_ty.kind(), TyKind::Slice(_)) {
+            return false;
+        }
+        let Some(prov) = arg_values[0].provenance.clone() else {
+            return false;
+        };
+        let array_term = arg_values[0].term.clone();
+        let (elem_ty, elem_size) = match arg_values[0].ty.kind() {
+            TyKind::Ref(_, inner, _) => match inner.kind() {
+                TyKind::Array(e, _) | TyKind::Slice(e) => (*e, self.size_of_ty(*e).max(1) as u64),
+                _ => (arg_values[0].ty, 1),
+            },
+            _ => (arg_values[0].ty, 1),
+        };
+        let elem_align = self.align_sym(elem_ty);
+        let range_local = args.get(1).and_then(|a| match &a.node {
+            Operand::Copy(p) | Operand::Move(p) => Some(p.local),
+            _ => None,
+        });
+        let range_field = |idx: usize| -> Option<Int<'ctx>> {
+            range_local.and_then(|l| self.field_value(l, &[idx]).map(|v| v.term.clone()))
+        };
+        let zero = Int::from_u64(self.ctx, 0);
+        let one = Int::from_u64(self.ctx, 1);
+        let total_len = self
+            .alloc(prov.alloc_id)
+            .size
+            .clone()
+            .div(&Int::from_u64(self.ctx, elem_size));
+        let range_kind = arg_values.get(1).and_then(|v| match v.ty.kind() {
+            TyKind::Adt(adt_def, _) => Some(crate::helpers::mir_utils::range_kind(
+                self.tcx,
+                adt_def.did(),
+            )),
+            _ => None,
+        });
+        let (start, len) = match range_kind {
+            Some(crate::helpers::mir_utils::RangeKind::RangeTo) => (
+                zero.clone(),
+                range_field(0).unwrap_or_else(|| total_len.clone()),
+            ),
+            Some(crate::helpers::mir_utils::RangeKind::RangeFrom) => {
+                let s = range_field(0).unwrap_or_else(|| zero.clone());
+                (s.clone(), Int::sub(self.ctx, &[&total_len, &s]))
+            }
+            Some(crate::helpers::mir_utils::RangeKind::Range) => {
+                let s = range_field(0).unwrap_or_else(|| zero.clone());
+                let e = range_field(1).unwrap_or_else(|| total_len.clone());
+                (s.clone(), Int::sub(self.ctx, &[&e, &s]))
+            }
+            Some(crate::helpers::mir_utils::RangeKind::RangeInclusive) => {
+                let s = range_field(0).unwrap_or_else(|| zero.clone());
+                let e = range_field(1).unwrap_or_else(|| total_len.clone());
+                let l = Int::sub(self.ctx, &[&e, &s]);
+                (s.clone(), Int::add(self.ctx, &[&l, &one]))
+            }
+            _ => (zero.clone(), total_len.clone()),
+        };
+        let elem_size_term = Int::from_u64(self.ctx, elem_size);
+        let start_bytes = if elem_size == 1 {
+            start.clone()
+        } else {
+            Int::mul(self.ctx, &[&start, &elem_size_term])
+        };
+        let size_bytes = if elem_size == 1 {
+            len.clone()
+        } else {
+            Int::mul(self.ctx, &[&len, &elem_size_term])
+        };
+        let dest_term = Int::add(self.ctx, &[&array_term, &start_bytes]);
+        let (alloc_id, _) = self.allocate(size_bytes, elem_align, Some(elem_ty));
+        self.alloc_mut(alloc_id).parent = Some(prov.alloc_id);
+        self.set_field_value(
+            destination,
+            vec![0],
+            VmValue {
+                term: dest_term,
+                ty: payload_ty,
+                provenance: Some(Provenance {
+                    alloc_id,
+                    offset: Int::from_u64(self.ctx, 0),
+                    is_field_offset: false,
+                    element_offset: None,
                 }),
                 invariants: ValueInvariants {
                     non_null: true,
@@ -384,7 +581,7 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
         let dest_ty = self.body.local_decls[destination].ty;
         if name.ends_with("::len") {
             let diff = Int::sub(self.ctx, &[&ep.offset, &pp.offset]);
-            let sz = Int::from_u64(self.ctx, self.iter_elem_size(ptr));
+            let sz = self.iter_elem_size(ptr);
             let val = VmValue::new(diff.div(&sz), dest_ty);
             self.set_local(destination, val);
         } else {
@@ -465,7 +662,7 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
         _args: &[Spanned<Operand<'tcx>>],
         destination: Local,
     ) -> bool {
-        let is_next = name.contains("::next")
+        let is_next = name.ends_with("::next")
             && (name.starts_with("Iter::")
                 || name.starts_with("IterMut::")
                 || name.contains("::Iter::")
@@ -492,7 +689,7 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
         }
         let dest_ty = self.body.local_decls[destination].ty;
         // Compute is_empty from fields/tracked offset (same as is_empty()).
-        let sz = Int::from_u64(self.ctx, self.iter_elem_size(ptr));
+        let sz = self.iter_elem_size(ptr);
         let ep_offset = ep.offset.clone();
         let remaining = if let Some(off) = self.iter_ptr_offset.get(&local) {
             let base_len = ep_offset.div(&sz);
@@ -519,6 +716,7 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
                 alloc_id: pp.alloc_id,
                 offset: cur_off,
                 is_field_offset: false,
+                element_offset: None,
             }),
             invariants: ValueInvariants {
                 non_null: true,
@@ -663,6 +861,13 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
             .iter()
             .map(|v| self.find_local_by_address(&v.term))
             .collect();
+        // Whole-place reborrow referents, resolved from the *caller's* MIR
+        // before the body is switched to the callee (used to propagate the
+        // referent's struct fields into the callee for `old = self.ptr`).
+        let reborrow_referents: Vec<Option<Local>> = caller_arg_locals
+            .iter()
+            .map(|arg_opt| arg_opt.and_then(|a| self.find_whole_reborrow_referent(a)))
+            .collect();
         let saved_body = self.body;
         let saved_caller = self.caller_def_id;
         let saved_locals = std::mem::take(&mut self.locals);
@@ -696,17 +901,29 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
             let Some(caller_arg) = caller_arg_opt else {
                 continue;
             };
-            let caller_field_keys: Vec<Vec<usize>> = saved_field_values
-                .keys()
-                .filter(|(l, _)| *l == *caller_arg)
-                .map(|(_, f)| f.clone())
-                .collect();
-            for fields in caller_field_keys {
-                if let Some(fv) = saved_field_values
-                    .get(&(*caller_arg, fields.clone()))
-                    .cloned()
-                {
-                    self.set_field_value(callee_param, fields, fv);
+            // A whole-place reborrow (`_7 = &mut (*_1)`) shares the referent's
+            // struct fields; when the reborrow temp's own assignment was pruned,
+            // propagate the referent's fields so `self.ptr` resolves in the
+            // callee (Iter::next).  Excludes field reborrows.
+            let mut source_locals = vec![*caller_arg];
+            if let Some(r) = reborrow_referents.get(i).copied().flatten() {
+                if r != *caller_arg {
+                    source_locals.push(r);
+                }
+            }
+            for src in source_locals {
+                let caller_field_keys: Vec<Vec<usize>> = saved_field_values
+                    .keys()
+                    .filter(|(l, _)| *l == src)
+                    .map(|(_, f)| f.clone())
+                    .collect();
+                for fields in caller_field_keys {
+                    if let Some(fv) = saved_field_values
+                        .get(&(src, fields.clone()))
+                        .cloned()
+                    {
+                        self.set_field_value(callee_param, fields, fv);
+                    }
                 }
             }
         }
@@ -851,6 +1068,12 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
         // assigned a constant earlier in the body.
         let discr_is_const = match discr {
             rustc_middle::mir::Operand::Constant(_) => true,
+            // `ub_checks` lowers to `Operand::RuntimeChecks` on newer rustc: it
+            // is a compile-time runtime-check flag, not a semantic branch, so it
+            // can be folded to the no-check edge when inlining (mirroring
+            // `rvalue_runtime_checks_value` below).
+            #[cfg(rapx_ge_95)]
+            rustc_middle::mir::Operand::RuntimeChecks(_) => true,
             rustc_middle::mir::Operand::Copy(p) | rustc_middle::mir::Operand::Move(p) => {
                 body.basic_blocks.iter().any(|bbd| {
                     bbd.statements.iter().any(|stmt| {
@@ -1078,8 +1301,53 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
         self.set_local(dest, val);
     }
 
+    /// For a `size_of::<T>()` / `align_of::<T>()` call whose `T` is generic (no
+    /// concrete layout), bind the destination to the shared symbolic
+    /// `sizeof_T` / `align_T` so it agrees with `size_sym`/`align_sym`.  Returns
+    /// `true` when handled.  Concrete layouts are left to `eff_layout_const`.
+    fn try_size_align_effect(&mut self, func: &Operand<'tcx>, destination: Local) -> bool {
+        let Some(ty) = crate::helpers::mir_utils::fn_def_first_type_arg(func) else {
+            return false;
+        };
+        let Some(callee) = crate::helpers::mir_utils::dep_callee_def_id(func) else {
+            return false;
+        };
+        let is_size = crate::def_id::contains(
+            &[crate::def_id::mem_size_of(), crate::def_id::intrinsics_size_of()],
+            callee,
+        );
+        let is_align = crate::def_id::contains(
+            &[crate::def_id::mem_align_of(), crate::def_id::intrinsics_align_of()],
+            callee,
+        );
+        if !is_size && !is_align {
+            return false;
+        }
+        // A concrete layout is already modelled as `ReturnConst` by
+        // `eff_layout_const`; only the generic (symbolic) case needs binding here.
+        if crate::helpers::mir_utils::type_layout(self.tcx, self.caller_def_id, ty).is_some() {
+            return false;
+        }
+        let term = if is_size {
+            self.size_sym(ty)
+        } else {
+            self.align_sym(ty)
+        };
+        let dest_ty = self.body.local_decls[destination].ty;
+        self.set_local(
+            destination,
+            VmValue {
+                term,
+                ty: dest_ty,
+                provenance: None,
+                invariants: ValueInvariants::default(),
+            },
+        );
+        true
+    }
+
     /// Apply a single call effect to the VM state.
-    fn apply_call_effect(
+    pub(crate) fn apply_call_effect(
         &mut self,
         effect: &CallEffect,
         args: &[VmValue<'ctx, 'tcx>],
@@ -1091,6 +1359,54 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
                 if let Some(arg_val) = args.get(*arg) {
                     self.set_dest_as_heap_ptr(arg_val, dest);
                 }
+            }
+            CallEffect::ReturnDerefArg { arg } => {
+                // `mem::replace(dest, src)` returns `*dest`: the pointee value,
+                // not the `&mut` reference. Prefer the materialized pointee
+                // (`field_values` at the empty path, set by
+                // `propagate_field_values_to_ref` for `&mut self.field`).  When
+                // the borrow chain was dropped by the slicer (no pointee), model
+                // the returned slice as a fresh external allocation so a
+                // downstream `Allocated`/`InBound` can still match `[T]` vs `T`.
+                let dest_ty = self.body.local_decls[dest].ty;
+                let mut val = args.get(*arg).cloned().unwrap_or_else(|| VmValue {
+                    term: self.fresh_int("replaced"),
+                    ty: dest_ty,
+                    provenance: None,
+                    invariants: ValueInvariants::default(),
+                });
+                let arg_local = caller_arg_locals.get(*arg).copied().flatten();
+                let pointee = arg_local
+                    .and_then(|l| self.field_values.get(&(l, Vec::new())).cloned());
+                if let Some(p) = pointee {
+                    val = p;
+                } else if let Some(elem) = crate::helpers::mir_utils::pointee_ty(dest_ty) {
+                    let is_slice = matches!(
+                        elem.kind(),
+                        rustc_middle::ty::TyKind::Slice(_)
+                    );
+                    if is_slice {
+                        let elem_align = self.align_sym(elem);
+                        let (alloc_id, base) = self.allocate_external(
+                            Int::from_u64(self.ctx, i64::MAX as u64),
+                            elem_align,
+                            Some(elem),
+                        );
+                        val = VmValue {
+                            term: base,
+                            ty: dest_ty,
+                            provenance: Some(Provenance {
+                                alloc_id,
+                                offset: Int::from_u64(self.ctx, 0),
+                                is_field_offset: false,
+                                element_offset: None,
+                            }),
+                            invariants: ValueInvariants::default(),
+                        };
+                    }
+                }
+                val.ty = dest_ty;
+                self.set_local(dest, val);
             }
             CallEffect::ReturnTransparentDeref { arg, peel } => {
                 if let Some(arg_val) = args.get(*arg) {
@@ -1137,17 +1453,26 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
                         .map(|p| p.offset.clone())
                         .unwrap_or_else(|| Int::from_u64(self.ctx, 0));
 
-                    let (elem_ty, elem_sz, alloc_size) = src_alloc_id
+                    let (elem_ty, elem_sz_term, alloc_size) = src_alloc_id
                         .map(|id| self.alloc(id))
                         .map(|a| {
                             let ty = a.element_ty;
-                            let sz = self.size_of_ty(ty.unwrap_or(self_val.ty)).max(1) as u64;
-                            (ty, sz, a.size.clone())
+                            let sz_term = self.size_sym_read(ty.unwrap_or(self_val.ty));
+                            (ty, sz_term, a.size.clone())
                         })
-                        .unwrap_or((None, 1, Int::from_u64(self.ctx, 1)));
+                        .unwrap_or_else(|| {
+                            // Provenance lost (e.g. `mem::replace` on a raw field
+                            // whose borrow the slicer dropped): fall back to the
+                            // slice pointee type so `InBound`/`Allocated` can
+                            // still match `[T]` against the element `T`.
+                            let pointee = crate::helpers::mir_utils::pointee_ty(self_val.ty);
+                            let sz = self.size_sym_read(pointee.unwrap_or(self_val.ty));
+                            (pointee, sz, Int::from_u64(self.ctx, 1))
+                        });
 
-                    let elem_sz_term = Int::from_u64(self.ctx, elem_sz);
-                    let total_len = alloc_size.div(&elem_sz_term); // self.len()
+                    let total_len = self
+                        .slice_len_from_value(self_val)
+                        .unwrap_or_else(|| alloc_size.div(&elem_sz_term)); // self.len()
 
                     let zero = Int::from_u64(self.ctx, 0);
                     self.path_conditions.push(mid_val.term.ge(&zero));
@@ -1173,11 +1498,12 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
                         let field_alloc_align = self_val
                             .provenance
                             .as_ref()
-                            .map(|p| self.alloc(p.alloc_id).align)
-                            .unwrap_or(1);
+                            .map(|p| self.alloc(p.alloc_id).align.clone())
+                            .unwrap_or_else(|| Int::from_u64(self.ctx, 1));
 
                         let (alloc_id, _base) =
-                            self.allocate(field_size.clone(), field_alloc_align, elem_ty);
+                            self.allocate(field_size.clone(), field_alloc_align.clone(), elem_ty);
+                        self.alloc_mut(alloc_id).slice_len = Some(field_len.clone());
                         let src_bytes = Int::mul(self.ctx, &[&total_len, &elem_sz_term]);
                         if f == 0 {
                             self.path_conditions.push(field_size._eq(&mid_bytes));
@@ -1199,6 +1525,7 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
                             alloc_id,
                             offset: field_offset,
                             is_field_offset: false,
+                            element_offset: None,
                         };
 
                         let field_val = VmValue {
@@ -1253,6 +1580,16 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
                 let start_off = Int::from_u64(self.ctx, 0);
                 let end_term = Int::add(self.ctx, &[&self_val.term, &slice_len]);
 
+                // `&[T]` / `&mut [T]` data pointers are aligned to the element
+                // type `T`, so the iterator's `ptr` / `end_or_len` fields inherit
+                // that alignment.  This lets the `raw-ptr-deref` `Align` check in
+                // `Iterator::next`/`next_back` discharge against the tracked
+                // `align_n` instead of falling back to the (unprovable) modulo.
+                let elem_align_n = {
+                    let a = self.align_sym(field_ty);
+                    (a.simplify().as_u64() != Some(1)).then_some(a)
+                };
+
                 let start_val = VmValue {
                     term: self_val.term.clone(),
                     ty: field_ty,
@@ -1260,10 +1597,13 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
                         alloc_id: root_alloc_id,
                         offset: start_off,
                         is_field_offset: false,
+                        element_offset: None,
                     }),
                     invariants: ValueInvariants {
                         init: true,
                         non_null: true,
+                        aligned: true,
+                        align_n: elem_align_n.clone(),
                         ..Default::default()
                     },
                 };
@@ -1274,15 +1614,21 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
                         alloc_id: root_alloc_id,
                         offset: slice_len,
                         is_field_offset: false,
+                        element_offset: None,
                     }),
                     invariants: ValueInvariants {
                         init: true,
                         non_null: true,
+                        aligned: true,
+                        align_n: elem_align_n,
                         ..Default::default()
                     },
                 };
                 self.set_field_value(dest, vec![0], start_val);
                 self.set_field_value(dest, vec![1], end_val);
+            }
+            CallEffect::ReturnRange { bounds_arg } => {
+                self.apply_range_effect(*bounds_arg, args, caller_arg_locals, dest);
             }
             CallEffect::ReturnAlignTo { receiver_arg } => {
                 let Some(self_val) = args.get(*receiver_arg).cloned() else {
@@ -1305,7 +1651,7 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
                     _ => return,
                 };
                 let size_u = self.size_of_ty(body_elem_ty).max(1) as u64;
-                let align_u = self.align_of_ty(body_elem_ty).max(1);
+                let align_u = self.align_sym(body_elem_ty);
 
                 let Some(src_prov) = self_val.provenance.clone() else {
                     return;
@@ -1319,7 +1665,6 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
 
                 let elem_sz_term = Int::from_u64(self.ctx, elem_sz);
                 let size_u_term = Int::from_u64(self.ctx, size_u);
-                let align_u_term = Int::from_u64(self.ctx, align_u);
 
                 // Fresh aligned offset: (ptr + offset) % align_u == 0 and
                 // 0 <= offset < align_u.
@@ -1327,9 +1672,9 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
                 let zero = Int::from_u64(self.ctx, 0);
                 let ptr_plus_offset = Int::add(self.ctx, &[&self_val.term, &offset]);
                 self.path_conditions
-                    .push(ptr_plus_offset.rem(&align_u_term)._eq(&zero));
+                    .push(ptr_plus_offset.rem(&align_u)._eq(&zero));
                 self.path_conditions.push(offset.ge(&zero));
-                self.path_conditions.push(offset.lt(&align_u_term));
+                self.path_conditions.push(offset.lt(&align_u));
 
                 // body = len_bytes - offset bytes split into size_u chunks; the
                 // remainder is the suffix. Record the Euclidean identity so that
@@ -1351,15 +1696,15 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
                 let body_byte_len = Int::mul(self.ctx, &[&body_len, &size_u_term]);
                 let suffix_ptr = Int::add(self.ctx, &[&ptr_plus_offset, &body_byte_len]);
 
-                let base_align = self.alloc(src_prov.alloc_id).align;
+                let base_align = self.alloc(src_prov.alloc_id).align.clone();
 
-                let fields: Vec<(Int<'ctx>, Int<'ctx>, Ty<'tcx>, u64, u64)> = vec![
+                let fields: Vec<(Int<'ctx>, Int<'ctx>, Ty<'tcx>, u64, Int<'ctx>)> = vec![
                     (
                         prefix_len,
                         self_val.term.clone(),
                         elem_tys[0],
                         elem_sz,
-                        base_align,
+                        base_align.clone(),
                     ),
                     (body_len, ptr_plus_offset, elem_tys[1], size_u, align_u),
                     (suffix_len, suffix_ptr, elem_tys[2], elem_sz, base_align),
@@ -1369,7 +1714,8 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
                 {
                     let f_size = Int::mul(self.ctx, &[&f_len, &Int::from_u64(self.ctx, f_elem_sz)]);
                     let f_elem_ty = if f == 1 { Some(body_elem_ty) } else { elem_ty };
-                    let (alloc_id, _) = self.allocate(f_size.clone(), f_align, f_elem_ty);
+                    let (alloc_id, _) = self.allocate(f_size.clone(), f_align.clone(), f_elem_ty);
+                    self.alloc_mut(alloc_id).slice_len = Some(f_len.clone());
                     self.alloc_mut(alloc_id).initialized = true;
                     self.alloc_mut(alloc_id).parent = Some(src_prov.alloc_id);
                     if let Some(ref_dest_alloc_id) = self.local_alloc_ids.get(&dest).copied() {
@@ -1382,13 +1728,18 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
                             alloc_id,
                             offset: Int::from_u64(self.ctx, 0),
                             is_field_offset: false,
+                            element_offset: None,
                         }),
                         invariants: ValueInvariants {
                             init: true,
                             non_null: true,
                             aligned: true,
                             in_bounds: true,
-                            align_n: if f_align > 1 { Some(f_align) } else { None },
+                            align_n: if f_align.simplify().as_u64() != Some(1) {
+                                Some(f_align)
+                            } else {
+                                None
+                            },
                             is_field_offset: false,
                         },
                     };
@@ -1414,6 +1765,9 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
                         );
                     val.invariants.non_null = src_non_null;
                     val.invariants.aligned = arg_val.invariants.aligned;
+                    // Preserve the tracked alignment so `as_ptr().deref()` can
+                    // discharge the `raw-ptr-deref` `Align` check (Iter::next).
+                    val.invariants.align_n = arg_val.invariants.align_n.clone();
                     // Pointer-returning APIs expose the backing allocation;
                     // mark it init-accessible for raw pointer types.
                     if matches!(dest_ty.kind(), rustc_middle::ty::TyKind::RawPtr(..)) {
@@ -1430,6 +1784,7 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
                                 alloc_id: data_alloc,
                                 offset: Int::from_u64(self.ctx, 0),
                                 is_field_offset: false,
+                                element_offset: None,
                             });
                         }
                     }
@@ -1444,30 +1799,56 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
                 base_arg,
                 offset_arg,
                 stride,
+                dereferenceable,
             } => {
+                let stride = *stride;
                 if let (Some(base), Some(offset)) = (args.get(*base_arg), args.get(*offset_arg)) {
-                    let stride_bytes = stride.unwrap_or(1);
-                    let adjusted_offset = if stride_bytes == 1 {
-                        Int::add(self.ctx, &[&offset.term])
+                    let stride_term = match stride {
+                        Some(s) => Int::from_u64(self.ctx, s),
+                        None => {
+                            let dest_ty = self.body.local_decls[dest].ty;
+                            let pointee =
+                                crate::helpers::mir_utils::pointee_ty(dest_ty).unwrap_or(dest_ty);
+                            self.size_sym(pointee)
+                        }
+                    };
+                    let adjusted_offset = if stride == Some(1) {
+                        offset.term.clone()
                     } else {
-                        let stride_term = Int::from_u64(self.ctx, stride_bytes);
                         Int::mul(self.ctx, &[&offset.term, &stride_term])
                     };
                     let new_term = Int::add(self.ctx, &[&base.term, &adjusted_offset]);
-                    // A field offset (`offset_of!`) added to a container base
-                    // keeps the pointer within the container allocation.
                     let is_field_offset = offset.invariants.is_field_offset
                         && base
                             .provenance
                             .as_ref()
                             .is_some_and(|p| p.offset.as_u64() == Some(0));
+                    let element_offset = if stride == Some(1) {
+                        None
+                    } else {
+                        match base.provenance.as_ref().and_then(|p| p.element_offset.clone()) {
+                            Some(e) => Some(Int::add(self.ctx, &[&e, &offset.term])),
+                            None
+                                if base
+                                    .provenance
+                                    .as_ref()
+                                    .is_some_and(|p| p.offset.as_u64() == Some(0)) =>
+                            {
+                                Some(offset.term.clone())
+                            }
+                            None => None,
+                        }
+                    };
                     let adjusted_provenance = base.provenance.as_ref().map(|prov| Provenance {
                         alloc_id: prov.alloc_id,
                         offset: Int::add(self.ctx, &[&prov.offset, &adjusted_offset]),
                         is_field_offset,
+                        element_offset,
                     });
-                    // Preserve alignment if the added offset is compatible
-                    let align_n = self.compute_pointer_add_align(base, offset, stride_bytes);
+                    let align_n = match stride {
+                        Some(s) => self.compute_pointer_add_align(base, offset, s),
+                        None => base.invariants.align_n.clone(),
+                    };
                     let val = VmValue {
                         term: new_term,
                         ty: self.body.local_decls[dest].ty,
@@ -1475,7 +1856,7 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
                         invariants: ValueInvariants {
                             non_null: base.invariants.non_null,
                             aligned: align_n.is_some() && base.invariants.aligned,
-                            in_bounds: base.invariants.in_bounds,
+                            in_bounds: *dereferenceable,
                             align_n,
                             init: base.invariants.init,
                             is_field_offset: false,
@@ -1489,17 +1870,41 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
                 offset_arg,
                 stride,
             } => {
+                let stride = *stride;
                 if let (Some(base), Some(offset)) = (args.get(*base_arg), args.get(*offset_arg)) {
-                    let stride_bytes = stride.unwrap_or(1);
-                    let stride_term = Int::from_u64(self.ctx, stride_bytes);
-                    let scaled = Int::mul(self.ctx, &[&offset.term, &stride_term]);
+                    let stride_term = match stride {
+                        Some(s) => Int::from_u64(self.ctx, s),
+                        None => {
+                            let dest_ty = self.body.local_decls[dest].ty;
+                            let pointee =
+                                crate::helpers::mir_utils::pointee_ty(dest_ty).unwrap_or(dest_ty);
+                            self.size_sym(pointee)
+                        }
+                    };
+                    let scaled = if stride == Some(1) {
+                        offset.term.clone()
+                    } else {
+                        Int::mul(self.ctx, &[&offset.term, &stride_term])
+                    };
                     let new_term = Int::sub(self.ctx, &[&base.term, &scaled]);
+                    let element_offset = if stride == Some(1) {
+                        None
+                    } else {
+                        match base.provenance.as_ref().and_then(|p| p.element_offset.clone()) {
+                            Some(e) => Some(Int::sub(self.ctx, &[&e, &offset.term])),
+                            None => None,
+                        }
+                    };
                     let adjusted_provenance = base.provenance.as_ref().map(|prov| Provenance {
                         alloc_id: prov.alloc_id,
                         offset: Int::sub(self.ctx, &[&prov.offset, &scaled]),
                         is_field_offset: false,
+                        element_offset,
                     });
-                    let align_n = self.compute_pointer_add_align(base, offset, stride_bytes);
+                    let align_n = match stride {
+                        Some(s) => self.compute_pointer_add_align(base, offset, s),
+                        None => base.invariants.align_n.clone(),
+                    };
                     let val = VmValue {
                         term: new_term,
                         ty: self.body.local_decls[dest].ty,
@@ -1572,6 +1977,18 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
             CallEffect::ReturnAligned => {
                 if let Some(mut existing) = self.locals.get(&dest).cloned() {
                     existing.invariants.aligned = true;
+                    // `as_ptr`/`as_mut_ptr`/`into_raw` expose a pointer aligned to
+                    // the *pointee* type, so record the symbolic alignment for the
+                    // downstream `raw-ptr-deref`/`from_raw_parts` `Align` check.
+                    if existing.invariants.align_n.is_none() {
+                        let dest_ty = self.body.local_decls[dest].ty;
+                        if let Some(pointee) = crate::helpers::mir_utils::pointee_ty(dest_ty) {
+                            let a = self.align_sym(pointee);
+                            if a.simplify().as_u64() != Some(1) {
+                                existing.invariants.align_n = Some(a);
+                            }
+                        }
+                    }
                     self.set_local(dest, existing);
                 } else {
                     let dest_ty = self.body.local_decls[dest].ty;
@@ -1618,47 +2035,17 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
                 self.set_local(dest, val);
             }
             CallEffect::ReturnFieldOfArg { arg, field } => {
-                // Read the materialized field `field` of the receiver's pointee
-                // and return it. The field index came from the callee's MIR;
-                // preserve the field's own type/provenance.
-                //
-                // The receiver of a `&self` getter is a reborrow temp
-                // (`_t = &data`) whose local carries no field values, while the
-                // fields were materialized on the referent (`data`). Resolve the
-                // referent by matching the receiver value's address term against
-                // the known local addresses; fall back to the direct arg local.
-                let local = args
-                    .get(*arg)
-                    .and_then(|v| self.find_local_by_address(&v.term))
-                    .or_else(|| caller_arg_locals.get(*arg).copied().flatten());
-                if let Some(local) = local {
-                    if let Some(field_val) = self.field_value(local, &[*field]) {
-                        let mut v = field_val.clone();
-                        v.ty = self.body.local_decls[dest].ty;
-                        self.set_local(dest, v);
-                        return;
-                    }
-                }
-                // Fallback: for an integer result (e.g. `len`/`capacity`), the
-                // receiver is often a reborrow temp whose referent carries no
-                // field values; reconstruct the length from the backing
-                // allocation (`size / elem_size`), as `ReturnLengthOfArg` does.
-                let dest_ty = self.body.local_decls[dest].ty;
-                if matches!(dest_ty.kind(), TyKind::Uint(_) | TyKind::Int(_)) {
-                    if let Some(arg_val) = args.get(*arg) {
-                        if self.set_len_from_alloc(arg_val, dest) {
-                            return;
-                        }
-                    }
-                }
-                let term = self.fresh_int(&format!("field_{}", dest.as_usize()));
-                let val = VmValue {
-                    term,
-                    ty: dest_ty,
-                    provenance: None,
-                    invariants: ValueInvariants::default(),
-                };
-                self.set_local(dest, val);
+                self.apply_field_of_arg_effect(*arg, *field, None, args, caller_arg_locals, dest);
+            }
+            CallEffect::ReturnFieldOfArgSub { arg, field, offset } => {
+                self.apply_field_of_arg_effect(
+                    *arg,
+                    *field,
+                    Some(*offset),
+                    args,
+                    caller_arg_locals,
+                    dest,
+                );
             }
             CallEffect::ReturnConst { value } => {
                 let dest_ty = self.body.local_decls[dest].ty;
@@ -1886,6 +2273,82 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
                     }
                 }
             }
+            CallEffect::ReturnBranchPayload { arg } => {
+                // `Try::branch`: copy the `Option` arg's `Some` payload (field 0)
+                // to the `ControlFlow` result's `Continue` payload (field 0),
+                // preserving its provenance so a `?`-operator unwrap survives.
+                let arg_local = caller_arg_locals.get(*arg).copied().flatten();
+                if let Some(l) = arg_local {
+                    if let Some(payload) = self.field_value(l, &[0]).cloned() {
+                        self.set_field_value(dest, vec![0], payload);
+                    }
+                }
+            }
+            CallEffect::ReturnOptionSomeIndexLtArgLen { arg } => {
+                // `memchr(x, bytes)`/`memrchr(x, bytes)`-style search returns
+                // `Option<usize>` whose `Some(i)` payload satisfies
+                // `0 <= i < bytes.len()`.  Store the payload under field 0 (so
+                // `if let Some(i)` resolves to it) and record both bounds so a
+                // caller can re-prove `finger <= finger_back` after
+                // `finger += i + 1` (forward) or `finger_back = finger + i`
+                // (reverse).
+                if let Some(slice) = args.get(*arg) {
+                    if let Some(len) = self.slice_len_from_value(slice) {
+                        let payload =
+                            self.fresh_int(&format!("scan_idx_{}", dest.as_usize()));
+                        self.path_conditions.push(payload.lt(&len));
+                        let zero = Int::from_u64(self.ctx, 0);
+                        self.path_conditions.push(payload.ge(&zero));
+                        let dest_ty = self.body.local_decls[dest].ty;
+                        let payload_ty = match dest_ty.kind() {
+                            TyKind::Adt(adt, substs) if adt.is_enum() => substs.type_at(0),
+                            _ => dest_ty,
+                        };
+                        self.set_field_value(
+                            dest,
+                            vec![0],
+                            VmValue {
+                                term: payload,
+                                ty: payload_ty,
+                                provenance: None,
+                                invariants: ValueInvariants::default(),
+                            },
+                        );
+                    }
+                }
+            }
+            CallEffect::ReturnOptionSomeTupleFieldLeArgLen { field, arg } => {
+                // UTF-8 decoder returns `Option<(.., len, ..)>` whose length
+                // field satisfies `len <= slice.len()`.  Store the length under
+                // `[0, field]` (the `Some` payload tuple's field) and record
+                // `len <= arg.len()` so a caller can re-prove
+                // `finger <= finger_back` after `finger += len`.
+                if let Some(slice) = args.get(*arg) {
+                    if let Some(arg_len) = self.slice_len_from_value(slice) {
+                        let len = self.fresh_int(&format!("decode_len_{}", dest.as_usize()));
+                        self.path_conditions.push(len.le(&arg_len));
+                        let dest_ty = self.body.local_decls[dest].ty;
+                        let payload_ty = match dest_ty.kind() {
+                            TyKind::Adt(adt, substs) if adt.is_enum() => substs.type_at(0),
+                            _ => dest_ty,
+                        };
+                        let field_ty = match payload_ty.kind() {
+                            TyKind::Tuple(tys) => tys.get(*field).copied().unwrap_or(payload_ty),
+                            _ => payload_ty,
+                        };
+                        self.set_field_value(
+                            dest,
+                            vec![0, *field],
+                            VmValue {
+                                term: len,
+                                ty: field_ty,
+                                provenance: None,
+                                invariants: ValueInvariants::default(),
+                            },
+                        );
+                    }
+                }
+            }
             CallEffect::ReturnScanLength => {
                 // `strlen(ptr)` returns the byte length before the NUL
                 // terminator. The `ValidCStr` invariant guarantees the NUL is
@@ -2004,7 +2467,7 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
                                 _ => crate::verify::call_summary::vec_elem_ty(self.tcx, arg_val.ty),
                             };
                             let heap_align =
-                                elem_ty.map(|ty| self.align_of_ty(ty)).unwrap_or(1).max(1);
+                                elem_ty.map(|ty| self.align_sym(ty)).unwrap_or_else(|| Int::from_u64(self.ctx, 1));
                             if let Some(old_data) = self.alloc(prov.alloc_id).slice_data {
                                 // Subsequent mutation: invalidate old heap data.
                                 self.alloc_mut(old_data).dead = true;
@@ -2077,51 +2540,57 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
                 if let (Some(ptr_val), Some(size_val)) =
                     (args.get(*pointer_arg), args.get(*size_arg))
                 {
-                    let elem_sz = Int::from_u64(self.ctx, *elem_size);
-                    let total = Int::mul(self.ctx, &[&size_val.term, &elem_sz]);
                     let dest_ty = self.body.local_decls[dest].ty;
-                    // For generic types (elem_size == 0), use external alloc
-                    // so Allocated/InBound checks auto-pass.
-                    let (alloc_id, base) = if *elem_size == 0 {
-                        let max = Int::from_u64(self.ctx, i64::MAX as u64);
-                        self.allocate_external(max, 1, None)
+                    let elem_ty = crate::verify::call_summary::from_raw_parts_elem_ty(
+                        self.tcx,
+                        self.caller_def_id,
+                        Some(dest),
+                    );
+                    // A generic element type uses the shared symbolic `sizeof_T`
+                    // so the fresh allocation's size stays consistent with ptr
+                    // strides and `InBound` cancels the factor.
+                    let elem_sz_term = if *elem_size == 0 {
+                        self.size_sym(elem_ty.unwrap_or(dest_ty))
                     } else {
-                        let elem_ty = crate::verify::call_summary::from_raw_parts_elem_ty(
-                            self.tcx,
-                            self.caller_def_id,
-                            Some(dest),
-                        );
-                        let heap_align = elem_ty.map(|ty| self.align_of_ty(ty)).unwrap_or(1).max(1);
-                        self.allocate(total, heap_align, elem_ty)
+                        Int::from_u64(self.ctx, *elem_size)
                     };
+                    let total = Int::mul(self.ctx, &[&size_val.term, &elem_sz_term]);
+                    let heap_align = elem_ty.map(|ty| self.align_sym(ty)).unwrap_or_else(|| Int::from_u64(self.ctx, 1));
+                    let (alloc_id, base) = self.allocate(total, heap_align, elem_ty);
+                    self.alloc_mut(alloc_id).slice_len = Some(size_val.term.clone());
                     let prov = Provenance {
                         alloc_id,
                         offset: Int::from_u64(self.ctx, 0),
                         is_field_offset: false,
+                        element_offset: None,
                     };
                     // If return is a reference, register slice/pointee data
                     if let Some(ref dest_alloc_id) = self.local_alloc_ids.get(&dest).copied() {
                         self.alloc_mut(*dest_alloc_id).slice_data = Some(alloc_id);
                     }
-                    // Propagate init status and byte-level tracking from the source pointer
-                    // For fresh allocations, the init status is inherited from the source.
-                    let is_external = self.alloc(alloc_id).is_external;
-                    if is_external {
-                        self.alloc_mut(alloc_id).initialized = true;
-                    }
+                    // Propagate init status and byte-level tracking from the source pointer.
                     if let Some(ref source_prov) = ptr_val.provenance {
                         if !self.alloc(source_prov.alloc_id).dead {
                             self.alloc_mut(alloc_id).initialized = true;
                             self.alloc_mut(alloc_id).parent = Some(source_prov.alloc_id);
                         }
-                        // Copy byte-level tracking (value, init, NUL knowledge).
-                        self.copy_byte_tracking(source_prov.alloc_id, alloc_id);
+                        // Copy byte-level tracking (value, init, NUL knowledge),
+                        // shifting by the source pointer's byte offset so a
+                        // non-zero-offset sub-slice (`from_raw_parts(ptr.add(k),
+                        // n)`) inherits the right per-byte state.
+                        let src_offset = source_prov
+                            .offset
+                            .simplify()
+                            .as_u64()
+                            .map(|v| v as usize)
+                            .unwrap_or(0);
+                        self.copy_byte_tracking(source_prov.alloc_id, src_offset, alloc_id);
                     }
-                    let result_align_n = ptr_val.invariants.align_n.or_else(|| {
+                    let result_align_n = ptr_val.invariants.align_n.clone().or_else(|| {
                         ptr_val
                             .provenance
                             .as_ref()
-                            .map(|p| self.alloc(p.alloc_id).align)
+                            .map(|p| self.alloc(p.alloc_id).align.clone())
                     });
                     let vec_base = base.clone();
                     let vec_prov = prov.clone();
@@ -2137,7 +2606,7 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
                                 init: true,
                                 in_bounds: true,
                                 aligned: true,
-                                align_n: result_align_n,
+                                align_n: result_align_n.clone(),
                                 ..ValueInvariants::default()
                             },
                         },
@@ -2164,16 +2633,97 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
                     }
                 }
             }
+            CallEffect::ReturnBoxAllocation => {
+                let dest_ty = self.body.local_decls[dest].ty;
+                // `pointee_ty` doesn't unwrap `Box`; extract its `T` from the
+                // first generic argument so the heap allocation is sized to the
+                // pointee and (below) the inner `Unique<T>.pointer` field can be
+                // exposed.
+                let pointee = crate::helpers::mir_utils::pointee_ty(dest_ty).or_else(|| {
+                    if let rustc_middle::ty::TyKind::Adt(adt, substs) = dest_ty.kind() {
+                        if api_classify::is_std_box(adt.did()) {
+                            substs.first().and_then(|s| s.as_type())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                });
+                let size = pointee
+                    .map(|ty| self.size_sym(ty))
+                    .unwrap_or_else(|| Int::from_u64(self.ctx, 1));
+                let align = pointee.map(|ty| self.align_sym(ty)).unwrap_or_else(|| Int::from_u64(self.ctx, 1));
+                let (alloc_id, base) = self.allocate(size, align, pointee);
+                self.alloc_mut(alloc_id).initialized = true;
+                let align_n = pointee.map(|ty| self.align_sym(ty));
+                let heap_prov = Provenance {
+                    alloc_id,
+                    offset: Int::from_u64(self.ctx, 0),
+                    is_field_offset: false,
+                    element_offset: None,
+                };
+                // Expose `Box`'s inner `Unique<T>.pointer` (`NonNull<T>` at path
+                // `[0, 0]`) so inlined `Box::as_ptr`/`as_mut_ptr` bodies — which
+                // read `(_1.0).0` and cast it to `*const`/`*mut T` — inherit the
+                // heap pointer's provenance (rustc 1.95 lowers `&raw **b` to
+                // exactly this field read + transmute).  Record it both on the
+                // local (`field_values`, for direct `_1.0.0` reads) and on the
+                // heap allocation (`alloc_field_values`, for `(*&box).0.0`
+                // deref-reads through a reborrow).
+                let nn_field = VmValue {
+                    term: base.clone(),
+                    ty: dest_ty,
+                    provenance: Some(heap_prov.clone()),
+                    invariants: ValueInvariants {
+                        non_null: true,
+                        init: true,
+                        aligned: true,
+                        ..Default::default()
+                    },
+                };
+                self.set_field_value(dest, vec![0, 0], nn_field.clone());
+                self.alloc_field_values
+                    .insert((alloc_id, dest_ty, vec![0, 0]), nn_field);
+                self.set_local(
+                    dest,
+                    VmValue {
+                        term: base.clone(),
+                        ty: dest_ty,
+                        provenance: Some(Provenance {
+                            alloc_id,
+                            offset: Int::from_u64(self.ctx, 0),
+                            is_field_offset: false,
+                            element_offset: None,
+                        }),
+                        invariants: ValueInvariants {
+                            non_null: true,
+                            init: true,
+                            aligned: true,
+                            in_bounds: true,
+                            align_n,
+                            is_field_offset: false,
+                        },
+                    },
+                );
+            }
             CallEffect::ReturnNewAllocation {
                 size_arg,
                 elem_size,
             } => {
                 if let Some(size_val) = args.get(*size_arg) {
-                    let elem_sz = Int::from_u64(self.ctx, *elem_size);
-                    let total = Int::mul(self.ctx, &[&size_val.term, &elem_sz]);
                     let dest_ty = self.body.local_decls[dest].ty;
                     let elem_ty = crate::verify::call_summary::vec_elem_ty(self.tcx, dest_ty);
-                    let heap_align = elem_ty.map(|ty| self.align_of_ty(ty)).unwrap_or(1).max(1);
+                    // A generic element type (`elem_size == 0`) uses the shared
+                    // symbolic `sizeof_T` so the allocation size stays consistent
+                    // with pointer strides (mirrors `ReturnFreshAllocation`).
+                    let elem_sz = if *elem_size == 0 {
+                        self.size_sym(elem_ty.unwrap_or(dest_ty))
+                    } else {
+                        Int::from_u64(self.ctx, *elem_size)
+                    };
+                    let total = Int::mul(self.ctx, &[&size_val.term, &elem_sz]);
+                    let heap_align = elem_ty.map(|ty| self.align_sym(ty)).unwrap_or_else(|| Int::from_u64(self.ctx, 1));
                     let (alloc_id, base) = self.allocate_external(total, heap_align, elem_ty);
                     let dest_alloc_id = self.local_alloc_ids.get(&dest).copied();
                     if let Some(dest_alloc_id) = dest_alloc_id {
@@ -2191,6 +2741,7 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
                                 alloc_id: stack_id,
                                 offset: Int::from_u64(self.ctx, 0),
                                 is_field_offset: false,
+                                element_offset: None,
                             }),
                             invariants: ValueInvariants {
                                 non_null: true,
@@ -2212,6 +2763,7 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
                                     alloc_id,
                                     offset: Int::from_u64(self.ctx, 0),
                                     is_field_offset: false,
+                                    element_offset: None,
                                 }),
                                 invariants: ValueInvariants {
                                     non_null: true,
@@ -2228,11 +2780,18 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
             }
             CallEffect::ReturnNewAllocationFromCap { cap_arg, elem_size } => {
                 if let Some(cap_val) = args.get(*cap_arg) {
-                    let elem_sz = Int::from_u64(self.ctx, *elem_size);
-                    let total = Int::mul(self.ctx, &[&cap_val.term, &elem_sz]);
                     let dest_ty = self.body.local_decls[dest].ty;
                     let elem_ty = crate::verify::call_summary::vec_elem_ty(self.tcx, dest_ty);
-                    let heap_align = elem_ty.map(|ty| self.align_of_ty(ty)).unwrap_or(1).max(1);
+                    // A generic element type (`elem_size == 0`) uses the shared
+                    // symbolic `sizeof_T` so the allocation size stays consistent
+                    // with pointer strides (mirrors `ReturnFreshAllocation`).
+                    let elem_sz = if *elem_size == 0 {
+                        self.size_sym(elem_ty.unwrap_or(dest_ty))
+                    } else {
+                        Int::from_u64(self.ctx, *elem_size)
+                    };
+                    let total = Int::mul(self.ctx, &[&cap_val.term, &elem_sz]);
+                    let heap_align = elem_ty.map(|ty| self.align_sym(ty)).unwrap_or_else(|| Int::from_u64(self.ctx, 1));
                     let (alloc_id, base) = self.allocate_external(total, heap_align, elem_ty);
                     let dest_alloc_id = self.local_alloc_ids.get(&dest).copied();
                     if let Some(dest_alloc_id) = dest_alloc_id {
@@ -2250,6 +2809,7 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
                                 alloc_id: stack_id,
                                 offset: Int::from_u64(self.ctx, 0),
                                 is_field_offset: false,
+                                element_offset: None,
                             }),
                             invariants: ValueInvariants {
                                 non_null: true,
@@ -2270,6 +2830,7 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
                                     alloc_id,
                                     offset: Int::from_u64(self.ctx, 0),
                                     is_field_offset: false,
+                                    element_offset: None,
                                 }),
                                 invariants: ValueInvariants {
                                     non_null: true,
@@ -2290,7 +2851,7 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
                 self.ensure_local_allocation(dest);
                 let dest_ty = self.body.local_decls[dest].ty;
                 let elem_ty = crate::verify::call_summary::vec_elem_ty(self.tcx, dest_ty);
-                let heap_align = elem_ty.map(|ty| self.align_of_ty(ty)).unwrap_or(1).max(1);
+                let heap_align = elem_ty.map(|ty| self.align_sym(ty)).unwrap_or_else(|| Int::from_u64(self.ctx, 1));
                 let max = Int::from_u64(self.ctx, i64::MAX as u64);
                 let (alloc_id, base) = self.allocate_external(max, heap_align, elem_ty);
                 let dest_alloc_id = self.local_alloc_ids.get(&dest).copied();
@@ -2308,6 +2869,7 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
                             alloc_id: stack_id,
                             offset: Int::from_u64(self.ctx, 0),
                             is_field_offset: false,
+                            element_offset: None,
                         }),
                         invariants: ValueInvariants {
                             non_null: true,
@@ -2330,6 +2892,7 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
                                 alloc_id,
                                 offset: Int::from_u64(self.ctx, 0),
                                 is_field_offset: false,
+                                element_offset: None,
                             }),
                             invariants: ValueInvariants {
                                 non_null: true,
@@ -2359,6 +2922,7 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
                                         alloc_id: heap_alloc_id,
                                         offset: Int::from_u64(self.ctx, 0),
                                         is_field_offset: false,
+                                        element_offset: None,
                                     }),
                                     invariants: ValueInvariants {
                                         non_null: true,
@@ -2382,6 +2946,20 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
                     val.ty = self.body.local_decls[dest].ty;
                     val.invariants.init = true;
                     val.invariants.non_null = true;
+                    // `Box::from_raw`/`from_raw_in` reconstruct a Box whose
+                    // `Unique<T>.pointer` (`NonNull<T>` at path `[0, 0]`) must
+                    // carry the same provenance: rustc 1.95 lowers `Box::as_ptr`
+                    // (`&raw **b`) to a `(_1.0).0` field read + transmute, so
+                    // without this the re-derived pointer loses provenance.
+                    if let rustc_middle::ty::TyKind::Adt(adt, _) = val.ty.kind() {
+                        if api_classify::is_std_box(adt.did()) {
+                            self.set_field_value(dest, vec![0, 0], val.clone());
+                            if let Some(prov) = &val.provenance {
+                                self.alloc_field_values
+                                    .insert((prov.alloc_id, val.ty, vec![0, 0]), val.clone());
+                            }
+                        }
+                    }
                     self.set_local(dest, val);
                 }
             }
@@ -2480,11 +3058,18 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
         base: &VmValue<'ctx, 'tcx>,
         _offset: &VmValue<'ctx, 'tcx>,
         stride_bytes: u64,
-    ) -> Option<u64> {
-        let base_align = base.invariants.align_n;
-        let Some(n) = base_align else { return None };
+    ) -> Option<Int<'ctx>> {
+        let base_align = base.invariants.align_n.as_ref()?;
+        // Concrete alignment: the result stays n-aligned only if the stride is
+        // a multiple of n.  A symbolic alignment can't be decided against a
+        // concrete stride, so drop it here (the `check_align` SMT query
+        // re-derives alignment from the allocation's align and the
+        // `sizeof_T % align_T == 0` layout constraint).
+        let Some(n) = base_align.simplify().as_u64() else {
+            return None;
+        };
         if stride_bytes > 0 && stride_bytes % n == 0 {
-            return Some(n);
+            return Some(base_align.clone());
         }
         None
     }
@@ -2527,13 +3112,17 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
         }
     }
 
-    /// Element size (bytes) of the type iterated by an Iter/IterMut pointer.
-    pub(crate) fn iter_elem_size(&self, ptr: &VmValue<'ctx, 'tcx>) -> u64 {
+    /// Element size of the type iterated by an Iter/IterMut pointer, symbolic
+    /// (`sizeof_T`) for a generic element type so `size / elem_size` cancels.
+    pub(crate) fn iter_elem_size(&self, ptr: &VmValue<'ctx, 'tcx>) -> Int<'ctx> {
         let elem_ty = match ptr.ty.kind() {
             TyKind::Adt(_, substs) => substs.first().and_then(|s| s.as_type()),
             _ => None,
         };
-        elem_ty.map(|t| self.size_of_ty(t).max(1)).unwrap_or(1) as u64
+        match elem_ty {
+            Some(t) => self.size_sym_read(t),
+            None => Int::from_u64(self.ctx, 1),
+        }
     }
 
     /// Element count from two pointer fields sharing the same allocation:
@@ -2549,7 +3138,7 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
             return None;
         }
         let diff = Int::sub(self.ctx, &[&ep.offset, &pp.offset]);
-        let sz = Int::from_u64(self.ctx, self.iter_elem_size(ptr));
+        let sz = self.iter_elem_size(ptr);
         Some(diff.div(&sz))
     }
 
@@ -2565,7 +3154,7 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
         if ptr.provenance.as_ref().map(|p| p.alloc_id) != Some(ep.alloc_id) {
             return None;
         }
-        let sz = Int::from_u64(self.ctx, self.iter_elem_size(&ptr));
+        let sz = self.iter_elem_size(&ptr);
         if let Some(offset) = self.iter_ptr_offset.get(&local) {
             let base_len = ep.offset.div(&sz);
             let zero = Int::from_u64(self.ctx, 0);
@@ -2636,6 +3225,36 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
         None
     }
 
+    /// Resolve a *whole-place* reborrow (`_7 = &mut (*_1)` / `_7 = &(*_1)`,
+    /// projection exactly `[Deref]`) back to its referent local.  Used to
+    /// propagate the referent's materialized field values into an inlined
+    /// callee when the reborrow temp's own forward assignment was pruned from
+    /// the slice (so its value is still the stack-address default and
+    /// `find_local_by_address` can only self-match).  Deliberately excludes
+    /// field reborrows (`&mut (*_x).field`) — those address a subfield, whose
+    /// value is tracked separately, so propagating the whole struct's fields
+    /// would be wrong (BTreeMap's `NodeRef` handles).
+    fn find_whole_reborrow_referent(&self, local: Local) -> Option<Local> {
+        use rustc_middle::mir::{ProjectionElem, Rvalue, StatementKind};
+        for bb in self.body.basic_blocks.iter() {
+            for stmt in &bb.statements {
+                if let StatementKind::Assign(assign) = &stmt.kind {
+                    let (dest, rvalue) = &**assign;
+                    if dest.local == local && dest.projection.is_empty() {
+                        if let Rvalue::Ref(_, _, place) | Rvalue::RawPtr(_, place) = rvalue {
+                            if place.projection.len() == 1
+                                && matches!(place.projection[0].kind(), ProjectionElem::Deref)
+                            {
+                                return Some(place.local);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
     /// If arg_val is a reference to an Iter or IterMut struct, return the
     /// local index of the referent (so field values can be looked up).
     /// Since len()/is_empty() always take &self, local 1 is the receiver.
@@ -2678,16 +3297,21 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
             return false;
         };
         let dest_ty = self.body.local_decls[dest].ty;
+        // Prefer the materialized slice length.
+        if let Some(len) = self.alloc(alloc_id).slice_len.clone() {
+            let val = VmValue::new(len, dest_ty);
+            self.set_local(dest, val);
+            return true;
+        }
         if let Some(elem_ty) = self.alloc(alloc_id).element_ty {
-            let elem_size = self.size_of_ty(elem_ty) as u64;
+            let elem_term = self.size_sym_read(elem_ty);
             let size = self.allocation_size(alloc_id);
-            if elem_size > 1 {
-                let div = Int::from_u64(self.ctx, elem_size);
-                let val = VmValue::new(size.div(&div), dest_ty);
+            if elem_term.simplify().as_u64() == Some(1) {
+                let val = VmValue::new(size.clone(), dest_ty);
                 self.set_local(dest, val);
                 return true;
             }
-            let val = VmValue::new(size.clone(), dest_ty);
+            let val = VmValue::new(size.div(&elem_term), dest_ty);
             self.set_local(dest, val);
             return true;
         }
@@ -2695,6 +3319,154 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
         let val = VmValue::new(size.clone(), dest_ty);
         self.set_local(dest, val);
         true
+    }
+
+    /// Apply a `ReturnFieldOfArg`/`ReturnFieldOfArgSub` effect: read the
+    /// materialized field `field` of the receiver's pointee and return it,
+    /// preserving the field's own type/provenance. For `ReturnFieldOfArgSub`,
+    /// subtract `sub_offset` elements from the field pointer (`next_back_unchecked`
+    /// after `pre_dec_end`).
+    ///
+    /// The receiver of a `&self` getter is a reborrow temp (`_t = &data`) whose
+    /// local carries no field values, while the fields were materialized on the
+    /// referent (`data`). Resolve the referent by matching the receiver value's
+    /// address term against the known local addresses; fall back to the direct
+    /// arg local.
+    fn apply_field_of_arg_effect(
+        &mut self,
+        arg: usize,
+        field: usize,
+        sub_offset: Option<u64>,
+        args: &[VmValue<'ctx, 'tcx>],
+        caller_arg_locals: &[Option<Local>],
+        dest: Local,
+    ) {
+        // Candidate locals that may carry the materialized field, in order of
+        // preference. A `&mut self` receiver is often a mutable reborrow
+        // (`_t = &mut (*self)`) whose local does not carry the field values,
+        // while the parameter and the shared reborrow (`_t = &(*self)`) do.
+        let mut candidates: Vec<Local> = Vec::new();
+        if let Some(l) = args.get(arg).and_then(|v| self.find_local_by_address(&v.term)) {
+            candidates.push(l);
+        }
+        if let Some(l) = caller_arg_locals.get(arg).copied().flatten() {
+            candidates.push(l);
+        }
+        // Any local that already materializes the field (covers the receiver
+        // parameter / shared reborrow that the mutable reborrow does not copy).
+        for (l, _) in self.field_values.keys() {
+            candidates.push(*l);
+        }
+        let mut found: Option<VmValue<'ctx, 'tcx>> = None;
+        for l in candidates {
+            if let Some(fv) = self.field_value(l, &[field]) {
+                found = Some(fv.clone());
+                break;
+            }
+        }
+        if let Some(mut v) = found {
+            if let Some(offset) = sub_offset {
+                // `field - offset` elements: subtract the element stride from
+                // both the address term and the provenance offset.
+                let stride = self.pointee_elem_size(v.ty).max(1) as u64;
+                let scaled = Int::from_u64(self.ctx, offset * stride);
+                v.term = Int::sub(self.ctx, &[&v.term, &scaled]);
+                if let Some(prov) = &v.provenance {
+                    v.provenance = Some(Provenance {
+                        alloc_id: prov.alloc_id,
+                        offset: Int::sub(self.ctx, &[&prov.offset, &scaled]),
+                        is_field_offset: false,
+                        element_offset: None,
+                    });
+                }
+            }
+            v.ty = self.body.local_decls[dest].ty;
+            self.set_local(dest, v);
+            return;
+        }
+        // Fallback: for an integer result (e.g. `len`/`capacity`), the
+        // receiver is often a reborrow temp whose referent carries no field
+        // values; reconstruct the length from the backing allocation
+        // (`size / elem_size`), as `ReturnLengthOfArg` does.
+        let dest_ty = self.body.local_decls[dest].ty;
+        if matches!(dest_ty.kind(), TyKind::Uint(_) | TyKind::Int(_)) {
+            if let Some(arg_val) = args.get(arg) {
+                if self.set_len_from_alloc(arg_val, dest) {
+                    return;
+                }
+            }
+        }
+        let term = self.fresh_int(&format!("field_{}", dest.as_usize()));
+        let val = VmValue {
+            term,
+            ty: dest_ty,
+            provenance: None,
+            invariants: ValueInvariants::default(),
+        };
+        self.set_local(dest, val);
+    }
+
+    /// Apply a `ReturnRange` effect: model `slice::range(range, bounds)`
+    /// returning `Range { start, end }` with `0 <= start <= end <= bounds.end`.
+    /// The `bounds` argument is a `RangeTo<usize>` whose field 0 carries the
+    /// slice length; the returned `Range<usize>` fields are fresh symbols bound
+    /// by the range invariant.
+    fn apply_range_effect(
+        &mut self,
+        bounds_arg: usize,
+        args: &[VmValue<'ctx, 'tcx>],
+        caller_arg_locals: &[Option<Local>],
+        dest: Local,
+    ) {
+        let dest_ty = self.body.local_decls[dest].ty;
+        let TyKind::Adt(adt, substs) = dest_ty.kind() else {
+            return;
+        };
+        let variant = adt.non_enum_variant();
+        let field_ty = |idx: usize| -> Ty<'tcx> {
+            variant
+                .fields
+                .iter()
+                .nth(idx)
+                .map(|f| crate::helpers::mir_utils::field_ty(self.tcx, f, substs))
+                .unwrap_or(dest_ty)
+        };
+
+        // Resolve `bounds.end` (the slice length): prefer the materialized
+        // field 0 of the `RangeTo<usize>` argument, falling back to the
+        // argument's own term.
+        let mut len_term = None;
+        if let Some(l) = caller_arg_locals.get(bounds_arg).copied().flatten() {
+            if let Some(fv) = self.field_value(l, &[0]) {
+                len_term = Some(fv.term.clone());
+            }
+        }
+        let len_term = len_term.or_else(|| args.get(bounds_arg).map(|v| v.term.clone()));
+        let Some(len_term) = len_term else {
+            return;
+        };
+
+        let start = self.fresh_int(&format!("range_start_{}", dest.as_usize()));
+        let end = self.fresh_int(&format!("range_end_{}", dest.as_usize()));
+        let zero = Int::from_u64(self.ctx, 0);
+        self.path_conditions.push(start.ge(&zero));
+        self.path_conditions.push(start.le(&end));
+        self.path_conditions.push(end.le(&len_term));
+
+        let start_val = VmValue {
+            term: start,
+            ty: field_ty(0),
+            provenance: None,
+            invariants: ValueInvariants::default(),
+        };
+        let end_val = VmValue {
+            term: end,
+            ty: field_ty(1),
+            provenance: None,
+            invariants: ValueInvariants::default(),
+        };
+        self.set_field_value(dest, vec![0], start_val);
+        self.set_field_value(dest, vec![1], end_val);
     }
 
     /// Materialize the `{ptr, cap, len}` field values of a `Vec<T>` aggregate

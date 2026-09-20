@@ -19,6 +19,7 @@ use z3::{
 };
 
 use super::PropertyChecker;
+use super::util::maybe_uninit_inner;
 
 impl PropertyChecker {
     pub(super) fn check_align<'ctx, 'tcx>(
@@ -33,10 +34,10 @@ impl PropertyChecker {
         };
 
         if self.zst_guard(vm_state, checkpoint, property) {
-            return CheckResult::Proved;
+            return CheckResult::ProvedByRule;
         }
         if self.is_concrete_zst(vm_state, value.ty) {
-            return CheckResult::Proved;
+            return CheckResult::ProvedByRule;
         }
         let ty_arg = property.args().get(1).and_then(|a| {
             if let PropertyArg::Ty(ty) = a {
@@ -45,29 +46,59 @@ impl PropertyChecker {
                 None
             }
         });
-        let align = ty_arg.map(|ty| vm_state.align_of_ty(ty)).unwrap_or(1);
-        let align = if align <= 1 {
-            ty_arg
-                .and_then(|ty| {
-                    let resolved = self.instantiate_callsite_ty(vm_state, checkpoint, ty);
-                    let resolved_align = vm_state.align_of_ty(resolved);
-                    if resolved_align > 1 {
-                        Some(resolved_align)
-                    } else {
-                        let min_a = crate::helpers::mir_utils::min_align_of_generic_param(
-                            vm_state.tcx,
-                            vm_state.caller_def_id,
-                            resolved,
-                        );
-                        if min_a > 1 { Some(min_a) } else { None }
-                    }
-                })
-                .unwrap_or(align)
-        } else {
-            align
+        // Alignment term: the *symbolic* `align_T` for a generic `T` (bounded by
+        // the trait bounds' min/max), the concrete constant alignment for a
+        // concrete type, or `1` when the property carries no type.
+        let align = match ty_arg {
+            Some(ty) => {
+                let resolved = self.instantiate_callsite_ty(vm_state, checkpoint, ty);
+                vm_state.align_sym_read(resolved)
+            }
+            None => Int::from_u64(vm_state.ctx, 1),
         };
-        if align <= 1 {
-            return CheckResult::Proved;
+        if align.simplify().as_u64() == Some(1) {
+            return CheckResult::ProvedByRule;
+        }
+        // Symbolic fast-path: if the value is known to be at least `align`-aligned
+        // (its effective alignment satisfies `align_n >= align`, both powers of
+        // two), the check holds without a modulo query — Z3 cannot discharge
+        // `% align_T == 0` for a symbolic divisor, but `align_n >= align` is a
+        // linear inequality it *can* decide given the tracked bounds.
+        //
+        // For a field-offset pointer (`base + offset_of!(Container, field)`) the
+        // effective alignment is the *field's* own type alignment, not the
+        // container's.
+        let effective_align_n = if value
+            .provenance
+            .as_ref()
+            .is_some_and(|prov| prov.is_field_offset)
+        {
+            crate::helpers::mir_utils::pointee_ty(value.ty).map(|ty| vm_state.align_sym_read(ty))
+        } else {
+            value.invariants.align_n.clone()
+        };
+        if let Some(known_align) = effective_align_n {
+            // Concrete fast-path: both alignments are powers of two, so
+            // `align_n >= align` is a plain integer comparison — decide
+            // structurally, no solver query.
+            if let (Some(known_u64), Some(align_u64)) =
+                (known_align.simplify().as_u64(), align.simplify().as_u64())
+            {
+                if known_u64 >= align_u64 {
+                    return CheckResult::ProvedByRule;
+                }
+            }
+            let solver = Solver::new(vm_state.ctx);
+            solver.push();
+            vm_state.assert_all(&solver);
+            solver.assert(&known_align.lt(&align));
+            let r = solver.check();
+            solver.pop(1);
+            match r {
+                SatResult::Unsat => return CheckResult::ProvedBySmt,
+                SatResult::Sat => return CheckResult::Failed,
+                _ => {}
+            }
         }
         // Check allocation base alignment with concrete offset
         if let Some(ref prov) = value.provenance {
@@ -76,35 +107,38 @@ impl PropertyChecker {
                 .offset
                 .as_u64()
                 .or_else(|| prov.offset.simplify().as_u64());
-            if let Some(off) = off_u64 {
-                if alloc.align >= align {
-                    if off % align == 0 {
-                        return CheckResult::Proved;
+            if let (Some(off), Some(align_u64), Some(alloc_align_u64)) = (
+                off_u64,
+                align.simplify().as_u64(),
+                alloc.align.simplify().as_u64(),
+            ) {
+                if alloc_align_u64 >= align_u64 {
+                    if off % align_u64 == 0 {
+                        return CheckResult::ProvedByRule;
                     }
-                    if off % align != 0 {
+                    if off % align_u64 != 0 {
                         return CheckResult::Failed;
                     }
                 }
-            }
-        }
-        if let Some(known_align) = value.invariants.align_n {
-            if known_align >= align && known_align % align == 0 {
-                return CheckResult::Proved;
             }
         }
         // Packed-struct fast-path: if the allocation is less aligned than
         // required, the concrete offset alone determines alignment.
         if let Some(ref prov) = value.provenance {
             let alloc = vm_state.alloc(prov.alloc_id);
-            if alloc.align < align {
-                if let Some(off) = prov.offset.as_u64() {
-                    if off % align != 0 {
-                        return CheckResult::Failed;
+            if let (Some(alloc_align_u64), Some(align_u64)) =
+                (alloc.align.simplify().as_u64(), align.simplify().as_u64())
+            {
+                if alloc_align_u64 < align_u64 {
+                    if let Some(off) = prov.offset.as_u64() {
+                        if off % align_u64 != 0 {
+                            return CheckResult::Failed;
+                        }
                     }
                 }
             }
         }
-        let align_term = Int::from_u64(vm_state.ctx, align);
+        let align_term = align;
         let zero = Int::from_u64(vm_state.ctx, 0);
         let local = Solver::new(vm_state.ctx);
         local.push();
@@ -117,14 +151,12 @@ impl PropertyChecker {
             );
             local.assert(&alloc.base._eq(&zero).not());
             local.assert(&alloc.base.ge(&zero));
-            if alloc.align > 1 {
-                let a = Int::from_u64(vm_state.ctx, alloc.align);
-                local.assert(&alloc.base.rem(&a)._eq(&zero));
+            if alloc.align.simplify().as_u64() != Some(1) {
+                local.assert(&alloc.base.rem(&alloc.align)._eq(&zero));
             }
         }
-        if let Some(known_align) = value.invariants.align_n {
-            let n = Int::from_u64(vm_state.ctx, known_align);
-            local.assert(&value.term.rem(&n)._eq(&zero));
+        if let Some(known_align) = value.invariants.align_n.as_ref() {
+            local.assert(&value.term.rem(known_align)._eq(&zero));
         }
         for cond in &vm_state.path_conditions {
             local.assert(cond);
@@ -133,7 +165,7 @@ impl PropertyChecker {
         local.assert(&negated);
         let r = match local.check() {
             z3::SatResult::Sat => CheckResult::Failed,
-            z3::SatResult::Unsat => CheckResult::Proved,
+            z3::SatResult::Unsat => CheckResult::ProvedBySmt,
             z3::SatResult::Unknown => CheckResult::Unknown,
         };
         local.pop(1);
@@ -161,7 +193,12 @@ impl PropertyChecker {
         if align <= 1 {
             return true;
         }
-        if let Some(n) = value.invariants.align_n {
+        if let Some(n) = value
+            .invariants
+            .align_n
+            .as_ref()
+            .and_then(|n| n.simplify().as_u64())
+        {
             if n >= align && n % align == 0 {
                 return true;
             }
@@ -177,9 +214,8 @@ impl PropertyChecker {
                     ._eq(&Int::add(vm_state.ctx, &[&alloc.base, &prov.offset])),
             );
             solver.assert(&alloc.base.ge(&zero));
-            if alloc.align > 1 {
-                let a = Int::from_u64(vm_state.ctx, alloc.align);
-                solver.assert(&alloc.base.rem(&a)._eq(&zero));
+            if alloc.align.simplify().as_u64() != Some(1) {
+                solver.assert(&alloc.base.rem(&alloc.align)._eq(&zero));
             }
         }
         for cond in &vm_state.path_conditions {
@@ -203,17 +239,17 @@ impl PropertyChecker {
             return CheckResult::Unknown;
         };
         if value.invariants.non_null {
-            return CheckResult::Proved;
+            return CheckResult::ProvedByRule;
         }
         if value.invariants.in_bounds {
-            return CheckResult::Proved;
+            return CheckResult::ProvedByRule;
         }
         // Pointers with non-external provenance point into known stack/heap
         // allocations whose base addresses are never zero.  Raw-pointer
         // parameters get external provenance which may be null.
         if let Some(ref prov) = value.provenance {
             if !vm_state.alloc(prov.alloc_id).is_external {
-                return CheckResult::Proved;
+                return CheckResult::ProvedByRule;
             }
         }
         let zero = Int::from_u64(vm_state.ctx, 0);
@@ -238,7 +274,7 @@ impl PropertyChecker {
             return CheckResult::Unknown;
         };
         if self.is_null(vm_state, checkpoint, place) {
-            CheckResult::Proved
+            CheckResult::ProvedByRule
         } else {
             CheckResult::Failed
         }
@@ -287,10 +323,10 @@ impl PropertyChecker {
         };
 
         if self.zst_guard(vm_state, checkpoint, property) {
-            return CheckResult::Proved;
+            return CheckResult::ProvedByRule;
         }
         if self.is_concrete_zst(vm_state, value.ty) {
-            return CheckResult::Proved;
+            return CheckResult::ProvedByRule;
         }
 
         // Zero-element access (`Allocated(p, T, 0)`) is trivially satisfied:
@@ -298,8 +334,8 @@ impl PropertyChecker {
         // provenance has been lost through a cast.  Mirrors the `count == 0`
         // fast-path in `check_in_bound` and covers `from_raw_parts(ptr, 0)`
         // (e.g. `Option::as_slice` on `None`).
-        if self.count_is_zero(vm_state, checkpoint, property) {
-            return CheckResult::Proved;
+        if self.count_is_zero(vm_state, checkpoint, property, 2) {
+            return CheckResult::ProvedByRule;
         }
 
         let Some(alloc_id) = value.provenance_alloc_id() else {
@@ -329,7 +365,19 @@ impl PropertyChecker {
         let alloc = vm_state.alloc(alloc_id);
         if let (Some(alloc_elem_ty), Some(req_ty)) = (alloc.element_ty, required_ty) {
             if self.alloc_elem_is_array_of(alloc_elem_ty, req_ty) {
-                return CheckResult::Proved;
+                return CheckResult::ProvedByRule;
+            }
+            // `MaybeUninit<T>` is `#[repr(transparent)]` over a union, so it has
+            // exactly the size/alignment of `T`.  An allocation of
+            // `MaybeUninit<T>` is therefore a valid allocation of `T` (and vice
+            // versa).  This lets `assume_init_ref`/`assume_init_mut`
+            // (`&[MaybeUninit<T>]` → `&[T]`) and `assume_init_drop` discharge
+            // `Allocated(p, T, n)` against the `MaybeUninit<T>` allocation whose
+            // symbolic size would otherwise be a distinct constant.
+            if maybe_uninit_inner(alloc_elem_ty) == Some(req_ty)
+                || maybe_uninit_inner(req_ty) == Some(alloc_elem_ty)
+            {
+                return CheckResult::ProvedByRule;
             }
             // Cross-type generic fast-path: when allocation element type
             // and required type are both generic params (e.g. T vs U),
@@ -340,7 +388,20 @@ impl PropertyChecker {
                 (alloc_elem_ty.kind(), req_ty.kind()),
                 (TyKind::Param(_), TyKind::Param(_))
             ) {
-                return CheckResult::Proved;
+                return CheckResult::ProvedByRule;
+            }
+        }
+
+        // A live `&mut MaybeUninit<T>` (or `&MaybeUninit<T>`) reference points at
+        // a `MaybeUninit<T>` whose size/alignment equal `T`'s (`#[repr(transparent)]`
+        // over a union), so `Allocated(p, T, n)` holds regardless of the provenance
+        // the VM recorded for an iterator-deref pointer (`array_try_from_fn_ext`).
+        if let Some(req_ty) = required_ty {
+            let val_pointee = crate::helpers::mir_utils::pointee_ty(value.ty);
+            if val_pointee.and_then(maybe_uninit_inner) == Some(req_ty)
+                || maybe_uninit_inner(req_ty) == val_pointee
+            {
+                return CheckResult::ProvedByRule;
             }
         }
 
@@ -348,17 +409,53 @@ impl PropertyChecker {
         let size = vm_state.allocation_size(alloc_id).clone();
 
         if vm_state.alloc(alloc_id).is_external {
-            return CheckResult::Proved;
+            return CheckResult::ProvedByRule;
         }
 
         let access = self.access_bytes(vm_state, property, 1, 2, checkpoint, &value);
 
-        // Concrete sizes: direct comparison.
-        if let (Some(size_val), Some(access_val)) = (size.as_u64(), access.as_u64()) {
-            if size_val < access_val {
+        // A field-offset pointer (`byte_add(offset_of!())`) is allocated within
+        // the *field* it addresses: the accessed range must fit in the field's
+        // own size.  "The field lies inside its container" is a layout
+        // invariant that needs no proof here (and the container's generic
+        // layout may be unknown, e.g. `Option<T>`).
+        if value
+            .provenance
+            .as_ref()
+            .is_some_and(|prov| prov.is_field_offset)
+        {
+            let field_size = crate::helpers::mir_utils::pointee_ty(value.ty)
+                .map(|ty| vm_state.size_sym_read(ty))
+                .unwrap_or_else(|| Int::from_u64(vm_state.ctx, 1));
+            let solver = Solver::new(vm_state.ctx);
+            solver.push();
+            vm_state.assert_all(&solver);
+            solver.assert(&access.le(&field_size).not());
+            let r = match solver.check() {
+                SatResult::Unsat => CheckResult::ProvedBySmt,
+                SatResult::Sat => CheckResult::Failed,
+                _ => CheckResult::Unknown,
+            };
+            solver.pop(1);
+            return r;
+        }
+
+        // Concrete sizes and offset: direct byte-range comparison, no solver.
+        // The accessed range is `[offset, offset + access)`, which must fit in
+        // `[0, size)`.  The offset is a non-negative byte offset by provenance
+        // construction, so only the upper bound needs checking.
+        if let (Some(off), Some(size_val), Some(access_val)) = (
+            value
+                .provenance
+                .as_ref()
+                .and_then(|p| p.offset.simplify().as_u64()),
+            size.as_u64(),
+            access.as_u64(),
+        ) {
+            if off.saturating_add(access_val) > size_val {
                 return CheckResult::Failed;
             }
-            return CheckResult::Proved;
+            return CheckResult::ProvedByRule;
         }
 
         // Generic element type: both size and access use max(1) fallback,
@@ -371,6 +468,7 @@ impl PropertyChecker {
             .alloc(alloc_id)
             .element_ty
             .map_or(false, |ty| matches!(ty.kind(), TyKind::Param(_)));
+        let elem_size = vm_state.generic_elem_size(alloc_id);
         if alloc_elem_is_generic && !size.as_u64().is_some() && !access.as_u64().is_some() {
             return Self::allocation_covers_access(
                 vm_state,
@@ -379,17 +477,28 @@ impl PropertyChecker {
                 &base,
                 &size,
                 CheckResult::Unknown,
+                elem_size.as_ref(),
             );
         }
 
-        Self::allocation_covers_access(vm_state, &value, &access, &base, &size, CheckResult::Failed)
+        Self::allocation_covers_access(
+            vm_state,
+            &value,
+            &access,
+            &base,
+            &size,
+            CheckResult::Failed,
+            elem_size.as_ref(),
+        )
     }
 
     /// Prove that `value + access` fits within `[base, base + size)`.
     ///
     /// `on_sat` is the result when the overflow is satisfiable: `Failed` for
     /// concrete sizes, `Unknown` for generic-element allocations whose byte
-    /// layout cannot be resolved.
+    /// layout cannot be resolved.  `elem_size`, when present, is the *generic*
+    /// element-size term: the check is then discharged by a case split on `S = 0`
+    /// (ZST) vs `S ≥ 1` (non-ZST) rather than a single nonlinear query.
     fn allocation_covers_access<'ctx, 'tcx>(
         vm_state: &VmState<'ctx, 'tcx>,
         value: &VmValue<'ctx, 'tcx>,
@@ -397,15 +506,22 @@ impl PropertyChecker {
         base: &Int<'ctx>,
         size: &Int<'ctx>,
         on_sat: CheckResult,
+        elem_size: Option<&Int<'ctx>>,
     ) -> CheckResult {
+        let bound = Int::add(vm_state.ctx, &[base, size]);
+        let covered = Int::add(vm_state.ctx, &[&value.term, access]);
+        let negated = covered.le(&bound).not();
+
+        if let Some(s) = elem_size {
+            return Self::smt_check_size_split(vm_state, s, &negated, on_sat);
+        }
+
         let solver = Solver::new(vm_state.ctx);
         solver.push();
         vm_state.assert_all(&solver);
-        let bound = Int::add(vm_state.ctx, &[base, size]);
-        let covered = Int::add(vm_state.ctx, &[&value.term, access]);
-        solver.assert(&covered.le(&bound).not());
+        solver.assert(&negated);
         let r = match solver.check() {
-            SatResult::Unsat => CheckResult::Proved,
+            SatResult::Unsat => CheckResult::ProvedBySmt,
             SatResult::Sat => on_sat,
             _ => CheckResult::Unknown,
         };
@@ -421,18 +537,49 @@ impl PropertyChecker {
         property: &Property<'tcx>,
     ) -> CheckResult {
         if self.zst_guard(vm_state, checkpoint, property) {
-            return CheckResult::Proved;
+            return CheckResult::ProvedByRule;
         }
         let Some(value) = self.target_value(vm_state, checkpoint, property) else {
             return CheckResult::Unknown;
         };
         if self.is_concrete_zst(vm_state, value.ty) {
-            return CheckResult::Proved;
+            return CheckResult::ProvedByRule;
         }
 
-        // Compute the required init range: count * sizeof(T) bytes
+        // Zero elements: `Init(p, T, 0)` is vacuously satisfied (the empty
+        // range is trivially initialized, regardless of whether `p` is a
+        // dangling pointer), mirroring `check_allocated`'s fast-path.
+        let count_arg = if property.args().len() >= 3 { 2 } else { 1 };
+        if self.count_is_zero(vm_state, checkpoint, property, count_arg) {
+            return CheckResult::ProvedByRule;
+        }
+
+        // `Init(p, MaybeUninit<T>, n)` reduces to `Typed(p, MaybeUninit<T>)`:
+        // `MaybeUninit<T>` carries no validity invariant (any bit pattern is a
+        // valid `MaybeUninit<T>`), so there is nothing to "initialize" — the
+        // content need only be of type `MaybeUninit<T>`.  Mirrors the
+        // `ty_is_maybe_uninit` fast-path in `check_typed`; this is what lets a
+        // `&[MaybeUninit<T>]` slice satisfy `Init` without its contents being
+        // initialized.
+        if let Some(required_ty) = property.args().get(1).and_then(|a| {
+            if let PropertyArg::Ty(ty) = a {
+                Some(*ty)
+            } else {
+                None
+            }
+        }) {
+            if Self::ty_is_maybe_uninit(required_ty) {
+                return CheckResult::ProvedByRule;
+            }
+        }
+
+        // Compute the required init range: count * sizeof(T) bytes.  The
+        // two-argument form `Init(self, n)` carries no `T`; `access_bytes`
+        // falls back to the target's pointee element type.
         let access = if property.args().len() >= 3 {
-            Some(self.access_bytes(vm_state, property, 1, 2, checkpoint, &value))
+            Some(self.access_bytes(vm_state, property, 1, count_arg, checkpoint, &value))
+        } else if property.args().len() == 2 {
+            Some(self.access_bytes(vm_state, property, 0, count_arg, checkpoint, &value))
         } else {
             None
         };
@@ -462,7 +609,7 @@ impl PropertyChecker {
                         let all_init = (prov_off as usize..end as usize)
                             .all(|off| vm_state.is_byte_init(id, off));
                         if all_init && access_val > 0 {
-                            return CheckResult::Proved;
+                            return CheckResult::ProvedByRule;
                         }
                     }
                 }
@@ -481,10 +628,10 @@ impl PropertyChecker {
                         }
                     }
                     if access_term.as_u64().is_some() && size.as_u64().is_some() {
-                        return CheckResult::Proved;
+                        return CheckResult::ProvedByRule;
                     }
                 }
-                return CheckResult::Proved;
+                return CheckResult::ProvedByRule;
             }
             // as_ptr/as_mut_ptr on MaybeUninit → write operations don't need pre-init.
             if value.invariants.init
@@ -494,7 +641,7 @@ impl PropertyChecker {
                 && !vm_state.alloc(id).dead
             {
                 if crate::verify::api_classify::is_mem_copy_or_write(checkpoint.callee) {
-                    return CheckResult::Proved;
+                    return CheckResult::ProvedByRule;
                 }
             }
             // Check byte-level init: if all bytes in range are initialized
@@ -503,7 +650,7 @@ impl PropertyChecker {
                 let size_usize = (size_val as usize).min(4096);
                 let all_init = (0..size_usize).all(|off| vm_state.is_byte_init(id, off));
                 if all_init && size_val > 0 {
-                    return CheckResult::Proved;
+                    return CheckResult::ProvedByRule;
                 }
             }
         }
@@ -518,11 +665,11 @@ impl PropertyChecker {
                             (access_term.as_u64(), size.as_u64())
                         {
                             if access_val <= size_val {
-                                return CheckResult::Proved;
+                                return CheckResult::ProvedByRule;
                             }
                             // Required bytes exceed allocation → not fully init
                         } else {
-                            return CheckResult::Proved;
+                            return CheckResult::ProvedByRule;
                         }
                     }
                     // access=None: can't verify size, fall through
@@ -537,10 +684,10 @@ impl PropertyChecker {
                                 (access_term.as_u64(), size.as_u64())
                             {
                                 if access_val <= size_val {
-                                    return CheckResult::Proved;
+                                    return CheckResult::ProvedByRule;
                                 }
                             } else {
-                                return CheckResult::Proved;
+                                return CheckResult::ProvedByRule;
                             }
                         }
                     }
@@ -560,7 +707,7 @@ impl PropertyChecker {
             }
             if local.check() == SatResult::Unsat {
                 local.pop(1);
-                return CheckResult::Proved;
+                return CheckResult::ProvedByRule;
             }
             local.pop(1);
         }
@@ -640,17 +787,14 @@ impl PropertyChecker {
                     let is_param = origin.local.as_usize() <= vm_state.body.arg_count
                         && origin.local != Local::from_usize(0);
                     if is_param {
-                        return CheckResult::Proved;
+                        return CheckResult::ProvedByRule;
                     }
                 }
                 return CheckResult::Failed;
             }
             if let Some(origin) = vm_state.resolve_origin(&value) {
-                let is_raw_ptr = matches!(
-                    origin.kind,
-                    crate::verify::vm::alias::VmOriginKind::RawMutPtr
-                        | crate::verify::vm::alias::VmOriginKind::RawConstPtr
-                );
+                let is_raw_ptr =
+                    matches!(origin.kind, crate::verify::vm::alias::VmOriginKind::RawPtr);
                 if is_raw_ptr {
                     let is_field = origin.local.as_usize() > vm_state.body.arg_count;
                     if is_field {
@@ -662,12 +806,12 @@ impl PropertyChecker {
                             && vm_state.alloc(root_id).alive_assumed
                             && !vm_state.alloc(root_id).dead
                         {
-                            return CheckResult::Proved;
+                            return CheckResult::ProvedByRule;
                         }
                         if vm_state.allocations.iter().any(|a| a.alive_assumed) {
                             let root_is_external = vm_state.alloc(root_id).is_external;
                             if root_is_external {
-                                return CheckResult::Proved;
+                                return CheckResult::ProvedByRule;
                             }
                         }
                         // Only fail for raw pointer struct fields when the
@@ -717,7 +861,7 @@ impl PropertyChecker {
                                 return CheckResult::Failed;
                             }
                         }
-                        return CheckResult::Proved;
+                        return CheckResult::ProvedByRule;
                     }
                     // Raw pointer param: check if any ref param shares provenance.
                     let body = vm_state.body;
@@ -736,12 +880,12 @@ impl PropertyChecker {
                         return CheckResult::Failed;
                     }
                 }
-                return CheckResult::Proved;
+                return CheckResult::ProvedByRule;
             }
-            return CheckResult::Proved;
+            return CheckResult::ProvedByRule;
         }
         if value.invariants.non_null || value.invariants.init {
-            return CheckResult::Proved;
+            return CheckResult::ProvedByRule;
         }
         CheckResult::Unknown
     }

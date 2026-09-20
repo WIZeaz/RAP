@@ -32,6 +32,7 @@ use super::{
         attr::parse_rapx_attr,
     },
     path_extractor::PathExtractor,
+    type_invariants::build_type_invariants_from_params,
 };
 use crate::helpers::fn_info::get_adt_def_id_by_adt_method;
 use crate::helpers::mir_scan::{Checkpoint, collect_unsafe_callsites};
@@ -114,6 +115,15 @@ pub(crate) struct FunctionTarget<'tcx> {
     /// annotations on the struct definition.  Checked at constructor return
     /// blocks and at all path endpoints for non-constructor methods.
     pub struct_invariants: Vec<Property<'tcx>>,
+
+    /// Built-in type invariants (e.g. the synthesized `NonNull`/`Init`/`Alive`
+    /// slice invariant for `&[T]`/`&mut [T]` receivers and returns).
+    ///
+    /// Like [`struct_invariants`](Self::struct_invariants), these are assumed
+    /// at entry (via `caller_requires`) and re-proved at return so a mutation
+    /// that breaks them (e.g. an out-of-bounds write) is caught even without a
+    /// user-written `#[rapx::invariant]`.
+    pub type_invariants: Vec<Property<'tcx>>,
 
     /// Raw pointer dereference checks with their required safety properties.
     ///
@@ -399,13 +409,27 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
                         &mut visited,
                     );
                     if requires.is_empty() {
-                        let path = crate::helpers::name::get_cleaned_def_path_name(
-                            self.tcx,
-                            callee_def_id,
-                        );
-                        rap_warn!(
-                            "no safety contracts found for callee \"{path}\""
-                        );
+                        // Only warn for genuinely `unsafe` callees: a safe
+                        // function has no caller-side safety contract, so an
+                        // empty entry here is expected (e.g. a safe
+                        // `#[rapx::verify]` target whose body uses raw-pointer
+                        // derefs rather than unsafe callee calls).  Compiler
+                        // intrinsics (`extern "rust-intrinsic"`) have no MIR
+                        // and their safety is enforced by the type system, so
+                        // they never carry a JSON contract either.
+                        let is_intrinsic = self.tcx.intrinsic(callee_def_id).is_some();
+                        if self.tcx.fn_sig(callee_def_id).skip_binder().safety()
+                            == rustc_hir::Safety::Unsafe
+                            && !is_intrinsic
+                        {
+                            let path = crate::helpers::name::get_cleaned_def_path_name(
+                                self.tcx,
+                                callee_def_id,
+                            );
+                            rap_warn!(
+                                "no safety contracts found for callee \"{path}\""
+                            );
+                        }
                     } else {
                         let path = crate::helpers::name::get_cleaned_def_path_name(
                             self.tcx,
@@ -455,15 +479,10 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
             .collect();
 
         let mut caller_requires = self.get_fn_contracts(def_id);
-        // Supplement inline #[rapx::requires] with JSON contracts from the
-        // standard-library database so that `caller_requires` (used as the
-        // entry-point assumptions when verifying the function body) reflects
-        // the full documented safety contract.  Callee-side resolution is
-        // unchanged.
-        if is_std_crate_def_id(self.tcx, def_id) {
-            let json_contracts = super::contract::json::query_json_contracts(self.tcx, def_id);
-            caller_requires.extend(json_contracts);
-        }
+        // `get_fn_contracts` already resolves the entry contracts with the
+        // right precedence — inline `#[rapx::requires]`, then trait contracts,
+        // then the std JSON database (only when no annotation is present).
+        // Querying JSON again here would duplicate the annotation.
 
         let raw_ptr_deref_checks = build_raw_ptr_deref_checks(self.tcx, def_id);
         let static_mut_checks = build_static_mut_checks(self.tcx, def_id);
@@ -487,10 +506,11 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
         }
 
         // Standard-library type invariants: for each function parameter (and
-        // the return type for constructors), look up the type's invariants
-        // from std-type-invariants.json and add them as preconditions.
+        // the return type), look up the type's invariants from
+        // std-type-invariants.json (including the built-in `[T]` slice key)
+        // and add them as preconditions.
         let type_invariants = build_type_invariants_from_params(self.tcx, def_id);
-        caller_requires.extend(type_invariants);
+        caller_requires.extend(type_invariants.clone());
 
         FunctionTarget {
             def_id,
@@ -499,6 +519,7 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
             callee_requires,
             caller_requires,
             struct_invariants,
+            type_invariants,
             raw_ptr_deref_checks,
             static_mut_checks,
         }
@@ -763,6 +784,16 @@ impl<'tcx> Visitor<'tcx> for VerifyTargetCollector<'tcx> {
             }
         }
 
+        if !self.crate_name_matches(def_id) {
+            return;
+        }
+        self.crate_filter_matched = true;
+
+        if !self.module_path_matches(def_id) {
+            return;
+        }
+        self.module_filter_matched = true;
+
         let function_target = self.build_function_target(def_id);
 
         match self.mode {
@@ -785,16 +816,6 @@ impl<'tcx> Visitor<'tcx> for VerifyTargetCollector<'tcx> {
                 }
             }
         }
-
-        if !self.crate_name_matches(def_id) {
-            return;
-        }
-        self.crate_filter_matched = true;
-
-        if !self.module_path_matches(def_id) {
-            return;
-        }
-        self.module_filter_matched = true;
 
         self.push_function_target(function_target);
     }
@@ -1485,9 +1506,21 @@ fn build_raw_ptr_deref_checks<'tcx>(
             let ty = PropertyArg::Ty(info.pointee_ty);
             let count = PropertyArg::Expr(ContractExpr::Const(1));
 
-            let mut properties = if info.is_ref {
+            let mut properties = if info.is_ptr2ref {
                 vec![
+                    Property::new_atom(
+                        PropertyKind::Init,
+                        vec![target.clone(), ty.clone(), count.clone()],
+                    ),
                     Property::new_atom(PropertyKind::NonNull, vec![target.clone()]),
+                    Property::new_atom(
+                        PropertyKind::Allocated,
+                        vec![target.clone(), ty.clone(), count.clone()],
+                    ),
+                    Property::new_atom(
+                        PropertyKind::InBound,
+                        vec![target.clone(), ty.clone(), count.clone()],
+                    ),
                     Property::new_atom(PropertyKind::Align, vec![target.clone(), ty.clone()]),
                     {
                         let mut p = Property::new_atom(PropertyKind::Alias, vec![target.clone()]);
@@ -1509,7 +1542,7 @@ fn build_raw_ptr_deref_checks<'tcx>(
                 ]
             };
 
-            if info.is_read && !info.is_ref {
+            if info.is_read && !info.is_ptr2ref {
                 properties.push(Property::new_atom(PropertyKind::Typed, vec![target, ty]));
             }
 
@@ -1521,6 +1554,7 @@ fn build_raw_ptr_deref_checks<'tcx>(
                     args: vec![info.ptr_operand],
                     kind: crate::helpers::mir_scan::CheckpointKind::RawPtrDeref,
                     destination: Some(info.destination),
+                    is_mut_ref: info.is_mut_ref,
                 },
                 properties,
             )
@@ -1570,149 +1604,12 @@ fn build_static_mut_checks<'tcx>(
                     args: vec![info.ptr_operand],
                     kind: crate::helpers::mir_scan::CheckpointKind::StaticMutAccess,
                     destination: None,
+                    is_mut_ref: false,
                 },
                 properties,
             )
         })
         .collect()
-}
-
-/// For each function parameter (and the return type), look up the type's
-/// invariants from `std-type-invariants.json` and create preconditions.
-fn build_type_invariants_from_params<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    def_id: DefId,
-) -> Vec<Property<'tcx>> {
-    let db = crate::verify::contract::json::get_std_type_invariants();
-    if db.is_empty() {
-        return Vec::new();
-    }
-
-    let fn_sig = tcx.fn_sig(def_id).skip_binder();
-    let inputs = fn_sig.inputs().skip_binder();
-    let output = fn_sig.output().skip_binder();
-
-    let mut results = Vec::new();
-
-    // Use the existing signature parser for parameter names.
-    let (param_names, _param_tys) = crate::helpers::name::parse_signature(tcx, def_id);
-
-    // Add invariants for each parameter
-    for (index, &param_ty) in inputs.iter().enumerate() {
-        if param_ty.is_primitive() {
-            continue;
-        }
-        let param_name = param_names.get(index).cloned().unwrap_or_default();
-        let type_path = type_path_key(tcx, param_ty);
-        collect_type_invariants(tcx, def_id, &db, &type_path, &param_name, &mut results);
-    }
-
-    // Also add invariants for the return type
-    if !output.is_unit() && !output.is_primitive() {
-        let type_path = type_path_key(tcx, output);
-        collect_type_invariants(tcx, def_id, &db, &type_path, "return", &mut results);
-    }
-
-    results
-}
-
-/// Look up the type path in the DB and add instantiated invariants to `results`.
-fn collect_type_invariants<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    def_id: DefId,
-    db: &std::collections::HashMap<String, crate::verify::contract::json::TypeInvariantEntry>,
-    type_path: &str,
-    param_name: &str,
-    results: &mut Vec<Property<'tcx>>,
-) {
-    if let Some(entry) = db.get(type_path) {
-        for prop_entry in &entry.invariants {
-            if let Some(property) = instantiate_type_invariant(tcx, def_id, prop_entry, param_name)
-            {
-                results.push(property);
-            }
-        }
-    }
-    // Also try with common alloc/std prefixes
-    for prefix in ["alloc::", "std::"] {
-        let prefixed = format!("{prefix}{type_path}");
-        if prefixed != type_path {
-            if let Some(entry) = db.get(&prefixed) {
-                for prop_entry in &entry.invariants {
-                    if let Some(property) =
-                        instantiate_type_invariant(tcx, def_id, prop_entry, param_name)
-                    {
-                        results.push(property);
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Create a property from a type invariant entry, substituting the parameter name.
-fn instantiate_type_invariant<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    def_id: DefId,
-    entry: &crate::verify::contract::json::JsonProperty,
-    param_name: &str,
-) -> Option<Property<'tcx>> {
-    let mut exprs: Vec<syn::Expr> = Vec::new();
-    for arg_str in &entry.args {
-        // Substitute the `$self` placeholder with the actual parameter name
-        // (or "return"), so e.g. "$self.0 != 0" becomes "param.0 != 0".
-        let substituted = arg_str.replace("$self", param_name);
-        // Substitute struct field references like "0" → "param_name.0"
-        let resolved = if is_numeric_field_access(&substituted) {
-            format!("{}.{}", param_name, substituted)
-        } else {
-            substituted
-        };
-        match syn::parse_str::<syn::Expr>(&resolved) {
-            Ok(expr) => exprs.push(expr),
-            Err(_) => {
-                rap_debug!(
-                    "  [type-invariant] failed to parse arg '{}' for tag {}",
-                    resolved,
-                    entry.tag
-                );
-                return None;
-            }
-        }
-    }
-    if exprs.is_empty() {
-        return None;
-    }
-    let mut property = Property::new(tcx, def_id, &entry.tag, &exprs);
-    property.apply_kind(entry.kind.as_deref());
-    if !matches!(
-        property.kind(),
-        Some(crate::verify::contract::PropertyKind::Unknown)
-    ) {
-        Some(property)
-    } else {
-        None
-    }
-}
-
-/// Check if a string looks like a numeric field access (e.g. "0").
-fn is_numeric_field_access(s: &str) -> bool {
-    let trimmed = s.trim();
-    !trimmed.is_empty()
-        && trimmed
-            .split('.')
-            .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()))
-}
-
-/// Generate a normalised type path key for lookups in the type-invariants DB.
-fn type_path_key<'tcx>(tcx: TyCtxt<'tcx>, ty: rustc_middle::ty::Ty<'tcx>) -> String {
-    match ty.kind() {
-        rustc_middle::ty::TyKind::Adt(adt_def, _) => {
-            let path = tcx.def_path_str(adt_def.did());
-            path
-        }
-        _ => format!("{ty:?}"),
-    }
 }
 
 fn is_drop_impl(tcx: TyCtxt<'_>, fn_did: DefId) -> bool {

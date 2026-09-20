@@ -1,28 +1,5 @@
 {
-  "core::num::NonZero": {
-    "comment": "NonZero integer \u2014 inner value must be non-zero",
-    "invariants": [
-      {
-        "tag": "ValidNum",
-        "args": [
-          "$self.0 != 0"
-        ]
-      }
-    ]
-  },
   "core::num::nonzero::NonZero": {
-    "comment": "NonZero integer (full path) \u2014 inner value must be non-zero",
-    "invariants": [
-      {
-        "tag": "ValidNum",
-        "args": [
-          "$self.0 != 0"
-        ]
-      }
-    ]
-  },
-  "std::num::NonZero": {
-    "comment": "NonZero integer (std path) \u2014 inner value must be non-zero",
     "invariants": [
       {
         "tag": "ValidNum",
@@ -33,7 +10,6 @@
     ]
   },
   "core::ptr::non_null::NonNull": {
-    "comment": "NonNull pointer \u2014 inner raw pointer must be non-null",
     "invariants": [
       {
         "tag": "NonNull",
@@ -42,6 +18,44 @@
         ]
       }
     ]
+  },
+  "[T]": {
+    "invariants": [
+      {
+        "tag": "NonNull",
+        "args": [
+          "$self"
+        ]
+      },
+      {
+        "tag": "Align",
+        "args": [
+          "$self",
+          "$elem"
+        ]
+      },
+      {
+        "tag": "ValidNum",
+        "args": [
+          "size_of($elem) * len($self) <= isize::MAX"
+        ]
+      },
+      {
+        "tag": "Allocated",
+        "args": [
+          "$self",
+          "$elem",
+          "len($self)"
+        ]
+      },
+      {
+        "tag": "Init",
+        "args": [
+          "$self",
+          "$elem",
+          "len($self)"
+        ]
+      }
+    ]
   }
 }
-

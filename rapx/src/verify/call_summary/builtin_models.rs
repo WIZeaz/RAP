@@ -60,6 +60,7 @@ static REGISTRY: &[Entry] = &[
     // `reserve`/`reserve_exact` — which are not — for the shared
     // write-to-buffer model.)
     ED!(api_classify::is_vec_alloc_constructor, eff_new_allocation),
+    ED!(api_classify::is_box_alloc_ctor, eff_box_alloc),
     // `into_vec` / `box_assume_init_into_vec_unsafe`: needed on older
     // toolchains where `vec![…]` literals lower to `into_vec` (not `from_elem`).
     ED!(api_classify::is_vec_from_box, eff_vec_from_box),
@@ -99,6 +100,8 @@ static REGISTRY: &[Entry] = &[
     // from the source). Raw-pointer `cast` is excluded (`is_as_ptr_valid`)
     // because it only reinterprets the address and is left to MIR inlining.
     ED!(api_classify::is_as_ptr_valid, eff_alias_ptr),
+    // `str::as_bytes` reinterprets `&str` as `&[u8]` (same data pointer + len).
+    ED!(api_classify::is_str_as_bytes, eff_alias_arg0),
     // Slice / collection queries.
     ED!(api_classify::is_len, eff_len),
     ED!(api_classify::is_capacity, eff_len),
@@ -132,6 +135,8 @@ static REGISTRY: &[Entry] = &[
     ED!(api_classify::is_from_raw_parts, eff_from_raw_parts),
     ED!(api_classify::is_align_offset, eff_align_offset),
     ED!(api_classify::is_cstr_from_ptr, eff_alias_arg0),
+    ED!(api_classify::is_slice_range, eff_slice_range),
+    ED!(api_classify::is_mem_replace, eff_mem_replace),
     // Layout accessor (`align_of`): returns a power of two.
     ED!(api_classify::is_layout_align, eff_layout_align),
     // Local re-implementations (std-challenge suites' `_ext` fns): matched by
@@ -213,6 +218,7 @@ fn eff_sliceindex_get_unchecked(ctx: &EffCtx<'_, '_>) -> Vec<CallEffect> {
         base_arg: 1,
         offset_arg: 0,
         stride: destination_stride(ctx.tcx, ctx.caller, ctx.dest),
+        dereferenceable: true,
     }]
 }
 
@@ -274,6 +280,7 @@ fn eff_ptr_arith(
             base_arg: 0,
             offset_arg: 1,
             stride,
+            dereferenceable: false,
         },
     };
     vec![effect]
@@ -398,6 +405,14 @@ fn eff_split_at(_: &EffCtx<'_, '_>) -> Vec<CallEffect> {
     ]
 }
 
+fn eff_slice_range(_: &EffCtx<'_, '_>) -> Vec<CallEffect> {
+    vec![CallEffect::ReturnRange { bounds_arg: 1 }]
+}
+
+fn eff_mem_replace(_: &EffCtx<'_, '_>) -> Vec<CallEffect> {
+    vec![CallEffect::ReturnDerefArg { arg: 0 }]
+}
+
 fn eff_from_raw_parts(ctx: &EffCtx<'_, '_>) -> Vec<CallEffect> {
     let elem = from_raw_parts_elem_size(ctx.tcx, ctx.caller, ctx.dest);
     let mut eff = vec![
@@ -427,6 +442,10 @@ fn eff_new_allocation(ctx: &EffCtx<'_, '_>) -> Vec<CallEffect> {
         size_arg: 1,
         elem_size: elem,
     }]
+}
+
+fn eff_box_alloc(_ctx: &EffCtx<'_, '_>) -> Vec<CallEffect> {
+    vec![CallEffect::ReturnBoxAllocation]
 }
 
 fn eff_new_allocation_from_cap(ctx: &EffCtx<'_, '_>) -> Vec<CallEffect> {

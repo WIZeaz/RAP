@@ -29,11 +29,11 @@ use rustc_hir::def_id::{CrateNum, LOCAL_CRATE};
 use syn::Expr;
 use syn::visit_mut::{self, VisitMut};
 
-use super::types::{ContractExpr, Property, PropertyArg, PropertyKind};
+use super::types::{AtomProperty, ContractExpr, ContractKind, Property, PropertyArg, PropertyKind};
 
 /// A single argument in a compound body: a reference to a formal parameter, or a
 /// literal (kept as source text, re-parsed as `syn::Expr` at expansion time).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum CompoundArg {
     Param(usize),
     Lit(String),
@@ -398,6 +398,120 @@ fn expand_compound_body<'tcx>(
 
 fn unknown_property<'tcx>() -> Property<'tcx> {
     Property::new_atom(PropertyKind::Unknown, Vec::new())
+}
+
+// ── Subsumption (one-way weakening) ───────────────────────────
+
+/// Cached builtin subsumption map (see [`subsumption_closure`]).
+fn builtin_subsumptions_map() -> &'static HashMap<String, CompoundSpec> {
+    static BUILTIN: OnceLock<HashMap<String, CompoundSpec>> = OnceLock::new();
+    BUILTIN.get_or_init(|| {
+        parse_compounds(include_str!("assets/std-subsumption.rs"))
+            .into_iter()
+            .map(|c| (c.name.clone(), c))
+            .collect()
+    })
+}
+
+/// Apply the builtin subsumption rules to an asserted fact: a stronger
+/// primitive also asserts its weaker consequences — a one-way weakening, unlike
+/// the `≡` compound equivalences above.  The rules are declared declaratively
+/// in `std-subsumption.rs` with the same `Name(params) { body }` syntax; the
+/// head is an existing primitive tag and the body a pure conjunction of weaker
+/// primitive calls whose parameters map positionally to the head's arguments
+/// (e.g. `Init(p, T, n) ⇒ Typed(p, T)`).  Pointer-validity primitives
+/// (`NonNull`/`Allocated`/`InBound`) are deliberately *not* implied: they are
+/// orthogonal requirements stated explicitly by contracts.
+///
+/// Returns the *transitive closure* of the subsumption relation applied to
+/// `atom`, deduplicated: each weaker consequence appears exactly once.
+pub(crate) fn subsumption_closure<'tcx>(atom: &AtomProperty<'tcx>) -> Vec<AtomProperty<'tcx>> {
+    let Some(head_tag) = super::spec::tag_name_for_kind(atom.kind) else {
+        return Vec::new();
+    };
+
+    // BFS over the subsumption graph, tracking `(tag, args)` pairs at the
+    // declared level, where `args` stay positionally relative to the original
+    // `atom` (substitution keeps them as `Param(i)`/`Lit`).  `CompoundArg` is
+    // `Eq + Hash`, so the pair is a valid dedup key.
+    let mut out: Vec<AtomProperty<'tcx>> = Vec::new();
+    let mut seen: HashSet<(String, Vec<CompoundArg>)> = HashSet::new();
+    let mut queue: Vec<(String, Vec<CompoundArg>)> = Vec::new();
+    if let Some(spec) = builtin_subsumptions_map().get(head_tag) {
+        queue.extend(flatten_subsumption_body(&spec.body));
+    }
+    let mut cursor = 0;
+    while cursor < queue.len() {
+        let (tag, args) = queue[cursor].clone();
+        cursor += 1;
+        if !seen.insert((tag.clone(), args.clone())) {
+            continue;
+        }
+        if let Some(kind) = super::spec::find_spec(&tag).map(|s| s.kind) {
+            if let Some(resolved) = resolve_subsumption_args(&args, atom) {
+                out.push(AtomProperty {
+                    kind,
+                    args: resolved,
+                    contract_kind: ContractKind::Precond,
+                    for_each: None,
+                    origin: None,
+                });
+            }
+        }
+        // Enqueue this tag's own consequences, substituting its params with the
+        // actual `args` passed to it (kept relative to `atom`).
+        if let Some(spec) = builtin_subsumptions_map().get(&tag) {
+            for (child_tag, child_args) in flatten_subsumption_body(&spec.body) {
+                let substituted: Vec<CompoundArg> = child_args
+                    .into_iter()
+                    .map(|a| match a {
+                        CompoundArg::Param(j) => args
+                            .get(j)
+                            .cloned()
+                            .unwrap_or(CompoundArg::Lit(String::new())),
+                        lit @ CompoundArg::Lit(_) => lit,
+                    })
+                    .collect();
+                queue.push((child_tag, substituted));
+            }
+        }
+    }
+    out
+}
+
+/// Resolve a subsumption body's `(tag, args)` — whose `args` are `Param(i)`
+/// indices into `atom`'s own arguments — into concrete `PropertyArg`s.
+fn resolve_subsumption_args<'tcx>(
+    args: &[CompoundArg],
+    atom: &AtomProperty<'tcx>,
+) -> Option<Vec<PropertyArg<'tcx>>> {
+    let mut resolved: Vec<PropertyArg<'tcx>> = Vec::with_capacity(args.len());
+    for a in args {
+        match a {
+            CompoundArg::Param(i) => match atom.args.get(*i) {
+                Some(pa) => resolved.push(pa.clone()),
+                None => return None,
+            },
+            CompoundArg::Lit(s) => {
+                rap_warn!("subsumption body literal `{s}` unsupported; skipping");
+                return None;
+            }
+        }
+    }
+    Some(resolved)
+}
+
+/// Flatten a subsumption body (a pure conjunction of primitive calls) into a
+/// list of `(tag, args)` pairs.
+fn flatten_subsumption_body(body: &CompoundBody) -> Vec<(String, Vec<CompoundArg>)> {
+    match body {
+        CompoundBody::And(parts) => parts.iter().flat_map(flatten_subsumption_body).collect(),
+        CompoundBody::Call { tag, args } => vec![(tag.clone(), args.clone())],
+        CompoundBody::Or(_) => {
+            rap_warn!("subsumption body must be a conjunction (no `||`); ignoring disjunction");
+            Vec::new()
+        }
+    }
 }
 
 // ── Registry ───────────────────────────────────────────────────

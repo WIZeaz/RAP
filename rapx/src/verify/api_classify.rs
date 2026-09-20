@@ -17,6 +17,7 @@
 //! without the false positives of per-call-site name matching.
 
 use rustc_hir::def_id::DefId;
+use rustc_middle::ty::Ty;
 
 /// Whether `callee` is `Some` and matches any item in the (Option<DefId>) list.
 fn any_of(callee: Option<DefId>, items: &[Option<DefId>]) -> bool {
@@ -119,6 +120,12 @@ pub(crate) fn is_raw_ptr_cast(callee: Option<DefId>) -> bool {
 /// address (preserving null-ness) and are left to MIR inlining.
 pub fn is_as_ptr_valid(callee: Option<DefId>) -> bool {
     is_as_ptr(callee) && !is_raw_ptr_cast(callee)
+}
+
+/// `str::as_bytes`: reinterprets `&str` as `&[u8]` — same data pointer and
+/// byte length, so the result aliases the argument.
+pub fn is_str_as_bytes(callee: Option<DefId>) -> bool {
+    any_of(callee, &[crate::def_id::str_as_bytes()])
 }
 
 // ── Pointer arithmetic ────────────────────────────────────────────
@@ -409,6 +416,7 @@ pub fn is_vec_from_box(callee: Option<DefId>) -> bool {
         callee,
         &[
             crate::def_id::slice_into_vec(),
+            #[cfg(rapx_ge_100)]
             crate::def_id::box_assume_init_into_vec_unsafe(),
         ],
     )
@@ -417,6 +425,11 @@ pub fn is_vec_from_box(callee: Option<DefId>) -> bool {
 /// [`crate::def_id::with_capacity_fns`].
 pub fn is_vec_with_capacity(callee: Option<DefId>) -> bool {
     any_fn(callee, crate::def_id::with_capacity_fns())
+}
+/// `Box::new` / `new_in` / `new_uninit` / `new_uninit_in` (and `try_` variants)
+/// — fresh heap allocation constructors.
+pub fn is_box_alloc_ctor(callee: Option<DefId>) -> bool {
+    any_fn(callee, crate::def_id::box_alloc_ctors())
 }
 pub fn is_into_boxed_slice(callee: Option<DefId>) -> bool {
     any_of(callee, &[crate::def_id::vec_into_boxed_slice()])
@@ -559,6 +572,22 @@ pub fn is_std_nonnull(def_id: DefId) -> bool {
 pub fn is_maybe_uninit_type(def_id: DefId) -> bool {
     crate::def_id::maybe_uninit_types().contains(&def_id)
 }
+
+/// Whether `ty` (peeling through `&` / `*mut` / `*const` / `[T]` / `[T; N]`) is
+/// `MaybeUninit<...>`, i.e. carries no validity invariant (any bit pattern is a
+/// valid value).  Shared by the VM (`init_parameters`) and the `Typed` checker.
+pub fn is_maybe_uninit_ty(ty: Ty<'_>) -> bool {
+    use rustc_middle::ty::TyKind;
+    let mut t = ty;
+    loop {
+        match t.kind() {
+            TyKind::Slice(e) | TyKind::Array(e, _) => t = *e,
+            TyKind::RawPtr(e, _) | TyKind::Ref(_, e, _) => t = *e,
+            TyKind::Adt(adt, _) => return is_maybe_uninit_type(adt.did()),
+            _ => return false,
+        }
+    }
+}
 pub fn is_std_iter_or_itermut(def_id: DefId) -> bool {
     crate::def_id::iter_types().contains(&def_id)
 }
@@ -644,4 +673,16 @@ pub fn is_slice_get_unchecked(callee: Option<DefId>) -> bool {
 /// argument 0.
 pub fn is_sliceindex_get_unchecked(callee: Option<DefId>) -> bool {
     any_fn(callee, crate::def_id::sliceindex_get_unchecked_fns())
+}
+
+/// Whether `callee` is `slice::range(range, bounds)` — the range normalizer that
+/// returns `Range { start, end }` with `0 <= start <= end <= bounds.end`.
+pub fn is_slice_range(callee: Option<DefId>) -> bool {
+    any_fn(callee, crate::def_id::slice_range_fns())
+}
+
+/// Whether `callee` is `mem::replace(dest, src)` — returns `*dest` (the old
+/// value), so the summary must deref the reference argument.
+pub fn is_mem_replace(callee: Option<DefId>) -> bool {
+    any_of(callee, &[crate::def_id::replace()])
 }

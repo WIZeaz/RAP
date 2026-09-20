@@ -18,6 +18,7 @@ unsound_tests! {
     align_unsound_15: "verify_units/align_unsound_15" => "unsound_four_phase_scc_alignment" => "Align",
     align_unsound_16: "verify_units/align_unsound_16" => "unsound_trait_bound_cross_cast" => "Align",
     align_unsound_17: "verify_units/align_unsound_17" => "unsound_contract_type_param_binds_generic" => "Align",
+    align_unsound_18: "verify_units/align_unsound_18" => "unsound_unbounded_generic_cross_cast" => "Align",
 }
 
 // ================ ValidCStr Sound Cases =============
@@ -30,6 +31,7 @@ sound_tests! {
     validcstring_std_sound_06: "verify_units/validcstring_std_sound_06" => "sound_vec_with_nul_from_variables",
     validcstring_std_sound_07: "verify_units/validcstring_std_sound_07" => "sound_loop_builds_valid_c_string",
     validcstring_std_sound_08: "verify_units/validcstring_std_sound_08" => "sound_from_ptr_suffix_after_add",
+    validcstring_std_sound_09: "verify_units/validcstring_std_sound_subslice" => "sound_subslice_cstr",
 }
 
 // ================ ValidCStr Unsound Cases =============
@@ -42,6 +44,7 @@ unsound_tests! {
     validcstring_std_unsound_06: "verify_units/validcstring_std_unsound_06" => "unsound_vec_with_variable_interior_nul" => "ValidCStr",
     validcstring_std_unsound_07: "verify_units/validcstring_std_unsound_07" => "unsound_loop_writes_interior_nul" => "ValidCStr",
     validcstring_std_unsound_08: "verify_units/validcstring_std_unsound_08" => "unsound_nested_scc_switches_to_invalid" => "ValidCStr",
+    validcstring_std_unsound_10: "verify_units/validcstring_std_unsound_subslice" => "unsound_subslice_cstr" => "ValidCStr",
 }
 
 // ================ ValidString Sound Cases =============
@@ -147,6 +150,13 @@ sound_tests! {
     inbound_sound_09: "verify_units/inbound_sound_9"  => "sound_std_get_unchecked_sliceindex",
     inbound_sound_10: "verify_units/inbound_sound_10" => "sound_std_range_get_unchecked",
     inbound_sound_11: "verify_units/inbound_sound_11" => "sound_vec_from_raw_parts_inbound",
+    // `index - 1` is in bounds when `index >= 1` and `InBound(data, index)`
+    // records the numeric `index < len` bound.
+    inbound_sound_12: "verify_units/inbound_derived_index_1" => "derived_index_minus_one",
+    // ZST elements (`()`) have byte size 0, but slice length is tracked by
+    // `slice_len` (element count), not `size / elem_size`.
+    inbound_sound_13: "verify_units/inbound_sound_zst" => "sound_zst_slice_len",
+    inbound_sound_14: "verify_units/inbound_sound_zst" => "sound_zst_index_in_bounds",
 }
 
 // ================ InBound Unsound Cases =============
@@ -264,6 +274,26 @@ unsound_hazard_tests! {
     alias_unsound_16: "verify_units/alias_unsound_16" => "unsound_vec_reserve_while_raw_slice_live" => "Alias",
     alias_unsound_18: "verify_units/alias_unsound_18" => "as_bytes_mut_unsound" => "Alias",
     alias_unsound_19: "verify_units/alias_unsound_19" => "as_bytes_mut_ptr_missing_alias" => "Alias",
+    alias_unsound_23: "verify_units/alias_unsound_23" => "unsound_const_slice_then_cast_write" => "Alias",
+    alias_unsound_25: "verify_units/alias_unsound_25" => "Node::next_mut" => "Alias",
+    alias_unsound_26: "verify_units/alias_unsound_26" => "Node::get_next" => "Alias",
+    alias_unsound_27: "verify_units/alias_unsound_27" => "Outer::get" => "Alias",
+}
+
+// An *independent* `*mut T` must be assumed to alias the shared `&[T]`
+// (raw pointers carry no borrow information): Ptr2Ref from it is an Alias
+// hazard, not discharged by the presence of a shared reference.  The raw
+// pointer is also not known non-null (the `Init` requires does not imply
+// `NonNull` in the current model), so both properties are unproved.
+#[test]
+fn alias_unsound_21() {
+    let output = run_with_args("verify_units/alias_unsound_21", CMD_VERIFY_TARGETED);
+    assert_unproved_exclusive_with_result(
+        &output,
+        "unsound_independent_mut_ptr_aliases_shared",
+        &["Alias", "NonNull"],
+        "UNSOUND",
+    );
 }
 
 // ================ NonOverlap Sound Cases =============
@@ -494,7 +524,7 @@ fn alive_unsound_02() {
     assert_unproved_exclusive(
         &output,
         "slice_tied_to_unrelated_host",
-        &["ValidNum", "Alive", "ValidPtr", "Init", "NonNull", "Alias"],
+        &["ValidNum", "Alive", "ValidPtr", "Init", "NonNull", "Alias", "Allocated"],
     );
 }
 
@@ -617,7 +647,33 @@ fn alias_unsound_02() {
 #[test]
 fn alias_unsound_20() {
     let output = run_with_args("verify_units/alias_unsound_20", CMD_VERIFY_TARGETED);
-    assert_unproved_exclusive_with_result(&output, "as_bytes_mut_ptr_len_missing_alias", &["Alias", "ValidNum"], "UNSOUND");
+    assert_unproved_exclusive_with_result(&output, "as_bytes_mut_ptr_len_missing_alias", &["Alias", "ValidNum", "Allocated"], "UNSOUND");
+}
+
+// `&*p` on a one-past-end pointer: the raw-ptr-deref checkpoint checks
+// `NonNull + Allocated + InBound`, so the out-of-bounds deref is rejected via
+// `InBound | Failed` (the pointer has provenance, so `Allocated` holds, but the
+// one-past-end access exceeds the allocation).
+#[test]
+fn alias_unsound_22() {
+    let output = run_with_args("verify_units/alias_unsound_22", CMD_VERIFY_TARGETED);
+    assert_unproved_exclusive_with_result(
+        &output,
+        "unsound_oob_deref_missing_validptr",
+        &["InBound"],
+        "UNSOUND",
+    );
+}
+
+#[test]
+fn alias_unsound_24() {
+    let output = run_with_args("verify_units/alias_unsound_24", CMD_VERIFY_TARGETED);
+    assert_unproved_exclusive_with_result(
+        &output,
+        "unsound_shared_slice_cast_write",
+        &["Alias", "Allocated"],
+        "UNSOUND",
+    );
 }
 
 // Custom test: from_raw_parts wrong element type causes multiple failures
@@ -642,7 +698,7 @@ fn alias_unsound_06() {
 #[test]
 fn alias_unsound_07() {
     let output = run_with_args("verify_units/alias_unsound_07", &["verify"]);
-    assert_unproved_exclusive(&output, "make_mut_slice", &["Alias", "Alive", "Init", "NonNull", "ValidPtr", "ValidNum"]);
+    assert_unproved_exclusive(&output, "make_mut_slice", &["Alias", "Alive", "Init", "NonNull", "ValidPtr", "ValidNum", "Allocated"]);
 }
 
 // ================ NonOverlap Unsound Cases =============

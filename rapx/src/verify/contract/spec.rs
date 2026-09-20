@@ -153,7 +153,7 @@ static SPECS: &[PropertySpec] = &[
     ps(
         "Init",
         PropertyKind::Init,
-        &[&[Target, Ty, Expr]],
+        &[&[Target, Ty, Expr], &[Target, Expr]],
         ContractKind::Precond,
         BuildKind::Uniform,
         "forall i in 0..{2}: *({0} + i*sizeof({1})) |= type_invariant({1}), and the {2} value(s) are initialized",
@@ -357,6 +357,11 @@ static SPECS: &[PropertySpec] = &[
 
 pub(crate) fn find_spec(name: &str) -> Option<&'static PropertySpec> {
     SPECS.iter().find(|s| s.tag == name)
+}
+
+/// The first tag name that maps to `kind` (the inverse of [`find_spec`]).
+pub(crate) fn tag_name_for_kind(kind: PropertyKind) -> Option<&'static str> {
+    SPECS.iter().find(|s| s.kind == kind).map(|s| s.tag)
 }
 
 /// The canonical meaning template for a property kind (the first tag that maps

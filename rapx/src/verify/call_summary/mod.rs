@@ -80,6 +80,10 @@ pub(crate) enum CallEffect {
         base_arg: usize,
         offset_arg: usize,
         stride: Option<u64>,
+        /// Whether the result is a *dereferenceable* pointer (its contract
+        /// guarantees strict in-bounds, e.g. `SliceIndex::get_unchecked`), as
+        /// opposed to plain `add` arithmetic whose result may be one-past-end.
+        dereferenceable: bool,
     },
     /// The return value is `base - offset * stride`.
     ReturnPointerSub {
@@ -109,6 +113,12 @@ pub(crate) enum CallEffect {
     /// (models `Vec::len` and any `(*self).field` getter; the field index is
     /// derived straight from the callee's MIR).
     ReturnFieldOfArg { arg: usize, field: usize },
+    /// The return value is field `field` of the pointee of argument `arg`,
+    /// minus `offset` elements. Models an iterator's `next_back_unchecked`,
+    /// which mutates its `end_or_len` field via `pre_dec_end(offset)` before
+    /// returning it — so the returned pointer is `field - offset` elements past
+    /// the stored field value.
+    ReturnFieldOfArgSub { arg: usize, field: usize, offset: u64 },
     /// The return value is `min(lhs_arg, rhs_arg)`, satisfying
     /// `return <= lhs_arg` and `return <= rhs_arg`.
     ReturnMin { lhs_arg: usize, rhs_arg: usize },
@@ -157,6 +167,13 @@ pub(crate) enum CallEffect {
     /// this does not require a pointer argument — used for constructors like
     /// `Vec::from_elem(init, count)` that allocate fresh memory.
     ReturnNewAllocation { size_arg: usize, elem_size: u64 },
+    /// `Box::new` / `Box::new_in` / `Box::new_uninit` / `Box::new_uninit_in`
+    /// (and `try_` variants): allocate a fresh heap buffer of `size_of::<T>()`
+    /// bytes and return a `Box` whose pointer field backs it.  These have MIR
+    /// available but carry a `match` on the allocator's `Result`, which the
+    /// inline heuristic rejects as a semantic branch, so a direct effect is the
+    /// only way the fresh allocation's provenance reaches the `NonNull`.
+    ReturnBoxAllocation,
     /// Like ReturnNewAllocation but the length is carried by the argument
     /// itself (a Box fat pointer) rather than a separate count argument.
     /// Used for `into_vec` / `box_assume_init_into_vec_unsafe`.
@@ -178,7 +195,7 @@ pub(crate) enum CallEffect {
     /// The call validates that every element of the array argument `indices_arg`
     /// is `< args[len_arg]` and that the elements are pairwise distinct, returning
     /// `Err` otherwise.  On the `Ok` continuation the caller may assume
-    /// `InBound(index_access(slice_of(len_arg), indices_arg))` and
+    /// `InBound(slice_of(len_arg), indices_arg)` and
     /// `NonOverlap(indices_arg)`.  (A trusted interprocedural summary, like the
     /// std-primitive summaries — the validator's body is not re-proved here.)
     ChecksIndexBoundsDisjoint { indices_arg: usize, len_arg: usize },
@@ -187,6 +204,21 @@ pub(crate) enum CallEffect {
     /// `Iterator::find`): `Some(i)` satisfies `0 <= i < self.len()` where
     /// `self` is the Iter/IterMut struct produced by `into_iter`/`iter`.
     ReturnOptionSomeScanIndex { self_arg: usize },
+    /// The call returns `Option<usize>` whose `Some` payload `i` is an index
+    /// into the slice argument `arg`: `i < args[arg].len()`.  Detected from the
+    /// callee's MIR shape (`while i < arg.len() { ... return Some(i); ... }`,
+    /// i.e. `memchr`-style search).  Lets a caller re-prove a numeric invariant
+    /// like `finger <= finger_back` after `finger += i + 1`.
+    ReturnOptionSomeIndexLtArgLen { arg: usize },
+    /// The call returns `Option<(.., usize, ..)>` whose tuple field `field` (a
+    /// byte length) is `<= args[arg].len()`.  Detected from a UTF-8-decoder
+    /// shape: each `Some((.., len))` return is guarded by `slice.get(len - 1)?`.
+    ReturnOptionSomeTupleFieldLeArgLen { field: usize, arg: usize },
+    /// The call is `Try::branch`: `Option<T>` -> `ControlFlow<Option<!>, T>`,
+    /// so the result's `Continue` payload (field 0) equals the input's `Some`
+    /// payload (field 0).  Models the `?` operator's `if let Some(..) = expr?`
+    /// unwrap so the payload's provenance survives the branch.
+    ReturnBranchPayload { arg: usize },
     /// The call returns the length of a nul-terminated string (models
     /// `strlen`): `0 <= len < isize::MAX`, so `len + 1` (the byte length with
     /// the terminator) fits in `isize::MAX` — discharging the
@@ -217,6 +249,13 @@ pub(crate) enum CallEffect {
     /// pointee) and its pointee field values are the argument's field values
     /// with the leading `peel` transparent field-0 hops stripped.
     ReturnTransparentDeref { arg: usize, peel: usize },
+    /// `slice::range(range, bounds)` returns `Range { start, end }` satisfying
+    /// `0 <= start <= end <= bounds.end`. Models the range normalizer whose
+    /// `start_bound`/`end_bound` trait dispatch cannot be inlined.
+    ReturnRange { bounds_arg: usize },
+    /// `mem::replace(dest, src)` returns `*dest` (the old value), so the return
+    /// is the *pointee* of the reference argument, not the reference itself.
+    ReturnDerefArg { arg: usize },
 }
 
 /// Return dependency information for a MIR call terminator.
@@ -244,6 +283,43 @@ pub(crate) fn dependency_summary<'tcx>(
                     unsupported: false,
                 };
             }
+        }
+        // A memchr/decode-style callee's return payload is bounded by a slice
+        // argument's length, so the return value depends on that slice argument.
+        // The dataflow analyzer can't see this through the loop, so detect it
+        // from the MIR shape and keep the slice argument relevant.
+        if let Some(effect) = interprocedural::try_slice_bounded_return_effect(tcx, callee) {
+            if let CallEffect::ReturnOptionSomeIndexLtArgLen { arg } = effect {
+                if arg < arg_count {
+                    return CallDependencySummary {
+                        return_depends_on_args: vec![arg],
+                        may_write_args: Vec::new(),
+                        unsupported: false,
+                    };
+                }
+            }
+        }
+        if let Some(effect) = interprocedural::try_decode_length_return_effect(tcx, callee) {
+            if let CallEffect::ReturnOptionSomeTupleFieldLeArgLen { arg, .. } = effect {
+                if arg < arg_count {
+                    return CallDependencySummary {
+                        return_depends_on_args: vec![arg],
+                        may_write_args: Vec::new(),
+                        unsupported: false,
+                    };
+                }
+            }
+        }
+        // `Try::branch` (`Option<T>` -> `ControlFlow<Option<!>, T>`): the
+        // `Continue` payload is the input's `Some` payload, so the return value
+        // depends on the input.  Detect by name (the trait method's `self` type
+        // is generic, so the type check below is skipped here).
+        if mir_utils::call_name(tcx, func).ends_with("::branch") {
+            return CallDependencySummary {
+                return_depends_on_args: vec![0],
+                may_write_args: Vec::new(),
+                unsupported: false,
+            };
         }
         if let Some(return_deps) = interprocedural::local_return_dependencies(tcx, callee) {
             return CallDependencySummary {
@@ -391,7 +467,7 @@ fn transparent_deref_peel<'tcx>(tcx: TyCtxt<'tcx>, func: &Operand<'tcx>) -> Opti
 /// Whether `did` is the `MaybeDangling` lang item.
 ///
 /// The `MaybeDangling` lang item was only added to rustc's table after
-/// nightly-2025-11-25 (the `verify-std` toolchain), so gate the lang-item
+/// nightly-2026-02-05 (the `verify-std` toolchain), so gate the lang-item
 /// lookup behind a build-time check and fall back to name matching on
 /// toolchains that lack it.
 fn is_maybe_dangling(tcx: TyCtxt<'_>, did: DefId) -> bool {

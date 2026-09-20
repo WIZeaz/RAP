@@ -34,18 +34,28 @@ pub(crate) struct Provenance<'ctx> {
     /// size_of(container)`, which the verifier uses to discharge in-bounds
     /// checks for patterns like `Option::as_slice`.
     pub is_field_offset: bool,
+    /// Element index within the allocation, tracked only when the pointer was
+    /// derived by *element*-strided pointer arithmetic (e.g. `ptr.add(k)` or
+    /// `SliceIndex::get_unchecked`) off an allocation base.  Lets `InBound`
+    /// check `k + count <= slice_len` linearly instead of the non-linear byte
+    /// form `(k + count)·S <= len·S` (which Z3's NIA solver cannot decide for
+    /// a generic element size `S`).  `None` for byte-strided or untracked
+    /// pointers.
+    pub element_offset: Option<Int<'ctx>>,
 }
 
 /// Known invariants about a symbolic value.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct ValueInvariants {
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ValueInvariants<'ctx> {
     pub non_null: bool,
     pub aligned: bool,
     pub init: bool,
     pub in_bounds: bool,
     /// If Some(n), the value's term is known to satisfy `term % n == 0`.
     /// Set by alignment guards, Mul by power-of-two, and type alignment.
-    pub align_n: Option<u64>,
+    /// `n` is a Z3 term so that a generic type's alignment (a symbolic
+    /// `align_T`) can be carried the same way as a concrete alignment.
+    pub align_n: Option<Int<'ctx>>,
     /// Whether this scalar value is a compile-time field offset (`offset_of!`).
     /// Propagated to a pointer's provenance when used as an `add`/`byte_add`
     /// offset.
@@ -74,7 +84,7 @@ pub(crate) struct VmValue<'ctx, 'tcx> {
     /// Which allocation this pointer derives from and at what offset.
     pub provenance: Option<Provenance<'ctx>>,
     /// Known constraints on this value.
-    pub invariants: ValueInvariants,
+    pub invariants: ValueInvariants<'ctx>,
 }
 
 impl<'ctx, 'tcx> VmValue<'ctx, 'tcx> {
@@ -105,11 +115,18 @@ pub(crate) struct Allocation<'ctx, 'tcx> {
     /// Size in bytes (Z3 term, may be symbolic).
     pub size: Int<'ctx>,
 
-    /// Alignment in bytes.
-    pub align: u64,
+    /// Alignment in bytes (Z3 term, may be symbolic for a generic element
+    /// type).
+    pub align: Int<'ctx>,
 
     /// Element type for bounds checking.
     pub element_ty: Option<Ty<'tcx>>,
+
+    /// Element count (the slice/array length), materialized like the fat
+    /// pointer's metadata word.  `size` is derived from it as
+    /// `slice_len * size_of(element_ty)`.  `None` for allocations that are not
+    /// slice/array data (e.g. a single object or a Vec's external buffer).
+    pub slice_len: Option<Int<'ctx>>,
 
     /// True if this allocation models an external raw-pointer parameter
     /// whose exact size and nullability are unknown.
@@ -142,7 +159,7 @@ impl<'ctx, 'tcx> Allocation<'ctx, 'tcx> {
     pub(crate) fn new(
         base: Int<'ctx>,
         size: Int<'ctx>,
-        align: u64,
+        align: Int<'ctx>,
         element_ty: Option<Ty<'tcx>>,
         is_external: bool,
     ) -> Self {
@@ -151,6 +168,7 @@ impl<'ctx, 'tcx> Allocation<'ctx, 'tcx> {
             size,
             align,
             element_ty,
+            slice_len: None,
             is_external,
             dead: false,
             initialized: false,
@@ -218,6 +236,13 @@ pub(crate) struct VmState<'ctx, 'tcx> {
     /// Current value bound to each MIR local.
     pub(crate) locals: FxHashMap<Local, VmValue<'ctx, 'tcx>>,
 
+    /// Locals whose value was assigned by *forward* execution (not the
+    /// `init_parameters` fallback).  Used by `propagate_single_assign` to tell
+    /// "already executed" apart from "still at its default value", so a
+    /// pruned assignment (e.g. a `*const T as *mut T` cast) is still filled in
+    /// instead of leaving the destination at its stack-address default.
+    pub(crate) forward_assigned: FxHashSet<Local>,
+
     /// Known address for each stack-allocated local.
     pub(crate) local_addresses: FxHashMap<Local, Int<'ctx>>,
 
@@ -236,8 +261,11 @@ pub(crate) struct VmState<'ctx, 'tcx> {
     /// Track block occurrence counts for loop-carried value indexing.
     pub(crate) block_occurrences: FxHashMap<BasicBlock, usize>,
 
-    /// Binary op sources for guard inference: destination → (lhs, rhs) place keys.
-    pub(crate) binary_op_sources: FxHashMap<PlaceKey, (Option<PlaceKey>, Option<PlaceKey>)>,
+    /// Binary op sources for guard inference: destination → (lhs, rhs) place keys
+    /// and the operator kind, so null-check guards (`Ne`) can be told apart from
+    /// alignment/equality guards (`Eq`).
+    pub(crate) binary_op_sources:
+        FxHashMap<PlaceKey, (Option<PlaceKey>, Option<PlaceKey>, rustc_middle::mir::BinOp)>,
 
     /// Direct boolean condition for a comparison result place (Le/Lt/Ge/Gt/Eq/Ne),
     /// used to record precise switch-guard path conditions.
@@ -260,6 +288,16 @@ pub(crate) struct VmState<'ctx, 'tcx> {
     /// Field-level value tracking for aggregates: (local, field_indices) → value.
     /// Example: `(local_3, [0])` is `local_3.0`, `(local_3, [0, 1])` is `local_3.0.1`.
     pub(crate) field_values: FxHashMap<(Local, Vec<usize>), VmValue<'ctx, 'tcx>>,
+
+    /// Per-allocation field tracking: (alloc_id, viewed_type, field_indices) →
+    /// value.  This mirrors `field_values` but is keyed by allocation instead of
+    /// local, so a `&*NonNull<ADT>` dereference can resolve the pointee's fields
+    /// (e.g. `(*leaf).len`) regardless of which local holds the pointer.  The
+    /// `viewed_type` distinguishes reinterprets of the same allocation under
+    /// different ADTs (e.g. `LeafNode` vs `InternalNode` cast views), so field
+    /// index `1` resolves to `parent_idx` under `LeafNode` and `edges` under
+    /// `InternalNode` without colliding.
+    pub(crate) alloc_field_values: FxHashMap<(AllocId, Ty<'tcx>, Vec<usize>), VmValue<'ctx, 'tcx>>,
 
     /// Cumulative ptr offset for Iter/IterMut field [0] (ptr).
     /// Key: (struct_local). When post_inc_start advances the ptr by
@@ -310,6 +348,19 @@ pub(crate) struct VmState<'ctx, 'tcx> {
     /// caller's field map is not live while the callee executes). Each entry is
     /// `(caller_referent_local, field_path, value)`.
     pub(crate) deferred_field_writes: Vec<(Local, Vec<usize>, VmValue<'ctx, 'tcx>)>,
+
+    /// Symbolic element size for generic types whose concrete `size_of` is
+    /// unknown at verification time (e.g. an unconstrained `T`).  A single
+    /// symbolic constant per type keeps `ptr.add` strides, `access_bytes`
+    /// element sizes, and allocation sizes consistent so that SMT can cancel the
+    /// factor in `InBound` (e.g. `(mid+n)·S <= len·S  ⟺  mid+n <= len`).
+    pub(crate) sym_sizes: FxHashMap<Ty<'tcx>, Int<'ctx>>,
+
+    /// Symbolic element alignment for generic types whose concrete `align_of`
+    /// is unknown at verification time (an unconstrained `T`).  One constant
+    /// per type, linked to `sym_sizes` by the layout constraint
+    /// `sizeof_T % align_T == 0`.
+    pub(crate) sym_aligns: FxHashMap<Ty<'tcx>, Int<'ctx>>,
 }
 
 impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
@@ -326,6 +377,7 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
             body,
             caller_def_id,
             locals: FxHashMap::default(),
+            forward_assigned: FxHashSet::default(),
             local_addresses: FxHashMap::default(),
             local_alloc_ids: FxHashMap::default(),
             allocations: Vec::new(),
@@ -338,6 +390,7 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
             other_op_sources: FxHashMap::default(),
             contract_flags: ContractFlags::default(),
             field_values: FxHashMap::default(),
+            alloc_field_values: FxHashMap::default(),
             iter_ptr_offset: FxHashMap::default(),
             bytes: FxHashMap::default(),
             notes: Vec::new(),
@@ -349,6 +402,8 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
             not_mask_terms: FxHashSet::default(),
             inline_arg_referents: Vec::new(),
             deferred_field_writes: Vec::new(),
+            sym_sizes: FxHashMap::default(),
+            sym_aligns: FxHashMap::default(),
         }
     }
 
@@ -377,7 +432,7 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
     pub(crate) fn allocate(
         &mut self,
         size: Int<'ctx>,
-        align: u64,
+        align: Int<'ctx>,
         element_ty: Option<Ty<'tcx>>,
     ) -> (AllocId, Int<'ctx>) {
         self.allocate_internal(size, align, element_ty, false)
@@ -388,7 +443,7 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
     pub(crate) fn allocate_external(
         &mut self,
         size: Int<'ctx>,
-        align: u64,
+        align: Int<'ctx>,
         element_ty: Option<Ty<'tcx>>,
     ) -> (AllocId, Int<'ctx>) {
         self.allocate_internal(size, align, element_ty, true)
@@ -397,7 +452,7 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
     fn allocate_internal(
         &mut self,
         size: Int<'ctx>,
-        align: u64,
+        align: Int<'ctx>,
         element_ty: Option<Ty<'tcx>>,
         is_external: bool,
     ) -> (AllocId, Int<'ctx>) {
@@ -538,7 +593,7 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
 
     /// Copy all per-byte tracking (value, init, NUL knowledge) from one
     /// allocation to another.
-    pub(crate) fn copy_byte_tracking(&mut self, src: AllocId, dst: AllocId) {
+    pub(crate) fn copy_byte_tracking(&mut self, src: AllocId, src_offset: usize, dst: AllocId) {
         let infos: Vec<(usize, ByteInfo<'ctx>)> = self
             .bytes
             .iter()
@@ -546,7 +601,13 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
             .map(|((_, off), byte)| (*off, byte.clone()))
             .collect();
         for (off, byte) in infos {
-            self.bytes.insert((dst, off), byte);
+            // The destination allocation starts at `src_offset` into the source,
+            // so shift each tracked byte by that offset (`src[off]` → `dst[off -
+            // src_offset]`).  Bytes before `src_offset` lie outside the sub-slice
+            // and are dropped.
+            if off >= src_offset {
+                self.bytes.insert((dst, off - src_offset), byte);
+            }
         }
     }
 
@@ -561,9 +622,8 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
                 solver.assert(&alloc.base._eq(&zero).not());
             }
             solver.assert(&alloc.size.ge(&zero));
-            if alloc.align > 1 {
-                let align_term = Int::from_u64(self.ctx, alloc.align);
-                solver.assert(&alloc.base.rem(&align_term)._eq(&zero));
+            if alloc.align.simplify().as_u64() != Some(1) {
+                solver.assert(&alloc.base.rem(&alloc.align)._eq(&zero));
             }
         }
 
@@ -627,6 +687,31 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
                 .unwrap_or_else(|| self.unknown_value_for_place(place)),
             Operand::Constant(constant) => {
                 let text = format!("{:?}", constant.const_);
+                // `size_of::<T>()` / `align_of::<T>()` lower to the
+                // `SizedTypeProperties::SIZE`/`::ALIGN` associated consts for a
+                // generic `T`.  Bind them to the shared symbolic `sizeof_T` /
+                // `align_T` (created by `size_sym`/`align_sym` during
+                // `init_parameters`) so they agree with allocation sizes and
+                // pointer strides instead of being unrelated fresh constants.
+                if let rustc_middle::mir::Const::Unevaluated(uneval, _) = constant.const_ {
+                    let def_name = self.tcx.def_path_str(uneval.def);
+                    let is_size = def_name.ends_with("SizedTypeProperties::SIZE");
+                    let is_align = def_name.ends_with("SizedTypeProperties::ALIGN");
+                    if (is_size || is_align) && !uneval.args.is_empty() {
+                        let ty = uneval.args.type_at(0);
+                        let term = if is_size {
+                            self.size_sym_read(ty)
+                        } else {
+                            self.align_sym_read(ty)
+                        };
+                        return VmValue {
+                            term,
+                            ty: constant.const_.ty(),
+                            provenance: None,
+                            invariants: ValueInvariants::default(),
+                        };
+                    }
+                }
                 let int_val = crate::helpers::mir_utils::eval_const_scalar_int(
                     self.tcx,
                     &constant.const_,
@@ -658,7 +743,7 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
                     },
                 }
             }
-            #[cfg(rapx_ge_99)]
+            #[cfg(rapx_ge_95)]
             Operand::RuntimeChecks(_) => VmValue::new(
                 self.fresh_int("runtime_checks"),
                 self.body.local_decls[Local::from_usize(0)].ty,
@@ -682,27 +767,50 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
             })
             .collect();
 
-        // If we have a pure field path (only Field projections), look up
-        // in the per-field value map first.
-        if !field_path.is_empty() && field_path.len() == place.projection.len() {
-            if let Some(val) = self.field_values.get(&(place.local, field_path)).cloned() {
+        // If we have a pure field path (only Field / Downcast projections),
+        // look up in the per-field value map first.  For `Option`/`ControlFlow`,
+        // the variant's data is stored under the same field index as the enum
+        // field (the discriminant is tracked separately, not in field_values),
+        // so `(x as Some).0` resolves to `field_values[x][0]`.
+        let is_pure_field = place.projection.iter().all(|p| {
+            matches!(
+                p.kind(),
+                ProjectionElem::Field(..) | ProjectionElem::Downcast(..)
+            )
+        });
+        let has_downcast = place
+            .projection
+            .iter()
+            .any(|p| matches!(p.kind(), ProjectionElem::Downcast(..)));
+        if !field_path.is_empty() && is_pure_field {
+            if let Some(val) = self
+                .field_values
+                .get(&(place.local, field_path.clone()))
+                .cloned()
+            {
                 return Some(val);
             }
-            // Fallback: when the base local has provenance, propagate it
-            // to field accesses. This handles pointer-wrapper types (Box,
-            // Unique, NonNull) where accessing inner pointer fields yields
-            // the same provenance as the container.
-            if let Some(base_val) = self.locals.get(&place.local) {
-                if let Some(ref prov) = base_val.provenance {
-                    return Some(VmValue {
-                        term: base_val.term.clone(),
-                        ty: place.ty(self.body, self.tcx).ty,
-                        provenance: Some(prov.clone()),
-                        invariants: base_val.invariants,
-                    });
+            if !has_downcast {
+                // Fallback: when the base local has provenance, propagate it
+                // to field accesses. This handles pointer-wrapper types (Box,
+                // Unique, NonNull) where accessing inner pointer fields yields
+                // the same provenance as the container.
+                if let Some(base_val) = self.locals.get(&place.local) {
+                    if let Some(ref prov) = base_val.provenance {
+                        return Some(VmValue {
+                            term: base_val.term.clone(),
+                            ty: place.ty(self.body, self.tcx).ty,
+                            provenance: Some(prov.clone()),
+                            invariants: base_val.invariants.clone(),
+                        });
+                    }
                 }
+                return None;
             }
-            return None;
+            // A Downcast without a materialized field falls through to the
+            // Deref+Field / multi-element fallback below, which returns the
+            // base local (preserving the pre-Downcast behavior instead of
+            // forcing a fresh value).
         }
 
         // For Deref+Field chains (e.g. (*self).ptr), strip the leading Deref
@@ -714,11 +822,18 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
                 .iter()
                 .any(|p| matches!(p.kind(), ProjectionElem::Deref))
         {
-            // Only Deref and Field projections — all non-Field must be Deref.
-            let non_field_deref = place
-                .projection
-                .iter()
-                .all(|p| matches!(p.kind(), ProjectionElem::Field(..) | ProjectionElem::Deref));
+            // Only Deref and Field projections — all non-Field must be Deref
+            // (a full-range `Subslice` (`arr[..]`) is transparent: it converts
+            // `[T; N]` → `[T]` without changing which field is selected, so
+            // `(*ptr).edges[..]` still resolves to the `edges` field).
+            let non_field_deref = place.projection.iter().all(|p| {
+                matches!(
+                    p.kind(),
+                    ProjectionElem::Field(..)
+                        | ProjectionElem::Deref
+                        | ProjectionElem::Subslice { .. }
+                )
+            });
             if non_field_deref {
                 if let Some(val) = self
                     .field_values
@@ -726,6 +841,25 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
                     .cloned()
                 {
                     return Some(val);
+                }
+                // Resolve a Deref+Field access through the pointee allocation's
+                // per-allocation field tracking (e.g. `(*leaf).len` → the
+                // `LeafNode.len` field value materialized by
+                // `decompose_pointee_fields`).  The viewed type (pointee) is part
+                // of the key so reinterpret casts (e.g. `LeafNode` → `InternalNode`)
+                // resolve to the right field view.
+                if let Some(base_val) = self.locals.get(&place.local) {
+                    if let Some(alloc_id) = base_val.provenance_alloc_id() {
+                        let view_ty = crate::helpers::mir_utils::pointee_ty(base_val.ty)
+                            .unwrap_or(base_val.ty);
+                        if let Some(val) = self
+                            .alloc_field_values
+                            .get(&(alloc_id, view_ty, field_path.clone()))
+                            .cloned()
+                        {
+                            return Some(val);
+                        }
+                    }
                 }
             }
         }
@@ -809,6 +943,14 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
                 }
                 match proj.kind() {
                     ProjectionElem::Deref => {
+                        // A `*dest` load of a reference created from a field
+                        // (`let r = &mut self.v`) should yield the field's
+                        // *value* (materialized by `propagate_field_values_to_ref`
+                        // at the empty field path), not the field's address.
+                        if let Some(v) = self.field_values.get(&(place.local, Vec::new())).cloned()
+                        {
+                            return Some(v);
+                        }
                         let mut val = base.clone();
                         val.ty = place.ty(self.body, self.tcx).ty;
                         return Some(val);

@@ -169,6 +169,17 @@ fn parse_property_head(input: ParseStream<'_>) -> SynResult<AttrProperty> {
 /// resolution still recognises them.  Arguments that are genuine expressions
 /// (`0`, `x + 1`, `ptr.0`) fail type parsing and fall back to `Expr`.
 fn parse_property_arg(input: ParseStream<'_>) -> SynResult<Expr> {
+    // Arguments that begin with a parenthesised group are tuple/parenthesised
+    // expressions (e.g. the disjunctive grouping `(Align(head, T), ValidPtr(...))`
+    // inside `any`), never types.  syn's `Type` parser is fooled by these: it
+    // parses `(Align(head, T))` as a `Type::Paren` around just `Align` and
+    // silently leaves the rest of the group unparsed, which then surfaces as a
+    // spurious `unexpected token, expected `)`` error.  Parse them directly as
+    // expressions instead.
+    if input.peek(syn::token::Paren) {
+        return input.parse::<Expr>();
+    }
+
     let fork = input.fork();
     if fork.parse::<Type>().is_ok() && (fork.is_empty() || fork.peek(Token![,])) {
         let ty: Type = input.parse()?;

@@ -32,18 +32,18 @@ impl PropertyChecker {
     ) -> CheckResult {
         if let Some(PropertyArg::Predicates(predicates)) = property.args().first() {
             if self.all_predicates_are_slice_size_invariant(vm_state, checkpoint, predicates) {
-                return CheckResult::Proved;
+                return CheckResult::ProvedByRule;
             }
             for pred in predicates {
                 if let Some(r) =
                     self.eval_numeric_predicate(vm_state, solver, Some(checkpoint), pred)
                 {
-                    if !matches!(r, CheckResult::Proved) {
+                    if !r.is_proved() {
                         return r;
                     }
                 }
             }
-            return CheckResult::Proved;
+            return CheckResult::ProvedByRule;
         }
         let Some(value) = self.target_value(vm_state, checkpoint, property) else {
             return CheckResult::Unknown;
@@ -67,7 +67,7 @@ impl PropertyChecker {
                     let above = value.term.gt(&Int::from_i64(vm_state.ctx, max as i64));
                     solver.assert(&Bool::or(vm_state.ctx, &[&below, &above]));
                     let r = match solver.check() {
-                        SatResult::Unsat => CheckResult::Proved,
+                        SatResult::Unsat => CheckResult::ProvedBySmt,
                         SatResult::Sat => CheckResult::Failed,
                         _ => CheckResult::Unknown,
                     };
@@ -81,16 +81,43 @@ impl PropertyChecker {
                 solver.push();
                 solver.assert(&value.term.gt(&max));
                 let r = match solver.check() {
-                    SatResult::Unsat => CheckResult::Proved,
+                    SatResult::Unsat => CheckResult::ProvedBySmt,
                     SatResult::Sat => CheckResult::Failed,
                     _ => CheckResult::Unknown,
                 };
                 solver.pop(1);
                 return r;
             }
-            return CheckResult::Proved;
+            return CheckResult::ProvedByRule;
         }
-        CheckResult::Proved
+        CheckResult::ProvedByRule
+    }
+
+    /// If `expr` is a `SliceIndex` range parameter (e.g. `..n`), return its
+    /// *exclusive* end term, so `ValidNum(index < CAPACITY)` compares `n` (not
+    /// the opaque range value).
+    fn range_end_of_lhs<'ctx, 'tcx>(
+        &self,
+        vm_state: &VmState<'ctx, 'tcx>,
+        checkpoint: Option<&Checkpoint<'tcx>>,
+        expr: &ContractExpr<'tcx>,
+    ) -> Option<Int<'ctx>> {
+        let cp = match expr {
+            ContractExpr::Place(cp) => cp,
+            _ => return None,
+        };
+        if !cp.projections.is_empty() {
+            return None;
+        }
+        let ck = checkpoint?;
+        let op: Option<&Operand<'tcx>> = match cp.base {
+            PlaceBase::Arg(n) => ck.args.get(n),
+            PlaceBase::Local(n) => super::util::local_param_operand(vm_state, ck, n),
+            _ => None,
+        };
+        let op = op?;
+        let end = self.extract_range_end(vm_state, op, ck)?;
+        Some(end.term.clone())
     }
 
     pub(super) fn eval_numeric_predicate<'ctx, 'tcx>(
@@ -100,10 +127,18 @@ impl PropertyChecker {
         checkpoint: Option<&Checkpoint<'tcx>>,
         pred: &crate::verify::contract::NumericPredicate<'tcx>,
     ) -> Option<CheckResult> {
-        let lhs = self.eval_contract_expr(vm_state, checkpoint, &pred.lhs)?;
+        // For a `SliceIndex` range (e.g. `..n`), `ValidNum(index < CAPACITY)`
+        // must compare the range's *exclusive end* (`n <= CAPACITY`) rather than
+        // the opaque range value. Detect ranges and adjust `<` to `<=`.
+        let (lhs, is_range) =
+            match self.range_end_of_lhs(vm_state, checkpoint, &pred.lhs) {
+                Some(end) => (end, true),
+                None => (self.eval_contract_expr(vm_state, checkpoint, &pred.lhs)?, false),
+            };
         let rhs = self.eval_contract_expr(vm_state, checkpoint, &pred.rhs)?;
         let condition = match pred.op {
             RelOp::Le => lhs.le(&rhs),
+            RelOp::Lt if is_range => lhs.le(&rhs),
             RelOp::Lt => lhs.lt(&rhs),
             RelOp::Ge => lhs.ge(&rhs),
             RelOp::Gt => lhs.gt(&rhs),
@@ -149,14 +184,14 @@ impl PropertyChecker {
             // Concrete 0 from compiler-evaluated AlignOf/SizeOf for
             // generic types — semantically always >= 1 for non-ZST.
             if lhs.as_u64() == Some(0) {
-                return Some(CheckResult::Proved);
+                return Some(CheckResult::ProvedByRule);
             }
             vm_state.assert_all(solver);
         }
         solver.assert(&condition.not());
         let r0 = solver.check();
         let mut r = match r0 {
-            SatResult::Unsat => Some(CheckResult::Proved),
+            SatResult::Unsat => Some(CheckResult::ProvedBySmt),
             SatResult::Sat => Some(CheckResult::Failed),
             _ => None,
         };
@@ -174,7 +209,7 @@ impl PropertyChecker {
             self.inject_vm_div_axioms(vm_state, solver, &pred.rhs);
             solver.assert(&condition.not());
             r = match solver.check() {
-                SatResult::Unsat => Some(CheckResult::Proved),
+                SatResult::Unsat => Some(CheckResult::ProvedBySmt),
                 SatResult::Sat => Some(CheckResult::Failed),
                 _ => r,
             };
@@ -254,26 +289,26 @@ impl PropertyChecker {
         // Walk both binary_op_sources (Add, Sub, Div, etc.) and
         // other_op_sources (select_unpredictable) for destinations
         // whose term matches target.
-        let op_sources: Vec<&(Option<PlaceKey>, Option<PlaceKey>)> = {
-            let mut src: Vec<&(Option<PlaceKey>, Option<PlaceKey>)> = Vec::new();
-            for (pk, pair) in vm_state.binary_op_sources.iter() {
+        let op_sources: Vec<(Option<PlaceKey>, Option<PlaceKey>)> = {
+            let mut src: Vec<(Option<PlaceKey>, Option<PlaceKey>)> = Vec::new();
+            for (pk, (lhs, rhs, _)) in vm_state.binary_op_sources.iter() {
                 if pk
                     .local()
                     .and_then(|l| vm_state.local_value(l))
                     .map(|v| v.term == *target)
                     .unwrap_or(false)
                 {
-                    src.push(pair);
+                    src.push((lhs.clone(), rhs.clone()));
                 }
             }
-            for (pk, pair) in vm_state.other_op_sources.iter() {
+            for (pk, (lhs, rhs)) in vm_state.other_op_sources.iter() {
                 if pk
                     .local()
                     .and_then(|l| vm_state.local_value(l))
                     .map(|v| v.term == *target)
                     .unwrap_or(false)
                 {
-                    src.push(pair);
+                    src.push((lhs.clone(), rhs.clone()));
                 }
             }
             src
@@ -293,10 +328,16 @@ impl PropertyChecker {
                 continue;
             }
 
-            for (pk, (lhs, rhs)) in vm_state
+            for (pk, lhs, rhs) in vm_state
                 .binary_op_sources
                 .iter()
-                .chain(vm_state.other_op_sources.iter())
+                .map(|(pk, (l, r, _))| (pk, l, r))
+                .chain(
+                    vm_state
+                        .other_op_sources
+                        .iter()
+                        .map(|(pk, (l, r))| (pk, l, r)),
+                )
             {
                 if let Some(dest_local) = pk.local() {
                     if let Some(dest_val) = vm_state.local_value(dest_local) {
@@ -334,7 +375,8 @@ impl PropertyChecker {
             };
 
             // Check if lhs is itself a Div / Rem result
-            if let Some((div_lhs_pk, div_rhs_pk)) = vm_state.binary_op_sources.get(lhs_pk).cloned()
+            if let Some((div_lhs_pk, div_rhs_pk, _)) =
+                vm_state.binary_op_sources.get(lhs_pk).cloned()
             {
                 let Some(div_lhs_local) = div_lhs_pk.and_then(|pk| pk.local()) else {
                     continue;
@@ -398,10 +440,10 @@ impl PropertyChecker {
                                 TyKind::Adt(_, substs) => substs.first().and_then(|s| s.as_type()),
                                 _ => None,
                             };
-                            let elem_size =
-                                elem_ty.map(|t| vm_state.size_of_ty(t).max(1)).unwrap_or(1) as u64;
+                            let sz = elem_ty
+                                .map(|t| vm_state.size_sym_read(t))
+                                .unwrap_or_else(|| Int::from_u64(vm_state.ctx, 1));
                             let diff = Int::sub(vm_state.ctx, &[&ep.offset, &pp.offset]);
-                            let sz = Int::from_u64(vm_state.ctx, elem_size);
                             return Some(diff.div(&sz));
                         }
                     }
@@ -458,7 +500,7 @@ impl PropertyChecker {
             if let (Some(pp), Some(ep)) = (&ptr.provenance, &end.provenance) {
                 if pp.alloc_id == ep.alloc_id {
                     let diff = Int::sub(vm_state.ctx, &[&ep.offset, &pp.offset]);
-                    let sz = Int::from_u64(vm_state.ctx, vm_state.iter_elem_size(ptr));
+                    let sz = vm_state.iter_elem_size(ptr);
                     return Some(diff.div(&sz));
                 }
             }
@@ -476,7 +518,7 @@ impl PropertyChecker {
                 if let (Some(pp), Some(ep)) = (&ptr.provenance, &end.provenance) {
                     if pp.alloc_id == ep.alloc_id {
                         let diff = Int::sub(vm_state.ctx, &[&ep.offset, &pp.offset]);
-                        let sz = Int::from_u64(vm_state.ctx, vm_state.iter_elem_size(ptr));
+                        let sz = vm_state.iter_elem_size(ptr);
                         return Some(diff.div(&sz));
                     }
                 }

@@ -1,7 +1,7 @@
 //! Checkers for `InBound` and `NonOverlap`.
 //!
-//! Bounds are discharged from `has_checked_bounds`/`in_bounds` facts, layout
-//! field-offset invariants, or an SMT coverage check over allocation base/size.
+//! Bounds are discharged from `has_checked_bounds` facts, layout field-offset
+//! invariants, or an SMT coverage check over allocation base/size.
 //! `NonOverlap` uses provenance-distinctness and range-overlap reasoning.
 
 use crate::helpers::mir_scan::Checkpoint;
@@ -31,12 +31,12 @@ impl PropertyChecker {
         // Fast-path: if a prior ChecksIndexBoundsDisjoint call already
         // validated bounds for this function, the InBound holds.
         if vm_state.contract_flags.has_checked_bounds {
-            return CheckResult::Proved;
+            return CheckResult::ProvedByRule;
         }
         // Fast-path: contract with for_each guarantees all elements
         // of the index array are in bounds.
         if property.for_each().is_some() {
-            return CheckResult::Proved;
+            return CheckResult::ProvedByRule;
         }
 
         if let Some(PropertyArg::Expr(ContractExpr::IndexAccess { index: _, .. })) =
@@ -53,37 +53,47 @@ impl PropertyChecker {
             }
         });
         if self.zst_guard(vm_state, checkpoint, property) {
-            return CheckResult::Proved;
+            return CheckResult::ProvedByRule;
         }
 
         let Some(value) = self.target_value(vm_state, checkpoint, property) else {
             return CheckResult::Unknown;
         };
+        // `in_bounds` records "points at a valid element" (established by a
+        // single-element deref/contract), so it only discharges a single-element
+        // InBound.  A `count > 1` check still needs the byte-range proof below.
+        if value.invariants.in_bounds {
+            let count_one = property
+                .args()
+                .get(2)
+                .and_then(|a| self.resolve_arg_term(vm_state, checkpoint, a))
+                .map_or(true, |c| c.simplify().as_u64() == Some(1));
+            if count_one {
+                return CheckResult::ProvedByRule;
+            }
+        }
         if matches!(value.ty.kind(), TyKind::Ref(..)) {
-            return CheckResult::Proved;
+            return CheckResult::ProvedByRule;
         }
         if value.provenance.is_some() {
             if let TyKind::Adt(adt_def, _) = value.ty.kind() {
                 if api_classify::is_std_nonnull(adt_def.did()) {
-                    return CheckResult::Proved;
+                    return CheckResult::ProvedByRule;
                 }
             }
-        }
-        if value.invariants.in_bounds {
-            return CheckResult::Proved;
         }
         // `byte_add(offset_of!(Container, field))` always keeps the pointer
         // within the container allocation, because the byte offset of a field
         // never exceeds `size_of::<Container>()`.  This covers patterns such
         // as `Option::as_slice`.
         if self.count_is_offset_of(vm_state, checkpoint, property, &value) {
-            return CheckResult::Proved;
+            return CheckResult::ProvedByRule;
         }
         // When the contract expression for the element count evaluates to
         // zero (e.g. div-by-sizeof for ZST generic params), the byte-level
         // access is zero and limits checking is trivial.
-        if self.count_is_zero(vm_state, checkpoint, property) {
-            return CheckResult::Proved;
+        if self.count_is_zero(vm_state, checkpoint, property, 2) {
+            return CheckResult::ProvedByRule;
         }
         let access = self.access_bytes(vm_state, property, 1, 2, checkpoint, &value);
         let Some(alloc_id) = value.provenance_alloc_id() else {
@@ -95,13 +105,51 @@ impl PropertyChecker {
         let alloc = vm_state.alloc(alloc_id);
         if let (Some(alloc_elem_ty), Some(req_ty)) = (alloc.element_ty, required_ty) {
             if self.alloc_elem_is_array_of(alloc_elem_ty, req_ty) {
-                return CheckResult::Proved;
+                return CheckResult::ProvedByRule;
             }
         }
 
         // External allocations have unbounded size.
         if vm_state.alloc(alloc_id).is_external {
-            return CheckResult::Proved;
+            return CheckResult::ProvedByRule;
+        }
+
+        // Element-level bounds fast-path: when the allocation materializes a
+        // slice length and the pointer was derived by element-strided arithmetic
+        // (its `element_offset` is tracked), check `k + count <= len` linearly.
+        // This avoids the non-linear `(k + count)·S <= len·S` byte form for a
+        // generic element size `S`, which Z3's NIA solver cannot decide.
+        // `sub` walks *backwards* (`[value - access, value)`), so this forward
+        // form would mis-classify `end.sub(n)` as out of bounds; the `sub`-aware
+        // byte-range proof below handles that direction.
+        if !api_classify::is_pointer_sub(checkpoint.callee) {
+            if let (Some(len), Some(k)) = (
+                alloc.slice_len.clone(),
+                value
+                    .provenance
+                    .as_ref()
+                    .and_then(|p| p.element_offset.clone()),
+            ) {
+                let count_term = property
+                    .args()
+                    .get(2)
+                    .and_then(|a| self.resolve_arg_term(vm_state, checkpoint, a))
+                    .unwrap_or_else(|| Int::from_u64(vm_state.ctx, 1));
+                let zero = Int::from_u64(vm_state.ctx, 0);
+                let covered = Int::add(vm_state.ctx, &[&k, &count_term]);
+                solver.push();
+                solver.assert(&z3::ast::Bool::or(
+                    vm_state.ctx,
+                    &[&covered.gt(&len), &k.lt(&zero)],
+                ));
+                let r = match solver.check() {
+                    SatResult::Unsat => CheckResult::ProvedBySmt,
+                    SatResult::Sat => CheckResult::Failed,
+                    _ => CheckResult::Unknown,
+                };
+                solver.pop(1);
+                return r;
+            }
         }
 
         let alloc_elem_is_generic = vm_state
@@ -112,33 +160,58 @@ impl PropertyChecker {
             alloc_elem_is_generic && !size.as_u64().is_some() && !access.as_u64().is_some();
 
         solver.push();
-        let bound = Int::add(vm_state.ctx, &[&base, &size]);
-        let covered = Int::add(vm_state.ctx, &[&value.term, &access]);
-        // A field-offset provenance (`offset_of!`) is always within the
-        // container together with the accessed range: the field plus its own
-        // size fits inside the container.  Assert this layout fact so the
-        // in-bounds check below can be discharged.
+        // A field-offset pointer (`byte_add(offset_of!())`) is valid within the
+        // *field* it addresses: the accessed range must fit in the field's own
+        // size.  "The field lies inside its container" is a layout invariant
+        // that needs no proof here, so skip the container-coverage check below
+        // (whose container layout may be unknown, e.g. `Option<T>`).
         if value
             .provenance
             .as_ref()
             .is_some_and(|prov| prov.is_field_offset)
         {
-            let prov = value.provenance.as_ref().unwrap();
-            let zero = Int::from_u64(vm_state.ctx, 0);
-            solver.assert(&prov.offset.ge(&zero));
-            solver.assert(&Int::add(vm_state.ctx, &[&prov.offset, &access]).le(&size));
+            let field_size = crate::helpers::mir_utils::pointee_ty(value.ty)
+                .map(|ty| vm_state.size_sym_read(ty))
+                .unwrap_or_else(|| Int::from_u64(vm_state.ctx, 1));
+            solver.assert(&access.le(&field_size).not());
+            let r = match solver.check() {
+                SatResult::Unsat => CheckResult::ProvedBySmt,
+                SatResult::Sat => CheckResult::Failed,
+                _ => CheckResult::Unknown,
+            };
+            solver.pop(1);
+            return r;
         }
-        // Upper bound: value + access > base + size
-        let above_negated = covered.le(&bound).not();
-        // Lower bound: value < base (pointer below allocation start)
-        let below_negated = value.term.lt(&base);
-        solver.assert(&z3::ast::Bool::or(
-            vm_state.ctx,
-            &[&above_negated, &below_negated],
-        ));
+
+        let bound = Int::add(vm_state.ctx, &[&base, &size]);
+        // `sub` walks *backwards*: the accessed range is `[value - access, value)`,
+        // so the lower bound is `value - access >= base` and the upper bound is
+        // `value <= base + size`.  `add` (and everything else) walks forwards.
+        let (above_negated, below_negated) = if api_classify::is_pointer_sub(checkpoint.callee) {
+            let walked = Int::sub(vm_state.ctx, &[&value.term, &access]);
+            (value.term.gt(&bound), walked.lt(&base))
+        } else {
+            let covered = Int::add(vm_state.ctx, &[&value.term, &access]);
+            (covered.gt(&bound), value.term.lt(&base))
+        };
+        let negated = z3::ast::Bool::or(vm_state.ctx, &[&above_negated, &below_negated]);
+
+        // Generic element size: discharge by a case split on `S = 0` (ZST) vs
+        // `S ≥ 1` (non-ZST) rather than a single nonlinear query.
+        if let Some(s) = vm_state.generic_elem_size(alloc_id) {
+            solver.pop(1);
+            let on_sat = if fallback_for_generic {
+                CheckResult::Unknown
+            } else {
+                CheckResult::Failed
+            };
+            return Self::smt_check_size_split(vm_state, &s, &negated, on_sat);
+        }
+
+        solver.assert(&negated);
         let sat_result = solver.check();
         let r = match sat_result {
-            SatResult::Unsat => CheckResult::Proved,
+            SatResult::Unsat => CheckResult::ProvedBySmt,
             SatResult::Sat if fallback_for_generic => CheckResult::Unknown,
             SatResult::Sat => CheckResult::Failed,
             _ => CheckResult::Unknown,
@@ -224,10 +297,6 @@ impl PropertyChecker {
             Some(op) => vm_state.value_of_operand(op),
             None => return CheckResult::Unknown,
         };
-        if slice_val.invariants.in_bounds {
-            return CheckResult::Proved;
-        }
-
         let (index_val, is_range) = match index_arg_idx.and_then(|idx| checkpoint.args.get(idx)) {
             Some(op) => {
                 if let Some(end_val) = self.extract_range_end(vm_state, op, checkpoint) {
@@ -244,37 +313,30 @@ impl PropertyChecker {
             return CheckResult::Unknown;
         };
 
-        let size = vm_state.allocation_size(data_alloc_id).clone();
-
-        let elem_size = vm_state
-            .alloc(data_alloc_id)
-            .element_ty
-            .map(|ty| vm_state.size_of_ty(ty) as u64)
-            .unwrap_or(1)
-            .max(1);
-
-        let elem_sz = Int::from_u64(vm_state.ctx, elem_size);
-        let len = size.div(&elem_sz);
+        // Prefer the materialized slice length; fall back to `size / elem_size`
+        // for allocations that never got a materialized `slice_len`.
+        let len = vm_state.slice_len_from_value(&slice_val).unwrap_or_else(|| {
+            let size = vm_state.allocation_size(data_alloc_id).clone();
+            let elem_sz = vm_state
+                .alloc(data_alloc_id)
+                .element_ty
+                .map(|ty| vm_state.size_sym_read(ty))
+                .unwrap_or_else(|| Int::from_u64(vm_state.ctx, 1));
+            size.div(&elem_sz)
+        });
 
         solver.push();
-        // Assert accumulated path conditions (e.g. the loop-carried
-        // `initialized < N` guard that makes `idx < N` hold at this call site)
-        // so the bound check below can be discharged symbolically.
-        for cond in &vm_state.path_conditions {
-            solver.assert(cond);
-        }
         let negated = if is_range {
             // For range-based InBound (start..end), check end <= len
             index_val.term.le(&len).not()
         } else {
-            // For single-element InBound (index), check index + 1 <= len
-            let one = Int::from_u64(vm_state.ctx, 1);
-            let index_plus_one = Int::add(vm_state.ctx, &[&index_val.term, &one]);
-            index_plus_one.le(&len).not()
+            // For single-element InBound (index), check index < len — the same
+            // strict bound recorded by `assert_in_bound_single`.
+            index_val.term.lt(&len).not()
         };
         solver.assert(&negated);
         let r = match solver.check() {
-            SatResult::Unsat => CheckResult::Proved,
+            SatResult::Unsat => CheckResult::ProvedBySmt,
             SatResult::Sat => CheckResult::Failed,
             _ => CheckResult::Unknown,
         };
@@ -297,22 +359,39 @@ impl PropertyChecker {
         }
         let range_local = place.local;
         let ty = vm_state.body.local_decls[range_local].ty;
-        let is_range = match ty.kind() {
-            TyKind::Adt(adt_def, _) => {
-                crate::helpers::mir_utils::is_range_type(vm_state.tcx, adt_def.did())
-            }
-            _ => false,
+        let adt_def = match ty.kind() {
+            TyKind::Adt(adt_def, _) => *adt_def,
+            _ => return None,
         };
-        if !is_range {
-            return None;
-        }
+        // The `end` field index depends on the range kind: `Range`/`RangeInclusive`
+        // store `(start, end)` (end at field 1), while `RangeTo` stores just `end`
+        // (field 0). `RangeFrom`/`RangeFull`/`RangeToInclusive` have no usable end
+        // field here and fall back to the single-index path.
+        let end_idx = match crate::helpers::mir_utils::range_kind(vm_state.tcx, adt_def.did()) {
+            crate::helpers::mir_utils::RangeKind::RangeTo => Some(rustc_abi::FieldIdx::from_usize(0)),
+            crate::helpers::mir_utils::RangeKind::Range
+            | crate::helpers::mir_utils::RangeKind::RangeInclusive => {
+                Some(rustc_abi::FieldIdx::from_usize(1))
+            }
+            crate::helpers::mir_utils::RangeKind::Other => {
+                // `core::ops::IndexRange` is a private `{ start, end }` struct
+                // (no lang item); its `end` lives at field 1 like `Range`.
+                let name = vm_state.tcx.def_path_str(adt_def.did());
+                if name.ends_with("::IndexRange") || name == "IndexRange" {
+                    Some(rustc_abi::FieldIdx::from_usize(1))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        let Some(end_idx) = end_idx else { return None };
         for block in vm_state.body.basic_blocks.iter() {
             for stmt in &block.statements {
                 if let StatementKind::Assign(assign) = &stmt.kind {
                     let (dest, rvalue) = &**assign;
                     if dest.local == range_local && dest.projection.is_empty() {
                         if let Rvalue::Aggregate(_kind, operands) = rvalue {
-                            let end_idx = rustc_abi::FieldIdx::from_usize(1);
                             if let Some(end_op) = operands.get(end_idx) {
                                 return Some(self.trace_value(vm_state, end_op));
                             }
@@ -369,7 +448,7 @@ impl PropertyChecker {
         // and spuriously report the pointers as non-overlapping.
         if let (Some(a), Some(b)) = (v1.provenance_alloc_id(), v2.provenance_alloc_id()) {
             if a != b {
-                return CheckResult::Proved;
+                return CheckResult::ProvedByRule;
             }
         }
 
@@ -396,7 +475,7 @@ impl PropertyChecker {
                 );
                 solver.assert(&overlap);
                 let r = match solver.check() {
-                    SatResult::Unsat => CheckResult::Proved,
+                    SatResult::Unsat => CheckResult::ProvedBySmt,
                     SatResult::Sat => CheckResult::Failed,
                     _ => CheckResult::Unknown,
                 };
@@ -410,7 +489,7 @@ impl PropertyChecker {
         let ne = v1.term._eq(&v2.term).not();
         solver.assert(&ne);
         let r = match solver.check() {
-            SatResult::Unsat => CheckResult::Proved,
+            SatResult::Unsat => CheckResult::ProvedBySmt,
             SatResult::Sat => CheckResult::Failed,
             _ => CheckResult::Unknown,
         };

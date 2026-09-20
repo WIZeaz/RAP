@@ -1,7 +1,7 @@
 //! The contract IR: places, expressions, predicates, and the property model.
 //!
 //! `Property` is a DNF form (only `Atom` and `Or`; conjunction is a list), with
-//! a `PropertyKind` vocabulary of ~24 safety tags. All contract front-ends
+//! a `PropertyKind` vocabulary of safety tags. All contract front-ends
 //! (attributes, JSON, compound-property macros, pest DSL) produce this IR.
 
 use rustc_middle::mir::Local;
@@ -83,6 +83,20 @@ impl<'tcx> ContractPlace<'tcx> {
             PlaceBase::Local(local) => Some(local),
             PlaceBase::Arg(_) => None,
         }
+    }
+
+    /// The field indices when this place is a pure `Field` chain (no `Downcast`
+    /// / `ForEach` steps), otherwise `None`.  Shared by the exec- and
+    /// checker-side `Len` evaluators.
+    pub(crate) fn plain_field_path(&self) -> Option<Vec<usize>> {
+        let mut path = Vec::new();
+        for proj in &self.projections {
+            match proj {
+                ContractProjection::Field { index, .. } => path.push(*index),
+                _ => return None,
+            }
+        }
+        Some(path)
     }
 }
 

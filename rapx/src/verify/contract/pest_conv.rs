@@ -338,17 +338,6 @@ fn conv_call<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId, pair: Pair<Rule>) -> Contra
                 rhs: Box::new(b),
             }
         }
-        "index_access" => {
-            if args.len() != 2 {
-                return ContractExpr::Unknown;
-            }
-            let slice = conv_arg_expr(tcx, def_id, args[0].clone());
-            let index = conv_arg_expr(tcx, def_id, args[1].clone());
-            ContractExpr::IndexAccess {
-                slice: Box::new(slice),
-                index: Box::new(index),
-            }
-        }
         _ => ContractExpr::Unknown,
     }
 }
@@ -431,6 +420,13 @@ fn conv_base<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId, base_text: &str) -> Contrac
         _ => {
             let Some((base, fields, _)) = resolve_place_from_ident(tcx, def_id, base_text, &[])
             else {
+                // Fall back to a `const` item (e.g. `CAPACITY` in
+                // `ValidNum(len <= CAPACITY)`).
+                if let Some(value) =
+                    crate::helpers::mir_utils::resolve_const_item_value(tcx, base_text)
+                {
+                    return ContractExpr::Const(value);
+                }
                 return ContractExpr::Unknown;
             };
             ContractExpr::Place(ContractPlace::local(base, fields))

@@ -23,7 +23,7 @@ use super::PropertyChecker;
 /// Resolve a callee `Local(n)` to the corresponding checkpoint operand, using
 /// the callee's real argument count. Returns `None` when the checkpoint has no
 /// callee or `n` is not an argument local.
-fn local_param_operand<'a, 'ctx, 'tcx>(
+pub(super) fn local_param_operand<'a, 'ctx, 'tcx>(
     vm_state: &VmState<'ctx, 'tcx>,
     ck: &'a Checkpoint<'tcx>,
     n: usize,
@@ -137,7 +137,7 @@ impl PropertyChecker {
                                 term: base_val.term.clone(),
                                 ty: base_val.ty,
                                 provenance: base_val.provenance.clone(),
-                                invariants: base_val.invariants,
+                                invariants: base_val.invariants.clone(),
                             });
                         }
                     }
@@ -182,7 +182,7 @@ impl PropertyChecker {
                     term: base_val.term.clone(),
                     ty: base_val.ty,
                     provenance: Some(prov.clone()),
-                    invariants: base_val.invariants,
+                    invariants: base_val.invariants.clone(),
                 });
             }
         }
@@ -277,12 +277,47 @@ impl PropertyChecker {
         solver.push();
         solver.assert(condition);
         let r = match solver.check() {
-            SatResult::Unsat => CheckResult::Proved,
+            SatResult::Unsat => CheckResult::ProvedBySmt,
             SatResult::Sat => CheckResult::Failed,
             SatResult::Unknown => CheckResult::Unknown,
         };
         solver.pop(1);
         r
+    }
+
+    /// Prove `goal_negated` is unsatisfiable under a case split on a *generic*
+    /// element size `S`: the ZST branch (`S = 0`) and the non-ZST branch
+    /// (`S ≥ 1`, where the `S` factor cancels).  Both branches must be UNSAT.
+    /// `on_sat` is the result when either branch is satisfiable.
+    pub(super) fn smt_check_size_split<'ctx, 'tcx>(
+        vm_state: &VmState<'ctx, 'tcx>,
+        elem_size: &Int<'ctx>,
+        goal_negated: &Bool<'ctx>,
+        on_sat: CheckResult,
+    ) -> CheckResult {
+        let solver = Solver::new(vm_state.ctx);
+        let zero = Int::from_u64(vm_state.ctx, 0);
+        let one = Int::from_u64(vm_state.ctx, 1);
+
+        solver.push();
+        vm_state.assert_all(&solver);
+        solver.assert(&elem_size._eq(&zero));
+        solver.assert(goal_negated);
+        let r_zst = solver.check();
+        solver.pop(1);
+
+        solver.push();
+        vm_state.assert_all(&solver);
+        solver.assert(&elem_size.ge(&one));
+        solver.assert(goal_negated);
+        let r_non_zst = solver.check();
+        solver.pop(1);
+
+        match (r_zst, r_non_zst) {
+            (SatResult::Unsat, SatResult::Unsat) => CheckResult::ProvedBySmt,
+            (SatResult::Sat, _) | (_, SatResult::Sat) => on_sat,
+            _ => CheckResult::Unknown,
+        }
     }
 
     pub(super) fn resolve_arg_term<'ctx, 'tcx>(
@@ -302,11 +337,12 @@ impl PropertyChecker {
                         Some(vm_state.value_of_operand(op).term)
                     }
                     PlaceBase::Local(n) => {
-                        // The Local(N) refers to the callee's parameter.
-                        // Map to the callsite's corresponding Arg(N-1).
-                        let arg_idx = n.saturating_sub(1);
-                        if arg_idx < checkpoint.args.len() {
-                            let op = &checkpoint.args[arg_idx];
+                        // The Local(N) refers to the callee's parameter. Map to
+                        // the callsite's corresponding Arg via the callee's real
+                        // signature (falling back to the VM local when there is
+                        // no callee — e.g. a synthetic checkpoint — or `n` is a
+                        // temporary rather than a parameter).
+                        if let Some(op) = local_param_operand(vm_state, checkpoint, n) {
                             Some(vm_state.value_of_operand(op).term)
                         } else {
                             vm_state
@@ -322,17 +358,20 @@ impl PropertyChecker {
         }
     }
 
-    /// Whether the element-count argument (`args[2]`) evaluates to the constant
-    /// `0`, making any InBound/Allocated byte-range check trivially satisfied.
+    /// Whether the element-count argument (defaulting to `args[2]`, the
+    /// `[Target, Ty, Expr]` layout) evaluates to the constant `0`, making any
+    /// InBound/Allocated byte-range check trivially satisfied.  `count_arg`
+    /// overrides the index for two-argument forms like `Init(self, n)`.
     pub(super) fn count_is_zero<'ctx, 'tcx>(
         &self,
         vm_state: &VmState<'ctx, 'tcx>,
         checkpoint: &Checkpoint<'tcx>,
         property: &Property<'tcx>,
+        count_arg: usize,
     ) -> bool {
         property
             .args()
-            .get(2)
+            .get(count_arg)
             .and_then(|a| self.resolve_arg_term(vm_state, checkpoint, a))
             .and_then(|ct| ct.as_u64())
             == Some(0)
@@ -345,34 +384,36 @@ impl PropertyChecker {
         ty_arg: usize,
         count_arg: usize,
         checkpoint: &Checkpoint<'tcx>,
-        _value: &VmValue<'ctx, 'tcx>,
+        value: &VmValue<'ctx, 'tcx>,
     ) -> Int<'ctx> {
-        let elem_size = property
+        // Element size as a symbolic term.  A concrete contract `T` uses its
+        // constant byte size; a generic `T` falls back to the target pointer's
+        // own pointee type (which may resolve to the call-site concrete type,
+        // e.g. `from_raw_parts::<u32>`), and only then to the symbolic `sizeof_T`.
+        let elem_ty = property
             .args()
             .get(ty_arg)
             .and_then(|a| {
                 if let PropertyArg::Ty(ty) = a {
-                    Some(vm_state.size_of_ty(*ty))
+                    Some(*ty)
                 } else {
                     None
                 }
             })
-            .unwrap_or(0);
-        // When the contract uses a generic T (size_of returns 0), infer the
-        // concrete element type from the checkpoint's target argument's pointee.
-        let elem_size = if elem_size == 0 {
-            checkpoint
-                .args
-                .first()
-                .map(|op| {
-                    let arg_val = vm_state.value_of_operand(op);
-                    vm_state.pointee_elem_size(arg_val.ty)
+            .filter(|ty| vm_state.size_of_ty(*ty) > 0)
+            .or_else(|| {
+                // Two-argument form (`Init(self, n)`, no `T`): derive the
+                // element type from the target's pointee, peeling `[T]` /
+                // `[T; N]` down to `T` so `n * sizeof(elem)` is computed.
+                crate::helpers::mir_utils::pointee_ty(value.ty).map(|ty| match ty.kind() {
+                    rustc_middle::ty::TyKind::Slice(e)
+                    | rustc_middle::ty::TyKind::Array(e, _) => *e,
+                    _ => ty,
                 })
-                .unwrap_or(0)
-        } else {
-            elem_size
-        };
-        let elem_size_term = Int::from_u64(vm_state.ctx, (elem_size as u64).max(1));
+            });
+        let elem_size_term = elem_ty
+            .map(|ty| vm_state.size_sym_read(ty))
+            .unwrap_or_else(|| Int::from_u64(vm_state.ctx, 1));
 
         let count_term = property
             .args()
@@ -380,8 +421,10 @@ impl PropertyChecker {
             .and_then(|a| self.resolve_arg_term(vm_state, checkpoint, a))
             .unwrap_or_else(|| Int::from_u64(vm_state.ctx, 1));
         // Simplify the multiplication for concrete count and elem_size
-        if let (Some(elem), Some(count)) = (Some(elem_size), count_term.simplify().as_u64()) {
-            return Int::from_u64(vm_state.ctx, (elem as u64).max(1) * count.max(1));
+        if let (Some(elem), Some(count)) =
+            (elem_size_term.simplify().as_u64(), count_term.simplify().as_u64())
+        {
+            return Int::from_u64(vm_state.ctx, elem.max(1) * count.max(1));
         }
         Int::mul(vm_state.ctx, &[&elem_size_term, &count_term])
     }
@@ -447,6 +490,14 @@ impl PropertyChecker {
         ty: Ty<'tcx>,
     ) -> Ty<'tcx> {
         let TyKind::Param(param) = ty.kind() else {
+            return ty;
+        };
+        // A synthetic checkpoint (raw-ptr-deref, static-mut, type-invariant) has
+        // no callee: its property type args are already the caller's own types.
+        // Resolving them through `checkpoint.block`'s terminator would pick up an
+        // *unrelated* neighbouring call (e.g. the `same_bucket` closure call for a
+        // `&mut *ptr_write` deref), mapping `T` to the closure type `F`.
+        if checkpoint.callee.is_none() {
             return ty;
         };
 
@@ -635,15 +686,30 @@ impl PropertyChecker {
                     }
                 }
                 let val = self.eval_contract_expr_to_value(vm_state, checkpoint, inner)?;
-                let alloc_id = val.provenance_alloc_id()?;
-                let alloc = vm_state.alloc(alloc_id);
-                let elem_ty = alloc.element_ty?;
-                let elem_size = vm_state.size_of_ty(elem_ty).max(1) as u64;
-                if elem_size == 1 {
-                    return Some(alloc.size.clone());
+                // A struct (e.g. `NodeRef`) whose `len()` reads `(*x.field).len`
+                // through a `NonNull` field.
+                if let crate::verify::contract::ContractExpr::Place(cp) = &**inner {
+                    if let Some(field_path) = cp.plain_field_path() {
+                        let base_local = match cp.base {
+                            PlaceBase::Return => Some(Local::from_usize(0)),
+                            PlaceBase::Local(n) => Some(Local::from_usize(n)),
+                            PlaceBase::Arg(n) => checkpoint
+                                .and_then(|ck| ck.args.get(n))
+                                .and_then(|op| match op {
+                                    Operand::Copy(p) | Operand::Move(p) => Some(p.local),
+                                    _ => None,
+                                }),
+                        };
+                        if let Some(local) = base_local {
+                            if let Some(len) =
+                                vm_state.try_struct_nn_len_field(local, &field_path, val.ty)
+                            {
+                                return Some(len);
+                            }
+                        }
+                    }
                 }
-                let elem_term = Int::from_u64(vm_state.ctx, elem_size);
-                Some(alloc.size.div(&elem_term))
+                vm_state.len_from_value(&val)
             }
             ContractExpr::ConstParam { index, name: _ } => self
                 .instantiate_callsite_const(vm_state, checkpoint?, *index)
@@ -689,20 +755,44 @@ impl PropertyChecker {
         expr: &ContractExpr<'tcx>,
     ) -> Option<VmValue<'ctx, 'tcx>> {
         match expr {
-            ContractExpr::Place(cp) => match cp.base {
-                PlaceBase::Arg(n) => checkpoint?
-                    .args
-                    .get(n)
-                    .map(|op| vm_state.value_of_operand(op)),
-                PlaceBase::Local(n) => {
-                    let ck = checkpoint?;
-                    if let Some(op) = local_param_operand(vm_state, ck, n) {
-                        return Some(vm_state.value_of_operand(op));
-                    }
-                    vm_state.local_value(Local::from_usize(n)).cloned()
+            ContractExpr::Place(cp) => {
+                if cp.projections.is_empty() {
+                    return match cp.base {
+                        PlaceBase::Return => {
+                            vm_state.local_value(Local::from_usize(0)).cloned()
+                        }
+                        PlaceBase::Arg(n) => checkpoint?
+                            .args
+                            .get(n)
+                            .map(|op| vm_state.value_of_operand(op)),
+                        PlaceBase::Local(n) => {
+                            let ck = checkpoint?;
+                            if let Some(op) = local_param_operand(vm_state, ck, n) {
+                                return Some(vm_state.value_of_operand(op));
+                            }
+                            vm_state.local_value(Local::from_usize(n)).cloned()
+                        }
+                    };
                 }
-                _ => None,
-            },
+                // Field projections: resolve the base local, then read the
+                // materialized field value (mirrors `target_value`). This is
+                // what lets `InBound(v, T, v.len())` resolve `Len(v)` for a
+                // struct field `v` (e.g. a `*mut [T]` slice field on the
+                // constructed return value).
+                let base_local = match cp.base {
+                    PlaceBase::Return => Local::from_usize(0),
+                    PlaceBase::Arg(n) => {
+                        let op = checkpoint?.args.get(n)?;
+                        match op {
+                            Operand::Copy(p) | Operand::Move(p) => p.local,
+                            _ => return None,
+                        }
+                    }
+                    PlaceBase::Local(n) => Local::from_usize(n),
+                };
+                let field_path = cp.plain_field_path()?;
+                vm_state.field_value(base_local, &field_path).cloned()
+            }
             _ => None,
         }
     }
@@ -716,13 +806,7 @@ impl PropertyChecker {
         // Collect numeric field projections.  Any non-field projection (e.g. a
         // `Downcast` or `ForEach`) cannot be resolved to a scalar, so the
         // place does not evaluate.
-        let mut field_path: Vec<usize> = Vec::new();
-        for proj in &cp.projections {
-            match proj {
-                ContractProjection::Field { index, .. } => field_path.push(*index),
-                _ => return None,
-            }
-        }
+        let field_path = cp.plain_field_path()?;
 
         let base_local: Option<Local> = match cp.base {
             PlaceBase::Return => Some(Local::from_usize(0)),
@@ -856,7 +940,27 @@ impl PropertyChecker {
                         (TyKind::Param(_), TyKind::Param(_))
                     )
             }
+            TyKind::Slice(inner_ty) => {
+                *inner_ty == required_ty
+                    || matches!(
+                        (inner_ty.kind(), required_ty.kind()),
+                        (TyKind::Param(_), TyKind::Param(_))
+                    )
+            }
             _ => false,
         }
     }
+}
+
+/// Unwrap `MaybeUninit<T>` to `T` (or `None` for any other type).  `MaybeUninit`
+/// is `#[repr(transparent)]` over a union, so `MaybeUninit<T>` and `T` share
+/// size and alignment.
+pub(super) fn maybe_uninit_inner(ty: Ty<'_>) -> Option<Ty<'_>> {
+    if let TyKind::Adt(adt_def, substs) = ty.kind()
+        && crate::verify::api_classify::is_maybe_uninit_type(adt_def.did())
+        && let Some(inner) = substs.first().and_then(|s| s.as_type())
+    {
+        return Some(inner);
+    }
+    None
 }
