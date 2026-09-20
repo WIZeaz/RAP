@@ -872,7 +872,9 @@ fn init_inner(tcx: TyCtxt) -> Intrinsics {
                 // compilation. Entries pointing solely at unloaded crates (e.g.
                 // `alloc` when verifying `core`) are expected to be absent.
                 let in_loaded_crate = INTRINSICS[idx].iter().any(|p| {
-                    p.split("::").next().is_some_and(|pfx| loaded_crates.contains(pfx))
+                    p.split("::")
+                        .next()
+                        .is_some_and(|pfx| loaded_crates.contains(pfx))
                 });
                 in_loaded_crate.then_some(INTRINSICS[idx])
             })

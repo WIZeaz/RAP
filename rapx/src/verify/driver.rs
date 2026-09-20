@@ -152,18 +152,14 @@ impl<'target, 'tcx> VerifyDriver<'target, 'tcx> {
                 property,
                 &self.target.caller_requires,
             ),
-            Property::And(and) => self.combine_check_paths(
-                view,
-                &and.conjuncts,
-                CheckResult::and,
-                |r| matches!(r, CheckResult::Failed | CheckResult::Unknown),
-            ),
-            Property::Or(or) => self.combine_check_paths(
-                view,
-                &or.disjuncts,
-                CheckResult::or,
-                |r| r.is_proved(),
-            ),
+            Property::And(and) => {
+                self.combine_check_paths(view, &and.conjuncts, CheckResult::and, |r| {
+                    matches!(r, CheckResult::Failed | CheckResult::Unknown)
+                })
+            }
+            Property::Or(or) => {
+                self.combine_check_paths(view, &or.disjuncts, CheckResult::or, |r| r.is_proved())
+            }
         }
     }
 
@@ -262,9 +258,13 @@ impl<'target, 'tcx> VerifyDriver<'target, 'tcx> {
             })
             .collect();
 
-        report
-            .results
-            .extend(self.run_invariant_checks(invariants, &entry_facts, is_constructor, !is_constructor, "struct"));
+        report.results.extend(self.run_invariant_checks(
+            invariants,
+            &entry_facts,
+            is_constructor,
+            !is_constructor,
+            "struct",
+        ));
 
         // For plain methods, and for "wrapped" constructors (`Result<Self>`,
         // `Option<Self>`, `Box<Self>`), `Unknown` results are benign: methods
@@ -305,9 +305,13 @@ impl<'target, 'tcx> VerifyDriver<'target, 'tcx> {
             })
             .collect();
 
-        report
-            .results
-            .extend(self.run_invariant_checks(invariants, &entry_facts, false, false, "type"));
+        report.results.extend(self.run_invariant_checks(
+            invariants,
+            &entry_facts,
+            false,
+            false,
+            "type",
+        ));
 
         // A path that returns early without touching the receiver leaves the
         // invariant `Unknown`; keep it only when some path actually `Failed`.
@@ -350,8 +354,7 @@ impl<'target, 'tcx> VerifyDriver<'target, 'tcx> {
             // never initialized, so an invariant on the *return value* would
             // spuriously fail — skip it.  Invariants on the receiver/arguments
             // are still checked there (the owner drops them on unwind).
-            let is_return =
-                is_return_block(self.tcx, self.target.def_id, checkpoint.block);
+            let is_return = is_return_block(self.tcx, self.target.def_id, checkpoint.block);
 
             for (property_index, invariant) in invariants.iter().enumerate() {
                 if !is_return && targets_return_value(invariant) {
@@ -384,7 +387,10 @@ impl<'target, 'tcx> VerifyDriver<'target, 'tcx> {
                         result: result.clone(),
                         diagnostics: Some(format!("vm-{label}-invariant: {:?}", result)),
                         path_description,
-                        callee_name: format!("{label}-invariant(bb{})", checkpoint.block.as_usize()),
+                        callee_name: format!(
+                            "{label}-invariant(bb{})",
+                            checkpoint.block.as_usize()
+                        ),
                     });
                 }
             }
@@ -745,7 +751,9 @@ impl<'tcx> Analysis for VerifyRun<'tcx> {
                             let verdict = struct_report
                                 .results
                                 .iter()
-                                .fold(CheckResult::ProvedByRule, |acc, r| acc.and(r.result.clone()));
+                                .fold(CheckResult::ProvedByRule, |acc, r| {
+                                    acc.and(r.result.clone())
+                                });
                             self.struct_invariant_results
                                 .entry(struct_id)
                                 .and_modify(|v| *v = v.clone().and(verdict.clone()))

@@ -65,16 +65,10 @@ impl PropertyChecker {
             return CheckResult::ProvedByRule;
         }
         match property {
-            Property::Or(_) => {
-                self.check_or(vm_state, solver, checkpoint, property)
-            }
-            Property::And(_) => {
-                self.check_and(vm_state, solver, checkpoint, property)
-            }
+            Property::Or(_) => self.check_or(vm_state, solver, checkpoint, property),
+            Property::And(_) => self.check_and(vm_state, solver, checkpoint, property),
             Property::Atom(atom) => match atom.kind {
-                PropertyKind::Align => {
-                    self.check_align(vm_state, solver, checkpoint, property)
-                }
+                PropertyKind::Align => self.check_align(vm_state, solver, checkpoint, property),
                 PropertyKind::NonNull => {
                     self.check_non_null(vm_state, solver, checkpoint, property)
                 }

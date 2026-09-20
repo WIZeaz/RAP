@@ -58,6 +58,8 @@ fs4 = "0.13.1"
 indexmap = "2.13.0"
 serde_yaml = "0.9.34"
 anyhow = "1.0.102"
+pathdiff = "0.2.3"
+toml = "1.1.6"
 
 [dev-dependencies]
 fs4 = "0.13.1"

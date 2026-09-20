@@ -239,9 +239,7 @@ fn unify_ty<'tcx>(
                 let mono = identity
                     .iter()
                     .map(|arg| match arg.kind() {
-                        ty::GenericArgKind::Lifetime(region) => {
-                            resolve_var(infcx, region).into()
-                        }
+                        ty::GenericArgKind::Lifetime(region) => resolve_var(infcx, region).into(),
                         ty::GenericArgKind::Type(ty) => resolve_var(infcx, ty).into(),
                         ty::GenericArgKind::Const(ct) => resolve_var(infcx, ct).into(),
                     })
