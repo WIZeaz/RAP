@@ -10,6 +10,9 @@ use std::collections::HashMap;
 pub struct PathResolver<'tcx> {
     tcx: TyCtxt<'tcx>,
     path_map: HashMap<DefId, String>,
+    ///  `non_local_def_ids` is used to record the def_ids that are not from local crate, but printed by [PathResolver].
+    ///  This is used for testgen to create neccessary dep info for these def_ids.
+    non_local_def_ids: RefCell<Vec<DefId>>,
 }
 
 pub fn get_path_resolver<'tcx>(tcx: TyCtxt<'tcx>) -> PathResolver<'tcx> {
@@ -35,6 +38,7 @@ impl<'tcx> PathResolver<'tcx> {
         PathResolver {
             tcx,
             path_map: HashMap::new(),
+            non_local_def_ids: RefCell::new(Vec::new()),
         }
     }
 
@@ -65,6 +69,15 @@ impl<'tcx> PathResolver<'tcx> {
         }
     }
 
+    pub fn non_local_def_ids(&self) -> Ref<[DefId]> {
+        let ref_ = self.non_local_def_ids.borrow();
+        Ref::map(ref_, |v| v.as_slice())
+    }
+
+    pub fn reset_non_local_def_ids(&self) {
+        self.non_local_def_ids.borrow_mut().clear();
+    }
+
     fn non_assoc_path_str(&self, def_id: DefId) -> String {
         match self.path_map.get(&def_id) {
             Some(path) => path.clone(),
@@ -76,6 +89,8 @@ impl<'tcx> PathResolver<'tcx> {
                         "[PathResolver] cannot find path for {:?}, fallback to self.tcx.def_path_str",
                         def_id
                     );
+                } else if !is_std_def_id(def_id, self.tcx) {
+                    self.non_local_def_ids.borrow_mut().push(def_id);
                 }
                 self.tcx.def_path_str(def_id)
             }
@@ -101,7 +116,11 @@ impl<'tcx> PathResolver<'tcx> {
 
         match kind {
             DefKind::Impl { .. } => {
-                let self_ty = self.tcx.type_of(assoc_id).instantiate_identity();
+                let self_ty = self
+                    .tcx
+                    .type_of(assoc_id)
+                    .instantiate_identity()
+                    .skip_norm_wip();
                 match self_ty.kind() {
                     // Theoretically, we need to check visibility of generic args.
                     // However, it is a bit complicated and we currently do not consider it.
@@ -140,17 +159,26 @@ impl<'tcx> PathResolver<'tcx> {
             TyKind::Slice(inner_ty) => {
                 format!("[{}]", self.ty_str(*inner_ty))
             }
-            TyKind::Alias(kind, ty) => match kind {
-                ty::AliasTyKind::Projection => self.path_str_with_args(ty.def_id, ty.args),
-                ty::AliasTyKind::Opaque => {
-                    let ty_str = ty.to_string();
-                    rap_warn!("encounter opaque type {}, type string might be private", ty);
-                    ty_str
-                }
-                _ => {
-                    panic!("unexpected alias kind: {:?} for ty: {:?}", kind, ty);
-                }
-            },
+            TyKind::Alias(is_rigid, alias_ty) => {
+                let ty = alias_ty.to_ty(self.tcx, *is_rigid);
+                todo!("help me fix this function");
+                // match alias_ty.kind {
+                //     ty::AliasTyKind::Projection { def_id } => {
+                //         self.path_str_with_args(def_id, alias_ty.args)
+                //     }
+                //     ty::AliasTyKind::Opaque => {
+                //         let ty_str = alias_ty.to_string();
+                //         rap_warn!(
+                //             "encounter opaque type {}, type string might be private",
+                //             alias_ty
+                //         );
+                //         ty_str
+                //     }
+                //     _ => {
+                //         panic!("unexpected alias kind: {:?} for ty: {:?}", kind, alias_ty);
+                //     }
+                // }
+            }
             _ => ty.to_string(),
         }
     }

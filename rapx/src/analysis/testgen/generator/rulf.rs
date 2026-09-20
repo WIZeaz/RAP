@@ -1,6 +1,6 @@
-use crate::analysis::core::api_dep::graph::TyWrapper;
-use crate::analysis::core::api_dep::DepEdge;
-use crate::analysis::core::api_dep::{self, DepNode};
+use crate::analysis::api_dep::graph::TyWrapper;
+use crate::analysis::api_dep::DepEdge;
+use crate::analysis::api_dep::{self, DepNode};
 use crate::analysis::testgen::context::ContextBase;
 use crate::analysis::testgen::context::DUMMY_INPUT_VAR;
 use crate::analysis::testgen::context::{ApiCall, Context};

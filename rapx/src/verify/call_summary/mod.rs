@@ -11,11 +11,11 @@
 pub(crate) mod builtin_models;
 pub(crate) mod interprocedural;
 
-use rustc_hir::def_id::DefId;
 #[cfg(not(rapx_ge_100))]
 use rustc_hir::LangItem;
 #[cfg(rapx_ge_100)]
 use rustc_hir::attrs::lang_items::LangItem;
+use rustc_hir::def_id::DefId;
 use rustc_middle::{
     mir::{Local, Operand},
     ty::{Ty, TyCtxt, TyKind},

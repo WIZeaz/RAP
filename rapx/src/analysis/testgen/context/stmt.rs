@@ -3,7 +3,7 @@ use super::var::Var;
 use crate::analysis::testgen::context::{Context, var::DUMMY_UNIT_VAR};
 use rustc_abi::VariantIdx;
 use rustc_hir::def_id::DefId;
-use rustc_middle::ty::{self, AdtDef, GenericArgsRef, TyCtxt};
+use rustc_middle::ty::{self, AdtDef, FnSig, FnSigKind, GenericArgsRef, TyCtxt};
 
 #[derive(Debug, Clone, Eq, Hash, PartialEq)]
 pub struct ApiCall<'tcx> {
@@ -215,13 +215,8 @@ impl<'tcx> Stmt<'tcx> {
                     rap_trace!("var {:?} -> {:?}", var, ty);
                     inputs.push(ty);
                 }
-                let fn_sig = tcx.mk_fn_sig(
-                    inputs.into_iter(),
-                    var_ty,
-                    fn_sig.c_variadic,
-                    fn_sig.safety,
-                    fn_sig.abi,
-                );
+
+                let fn_sig = tcx.mk_fn_sig(inputs.into_iter(), var_ty, fn_sig.fn_sig_kind);
                 rap_trace!("fn_sig = {:?}", fn_sig);
                 fn_sig
             }

@@ -17,7 +17,6 @@ extern crate rustc_abi;
 extern crate rustc_ast;
 extern crate rustc_data_structures;
 extern crate rustc_driver;
-
 extern crate rustc_hir;
 extern crate rustc_hir_pretty;
 extern crate rustc_index;
@@ -29,18 +28,20 @@ extern crate rustc_mir_dataflow;
 extern crate rustc_public;
 extern crate rustc_session;
 extern crate rustc_span;
-
 extern crate rustc_trait_selection;
-
 extern crate rustc_type_ir;
 extern crate thin_vec;
 
 use crate::{
-    analysis::{alias::mfp::MfpAliasAnalyzer, api_dependency, scan::ScanAnalysis},
+    analysis::{
+        alias::mfp::MfpAliasAnalyzer, api_dependency, naive_check, scan::ScanAnalysis,
+        testgen::Testgen,
+    },
     check::{opt::Opt, rcanary::rCanary, safedrop::SafeDrop},
     cli::{
         AliasStrategyKind, AnalysisKind, CheckArgs, Commands, PostfixRepeat, RapxArgs, VerifyArgs,
     },
+    utils::log::rap_error_and_exit,
     verify::{driver::VerifyRun, loop_sensitivity::RepeatStrategy, target::PrepareTargets},
 };
 use analysis::{
@@ -135,22 +136,12 @@ impl Callbacks for RapCallback {
             .as_deref()
             .map(|s| matches!(s, "core" | "std" | "alloc" | "proc_macro" | "test"))
             .unwrap_or(false);
-        match self.args.command {
-            Commands::Analyze {
-                kind: AnalysisKind::UpgStd | AnalysisKind::Upg,
-            } => {
-                preprocess::dummy_fns::create_dummy_fns(krate, build_std);
-            }
-            Commands::Analyze {
-                kind: AnalysisKind::Ssa | AnalysisKind::Pathcond | AnalysisKind::Range { .. },
-            } => {
-                preprocess::ssa_preprocess::create_ssa_struct(krate, build_std);
-            }
-            _ => {}
-        }
 
+        preprocess::dummy_fns::create_dummy_fns(krate, build_std);
+        preprocess::ssa_preprocess::create_ssa_struct(krate, build_std);
         Compilation::Continue
     }
+
     fn after_analysis<'tcx>(&mut self, _compiler: &Compiler, tcx: TyCtxt<'tcx>) -> Compilation {
         rap_trace!("Execute after_analysis() of compiler callbacks");
         rustc_public::rustc_internal::run(tcx, || {
@@ -297,7 +288,7 @@ pub fn start_analyzer(tcx: TyCtxt, callback: &RapCallback) {
             } else {
                 Testgen::new(tcx).start();
             }
-        },
+        }
 
         Commands::Verify(VerifyArgs {
             prepare_targets,

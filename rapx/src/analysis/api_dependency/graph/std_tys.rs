@@ -1,4 +1,3 @@
-use rustc_hir::LangItem;
 use rustc_middle::ty::{self, Ty, TyCtxt};
 use rustc_span::sym;
 

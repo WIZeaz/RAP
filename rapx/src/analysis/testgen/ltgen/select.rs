@@ -1,5 +1,5 @@
-use crate::analysis::core::api_dependency::DepNode;
-use crate::analysis::core::api_dependency::graph::{TransformKind, TyWrapper};
+use crate::analysis::api_dependency::DepNode;
+use crate::analysis::api_dependency::graph::{TransformKind, TyWrapper};
 use crate::analysis::testgen::context::{ApiCall, DUMMY_INPUT_VAR, Var};
 use crate::analysis::testgen::context_builder::{ContextBuilder, VarState, is_ty_moved_on_call};
 use crate::analysis::testgen::ltgen::LtGen;

@@ -4,9 +4,7 @@
  * and outputs them as JSON.
  */
 
-use crate::analysis::utils::fn_info::{
-    check_safety, check_visibility, get_all_std_fns_by_rustc_public,
-};
+use crate::helpers::fn_info::{check_safety, check_visibility, get_all_std_fns_by_rustc_public};
 use rustc_hir::{
     ImplItemKind, PatKind, Safety, TraitFn, TraitItemKind,
     def::DefKind,

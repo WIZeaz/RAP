@@ -1,12 +1,9 @@
 use rustc_middle::ty::{self, Mutability, Ty};
 use serde::Serialize;
-use serde::Serialize;
 use std::{fmt::Display, sync::OnceLock};
 
 use super::transform::TransformKind;
 
-#[derive(Clone, Copy, Eq, PartialEq, Debug, Serialize)]
-#[serde(tag = "type")]
 #[derive(Clone, Copy, Eq, PartialEq, Debug, Serialize)]
 #[serde(tag = "type")]
 pub enum DepEdge {
@@ -33,7 +30,6 @@ impl Display for DepEdge {
 
 impl DepEdge {
     pub fn arg(no: usize) -> DepEdge {
-        DepEdge::Arg { no }
         DepEdge::Arg { no }
     }
     pub fn ret() -> DepEdge {

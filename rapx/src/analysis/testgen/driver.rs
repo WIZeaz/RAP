@@ -1,15 +1,12 @@
-use crate::analysis::Analysis;
-use crate::analysis::core::alias_analysis::{AliasAnalysis, FnAliasMap};
-use crate::analysis::core::api_dependency::ApiDependencyAnalysis;
-use crate::analysis::core::{alias_analysis, api_dependency};
+use crate::analysis::alias::{self, AliasAnalysis, FnAliasMap};
 use crate::analysis::testgen::ltgen::LtGenBuilder;
 use crate::analysis::testgen::syn::impls::FuzzDriverSynImpl;
 use crate::analysis::testgen::syn::input::RandomGen;
 use crate::analysis::testgen::syn::project::{CargoProjectBuilder, PocProject, RsProjectOption};
 use crate::analysis::testgen::syn::{SynOption, Synthesizer};
-use crate::analysis::utils::path::get_path_resolver;
+use crate::analysis::{Analysis, api_dependency};
+use crate::helpers::path::get_path_resolver;
 use anyhow::Result;
-use core::slice::SlicePattern;
 use rustc_hir::def_id::{DefId, LOCAL_CRATE};
 use rustc_middle::ty::TyCtxt;
 use serde::{Deserialize, Serialize};
@@ -118,8 +115,8 @@ pub fn dump_alias_map(alias_map: &FnAliasMap, mut os: impl Write, tcx: TyCtxt<'_
         writeln!(
             os,
             "{} : {} = {}",
-            tcx.def_path_str(did),
-            tcx.fn_sig(did).instantiate_identity().skip_binder(),
+            tcx.def_path_str(*did),
+            tcx.fn_sig(*did).instantiate_identity().skip_binder(),
             aliases
         )?;
     }
@@ -209,7 +206,7 @@ pub fn driver_main(tcx: TyCtxt<'_>) -> Result<()> {
         return Ok(());
     }
 
-    let mut alias_analyzer = alias_analysis::default::AliasAnalyzer::new(tcx);
+    let mut alias_analyzer = alias::default::AliasAnalyzer::new(tcx);
     if disable_alias() {
         rap_info!("alias analysis is disabled, all functions will be treated as non-alias");
     } else {
@@ -259,7 +256,7 @@ pub fn driver_main(tcx: TyCtxt<'_>) -> Result<()> {
         let rs_str = syn.syn(cx.cx(), tcx);
 
         let non_local_def_ids = resolver.non_local_def_ids();
-        let deps = dep_crates_for_synthesis(non_local_def_ids.as_slice(), tcx);
+        let deps = dep_crates_for_synthesis(&non_local_def_ids, tcx);
 
         // 3. Build cargo project
         let project_name = format!("case{}", run_count);

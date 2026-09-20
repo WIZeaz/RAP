@@ -105,7 +105,8 @@ impl<'tcx> VerifyEngine<'tcx> {
             items.extend(backward.items);
             // Insert inlined-callee boundary markers (argument binding / return
             // write-back) based on def_id transitions across the path.
-            items = Self::inject_inline_boundaries(items, tree, &local_to_global, checkpoint.caller);
+            items =
+                Self::inject_inline_boundaries(items, tree, &local_to_global, checkpoint.caller);
 
             let wrapped = crate::verify::slicer::ProofGoal {
                 path: backward.path,

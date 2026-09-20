@@ -4,7 +4,7 @@ mod pattern;
 mod safety;
 mod var_state;
 
-use crate::analysis::core::alias_analysis::FnAliasMap;
+use crate::analysis::alias::FnAliasMap;
 use crate::analysis::testgen::context::{Context, DUMMY_UNIT_VAR, ExploitKind, Var};
 use crate::analysis::testgen::context_builder::lifetime::RegionNode;
 use crate::analysis::testgen::utils;

@@ -2,6 +2,7 @@ use super::lifetime;
 use super::lifetime::visit_ty_region_with;
 use crate::analysis::testgen::context_builder::lifetime::extract_rids;
 use crate::analysis::testgen::utils;
+use crate::compat;
 use rustc_hir::def_id::DefId;
 use rustc_infer::infer;
 use rustc_infer::infer::{InferCtxt, RegionVariableOrigin};
@@ -117,7 +118,7 @@ pub fn extract_constraints<'tcx>(
 
     let generic_fn_sig = tcx.fn_sig(fn_did);
     // instantiate the generic fn_sig with fresh generic args
-    let fn_binder = generic_fn_sig.instantiate(tcx, fresh_args);
+    let fn_binder = generic_fn_sig.instantiate(tcx, fresh_args).skip_norm_wip();
     let fn_sig = infcx.instantiate_binder_with_fresh_vars(
         DUMMY_SP,
         infer::BoundRegionConversionTime::FnCall,
@@ -129,7 +130,8 @@ pub fn extract_constraints<'tcx>(
     // extract constraints from where clauses of Fn.
     // The predicates are instantiated with `fresh_args`, so any region appearing
     // in them is already an inference variable (temp region).
-    let predicates = tcx.predicates_of(fn_did).instantiate(tcx, fresh_args);
+
+    let clauses = tcx.clauses_of(fn_did).instantiate(tcx, fresh_args);
 
     // Register trait bounds as obligations and drive trait selection so that
     // impl unification (e.g. `impl<'a> Stream<'a> for Buffer<'a>` forcing the
@@ -141,7 +143,7 @@ pub fn extract_constraints<'tcx>(
     // variables trait selection introduces (impl-internal lifetimes) fall into the
     // temp range and don't pollute the Named region range.
     let ocx = ObligationCtxt::new(&infcx);
-    for clause in predicates.predicates.iter() {
+    for clause in clauses.clauses.iter().map(|clause| clause.skip_norm_wip()) {
         if let ty::ClauseKind::Trait(_) = clause.kind().skip_binder() {
             ocx.register_obligation(Obligation::new(
                 tcx,
@@ -233,7 +235,7 @@ pub fn extract_constraints<'tcx>(
     // (`predicates` was collected and its trait bounds already driven through
     // trait selection above; here we only turn the explicit outlives clauses
     // into edges. Trait clauses are intentionally skipped here.)
-    predicates.predicates.iter().for_each(|clause| {
+    clauses.clauses.iter().for_each(|clause| {
         match clause.kind().skip_binder() {
             // T: 'a
             ty::ClauseKind::TypeOutlives(pred) => {

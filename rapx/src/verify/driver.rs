@@ -17,8 +17,8 @@ use crate::helpers::fn_info::{
 };
 use crate::verify::contract::PropertyKind;
 use crate::verify::property_checker::{
-    ref_send_check, no_internal_mut_check, no_raw_ptr_check, contain_no_type_check,
-    uni_internal_mut_check, atomic_update_check, field_invariant_check,
+    atomic_update_check, contain_no_type_check, field_invariant_check, no_internal_mut_check,
+    no_raw_ptr_check, ref_send_check, uni_internal_mut_check,
 };
 use crate::verify::target::get_contract_from_annotation;
 
@@ -38,8 +38,7 @@ use super::{
     report::{CheckResult, PropertyCheckResult, VerificationReport},
     slicer::RelevantItem,
     target::{
-        FunctionTarget, MarkerTraitKind, TraitEnsurance, TraitEnsuranceKind,
-        VerifyTargetCollector,
+        FunctionTarget, MarkerTraitKind, TraitEnsurance, TraitEnsuranceKind, VerifyTargetCollector,
     },
 };
 
@@ -152,18 +151,16 @@ impl<'target, 'tcx> VerifyDriver<'target, 'tcx> {
                 property,
                 &self.target.caller_requires,
             ),
-            Property::And(and) => self.combine_check_paths(
-                view,
-                &and.conjuncts,
-                CheckResult::and,
-                |r| matches!(r, CheckResult::Failed | CheckResult::Unknown),
-            ),
-            Property::Or(or) => self.combine_check_paths(
-                view,
-                &or.disjuncts,
-                CheckResult::or,
-                |r| matches!(r, CheckResult::Proved),
-            ),
+            Property::And(and) => {
+                self.combine_check_paths(view, &and.conjuncts, CheckResult::and, |r| {
+                    matches!(r, CheckResult::Failed | CheckResult::Unknown)
+                })
+            }
+            Property::Or(or) => {
+                self.combine_check_paths(view, &or.disjuncts, CheckResult::or, |r| {
+                    matches!(r, CheckResult::Proved)
+                })
+            }
         }
     }
 
@@ -831,12 +828,8 @@ impl<'tcx> VerifyRun<'tcx> {
                     any_unknown = true;
                     continue;
                 };
-                let result = self.check_type_obligation(
-                    property,
-                    unit.impl_def_id,
-                    self_ty,
-                    is_sync,
-                );
+                let result =
+                    self.check_type_obligation(property, unit.impl_def_id, self_ty, is_sync);
                 let label = property.display_for_report(self.tcx, unit.self_ty_def_id, None);
                 let verdict = match result {
                     CheckResult::Proved => "PROVED",
@@ -925,11 +918,7 @@ impl<'tcx> VerifyRun<'tcx> {
                         _ => return CheckResult::Unknown,
                     };
                     let field = atom.args.first().and_then(|a| {
-                        crate::verify::contract::place::field_name_from_arg(
-                            self.tcx,
-                            adt_def_id,
-                            a,
-                        )
+                        crate::verify::contract::place::field_name_from_arg(self.tcx, adt_def_id, a)
                     });
                     field_invariant_check(
                         self.tcx,
@@ -962,16 +951,24 @@ impl<'tcx> VerifyRun<'tcx> {
             Property::And(and) => {
                 let mut overall = CheckResult::Proved;
                 for conjunct in &and.conjuncts {
-                    overall = overall
-                        .and(self.check_type_obligation(conjunct, impl_def_id, self_ty, is_sync));
+                    overall = overall.and(self.check_type_obligation(
+                        conjunct,
+                        impl_def_id,
+                        self_ty,
+                        is_sync,
+                    ));
                 }
                 overall
             }
             Property::Or(or) => {
                 let mut overall = CheckResult::Failed;
                 for disjunct in &or.disjuncts {
-                    overall = overall
-                        .or(self.check_type_obligation(disjunct, impl_def_id, self_ty, is_sync));
+                    overall = overall.or(self.check_type_obligation(
+                        disjunct,
+                        impl_def_id,
+                        self_ty,
+                        is_sync,
+                    ));
                 }
                 overall
             }

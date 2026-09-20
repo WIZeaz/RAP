@@ -2,7 +2,7 @@ mod validator;
 
 use crate::{
     analysis::Analysis,
-    utils::log::{relative_pos_range, span_to_filename, span_to_line_number, span_to_source_code},
+    utils::span::{relative_pos_range, span_to_filename, span_to_line_number, span_to_source_code},
 };
 use annotate_snippets::{Annotation, Level, Renderer, Snippet};
 use glob::Pattern;
@@ -13,7 +13,6 @@ use rustc_hir::{
     intravisit::FnKind,
 };
 use rustc_hir::{LetStmt, Pat, PatKind, Stmt, StmtKind};
-use rustc_middle::query::Key;
 use rustc_middle::ty::{Ty, TyCtxt};
 use rustc_span::{Ident, Span};
 use validator::{
@@ -27,10 +26,6 @@ pub struct NaiveSynAnalysis<'tcx> {
 }
 
 impl<'tcx> Analysis for NaiveSynAnalysis<'tcx> {
-    fn name(&self) -> &'static str {
-        "Naive Synthesis Checker"
-    }
-
     fn run(&mut self) {
         struct Visitor<'a, 'tcx> {
             analyzer: &'a mut NaiveSynAnalysis<'tcx>,
@@ -54,8 +49,6 @@ impl<'tcx> Analysis for NaiveSynAnalysis<'tcx> {
         self.tcx
             .hir_visit_all_item_likes_in_crate(&mut Visitor { analyzer: self });
     }
-
-    fn reset(&mut self) {}
 }
 
 /// Naive Checker check whether a Rust program can be synthesized with a non-lifetime aware synthesis.

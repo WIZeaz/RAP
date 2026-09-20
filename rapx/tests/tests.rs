@@ -1,7 +1,6 @@
 #![allow(clippy::bool_assert_comparison)]
 use fs4::fs_std::FileExt;
 use insta::assert_snapshot;
-use serde::Serialize;
 use serde_value::Value;
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -55,11 +54,6 @@ impl Drop for LockGuard {
         let _ = self.file.unlock();
         let _ = std::fs::remove_file(&self.path);
     }
-}
-
-#[inline(always)]
-fn project_path(dir: &str) -> PathBuf {
-    Path::new("tests").join(dir)
 }
 
 #[inline(always)]
@@ -127,14 +121,6 @@ fn assert_not_contain(output: &str, pattern: &str) {
 }
 
 const CHECK_UAF_CMD: &[&str] = &["check", "-f"];
-const CHECK_MLEAK_CMD: &[&str] = &["check", "-m"];
-const ANALYZE_ALIAS_CMD: &[&str] = &["analyze", "alias"];
-const ANALYZE_ALIAS_MFP_CMD: &[&str] = &["analyze", "alias", "--strategy", "mfp"];
-const ANALYZE_OWNED_HEAP_CMD: &[&str] = &["analyze", "owned-heap"];
-const ANALYZE_UPG_CMD: &[&str] = &["analyze", "upg"];
-const ANALYZE_SSA_CMD: &[&str] = &["analyze", "ssa"];
-const ANALYZE_RANGE_CMD: &[&str] = &["analyze", "range"];
-const ANALYZE_CALLGRAPH_CMD: &[&str] = &["analyze", "callgraph"];
 const AUDIT_UNSAFE_APIS_CMD: &[&str] = &["extract", "unsafe-apis"];
 const ANALYZE_ADG_CMD: &[&str] = &["analyze", "adg", "--dump", "api_graph.yml"];
 const TESTGEN_CMD: &[&str] = &["test"];
@@ -147,6 +133,8 @@ fn test_dangling_min() {
         &output,
         "Dangling pointer detected in function \"create_vec\"",
     );
+}
+
 fn assert_unproved_exclusive(output: &str, function: &str, allowed: &[&str]) {
     assert_unproved_exclusive_with_result(output, function, allowed, "UNSOUND");
 }

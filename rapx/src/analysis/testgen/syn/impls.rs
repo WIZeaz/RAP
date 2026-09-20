@@ -2,7 +2,7 @@ use super::super::context::{Context, Stmt, StmtKind, Var};
 use super::input::InputGen;
 use super::{SynOption, Synthesizer};
 use crate::analysis::testgen::context::{DUMMY_INPUT_VAR, DUMMY_UNIT_VAR, ExploitKind};
-use crate::analysis::utils::path::PathResolver;
+use crate::helpers::path::PathResolver;
 use rustc_middle::ty::{self, TyCtxt};
 
 pub struct FuzzDriverSynImpl<'a, 'tcx, I: InputGen> {

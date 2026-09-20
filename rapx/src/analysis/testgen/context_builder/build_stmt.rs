@@ -7,7 +7,10 @@ use crate::analysis::testgen::context_builder::var_state::VarState;
 use crate::analysis::testgen::context_builder::{ContextBuilder, is_ty_moved_on_call};
 use crate::analysis::testgen::utils;
 use itertools::Itertools;
+#[cfg(not(rapx_ge_100))]
 use rustc_hir::LangItem;
+#[cfg(rapx_ge_100)]
+use rustc_hir::attrs::lang_items::LangItem;
 use rustc_middle::ty::{self, Ty, TyCtxt, TyKind};
 use rustc_span::sym::{self};
 use std::collections::VecDeque;

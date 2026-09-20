@@ -1,7 +1,7 @@
 use super::super::utils;
 use super::ContextBuilder;
 use super::lifetime::{Rid, extract_rids};
-use crate::analysis::core::alias_analysis::AliasPair;
+use crate::analysis::alias::AliasPair;
 use crate::analysis::testgen::context::{Stmt, Var};
 use rand::seq::IndexedRandom;
 use rustc_middle::ty::{self, Ty, TyCtxt, TyKind};
@@ -16,7 +16,7 @@ fn ty_project_to<'tcx>(mut ty: Ty<'tcx>, proj: &[usize], tcx: TyCtxt<'tcx>) -> T
                     .nth(*field_no)
                     .expect("field not found")
                     .did;
-                tcx.type_of(did).instantiate(tcx, args)
+                tcx.type_of(did).instantiate(tcx, args).skip_norm_wip()
             }
             _ => {
                 panic!("unexpected type: {:?}", ty);

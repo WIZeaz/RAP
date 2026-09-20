@@ -267,8 +267,7 @@ fn init_types(tcx: TyCtxt) -> Types {
 /// Whether a type's short name denotes a synchronization primitive that guards
 /// its interior mutability (`Mutex`/`RwLock`/`OnceLock`/`OnceCell`/`Atomic*`).
 fn is_sync_primitive_short_name(short: &str) -> bool {
-    matches!(short, "Mutex" | "RwLock" | "OnceLock" | "OnceCell")
-        || short.starts_with("Atomic")
+    matches!(short, "Mutex" | "RwLock" | "OnceLock" | "OnceCell") || short.starts_with("Atomic")
 }
 
 /// The negative-type name for a short type name, if it is one of the std

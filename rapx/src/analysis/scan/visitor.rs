@@ -1,5 +1,4 @@
 use super::statistic::Statistics;
-
 use rustc_hir::{
     BodyId, FnDecl,
     def_id::{DefId, LocalDefId},
@@ -10,6 +9,8 @@ use rustc_middle::{
     ty::{self, TyCtxt, TyKind},
 };
 use rustc_span::Span;
+use serde::Serialize;
+use std::io::Write;
 
 pub struct FnVisitor<'tcx> {
     tcx: TyCtxt<'tcx>,
@@ -128,6 +129,11 @@ impl<'tcx> FnVisitor<'tcx> {
         rap_debug!("fn_sig(debug): {:?}", fn_sig);
         let late_fn_sig = self.tcx.liberate_late_bound_regions(fn_did, inst_fn_sig);
         rap_debug!("late_fn_sig: {:?}", late_fn_sig);
+
+        let is_type_generic = self
+            .tcx
+            .generics_of(fn_did)
+            .requires_monomorphization(self.tcx);
 
         if is_type_generic {
             self.stats.pub_generic_api.insert(fn_did);

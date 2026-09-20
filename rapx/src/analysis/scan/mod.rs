@@ -1,7 +1,7 @@
 mod statistic;
 mod visitor;
-use crate::analysis::utils::path::get_path_resolver;
 use crate::analysis::{Analysis, scan::visitor::FnVisitor};
+use crate::helpers::path::get_path_resolver;
 use rustc_hir::def_id::LOCAL_CRATE;
 use rustc_middle::ty::TyCtxt;
 

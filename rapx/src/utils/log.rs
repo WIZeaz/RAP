@@ -45,7 +45,7 @@ fn parse_rap_log() -> (LevelFilter, Vec<(String, LevelFilter)>) {
 
 /// Detect `RAPX_LOG` environment variable first; if it's not set,
 /// default to INFO level.
-/// 
+///
 /// Supported forms:
 /// - `RAP_LOG=TRACE` -> global level
 /// - `RAP_LOG=some::module:DEBUG` -> module level

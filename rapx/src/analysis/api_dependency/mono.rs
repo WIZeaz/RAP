@@ -23,6 +23,7 @@ use rustc_middle::ty::{
 };
 use rustc_span::DUMMY_SP;
 use rustc_trait_selection::traits::query::evaluate_obligation::InferCtxtExt as _;
+use rustc_type_ir::InferCtxtLike;
 use std::collections::HashSet;
 
 static MAX_STEP_SET_SIZE: usize = 1000;
@@ -220,10 +221,14 @@ fn unify_ty<'tcx>(
                     .iter()
                     .map(|arg| match arg.kind() {
                         ty::GenericArgKind::Lifetime(region) => {
-                            infcx.resolve_vars_if_possible(region).into()
+                            infcx.deeply_resolve_via_unification_table(region).into()
                         }
-                        ty::GenericArgKind::Type(ty) => infcx.resolve_vars_if_possible(ty).into(),
-                        ty::GenericArgKind::Const(ct) => infcx.resolve_vars_if_possible(ct).into(),
+                        ty::GenericArgKind::Type(ty) => {
+                            infcx.deeply_resolve_via_unification_table(ty).into()
+                        }
+                        ty::GenericArgKind::Const(ct) => {
+                            infcx.deeply_resolve_via_unification_table(ct).into()
+                        }
                     })
                     .collect();
                 Some(mono)

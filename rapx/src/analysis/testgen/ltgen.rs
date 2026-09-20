@@ -1,8 +1,8 @@
 mod select;
 
 use super::context_builder::ContextBuilder;
-use crate::analysis::core::alias_analysis::FnAliasMap;
-use crate::analysis::core::api_dependency::{ApiDependencyGraph, DepNode, graph::TransformKind};
+use crate::analysis::alias::FnAliasMap;
+use crate::analysis::api_dependency::{ApiDependencyGraph, DepNode, graph::TransformKind};
 use crate::analysis::testgen::context::{ApiCall, DUMMY_INPUT_VAR};
 use crate::analysis::testgen::driver;
 use crate::analysis::testgen::ltgen::select::Provider;
@@ -358,7 +358,7 @@ impl<'tcx, 'a, R: Rng> LtGen<'tcx, 'a, R> {
             &self
                 .uncovered_apis()
                 .iter()
-                .map(|(did, args)| self.tcx.def_path_str_with_args(did, args))
+                .map(|(did, args)| self.tcx.def_path_str_with_args(*did, args))
                 .join(", "),
         );
 

@@ -2442,12 +2442,10 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
                     _ => None,
                 }
             }
-            BinOp::Mul | BinOp::MulWithOverflow | BinOp::MulUnchecked => {
-                match rhs.term.as_u64() {
-                    Some(c) => pow2_factor(c),
-                    None => lhs.term.as_u64().and_then(pow2_factor),
-                }
-            }
+            BinOp::Mul | BinOp::MulWithOverflow | BinOp::MulUnchecked => match rhs.term.as_u64() {
+                Some(c) => pow2_factor(c),
+                None => lhs.term.as_u64().and_then(pow2_factor),
+            },
             _ => lhs.invariants.align_n,
         };
 

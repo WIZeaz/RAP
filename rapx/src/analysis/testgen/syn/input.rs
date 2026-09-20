@@ -1,7 +1,7 @@
-use crate::analysis::utils::path::PathResolver;
+use crate::helpers::path::PathResolver;
 use rand::{Rng, rngs::ThreadRng, seq::IndexedRandom};
 use rustc_abi::FIRST_VARIANT;
-use rustc_hir::LangItem;
+use rustc_hir::attrs::LangItem;
 use rustc_middle::ty::{AdtDef, GenericArgsRef, Ty, TyCtxt, TyKind};
 use rustc_span::sym;
 use rustc_type_ir::{IntTy, UintTy};
@@ -150,7 +150,7 @@ impl InputGen for SillyInputGen {
             let mut fields = Vec::new();
             for field in adt_def.all_fields() {
                 let field_name = field.name.to_string();
-                let field_type = field.ty(tcx, args);
+                let field_type = field.ty(tcx, args).skip_norm_wip();
                 let field_input = self.syn(field_type, tcx, resolver).to_string();
                 fields.push(format!("{field_name}: {field_input}"));
             }
@@ -164,7 +164,7 @@ impl InputGen for SillyInputGen {
             let variant_name = variant_def.name.to_string();
             for field in variant_def.fields.iter() {
                 let field_name = field.name.to_string();
-                let field_type = field.ty(tcx, args);
+                let field_type = field.ty(tcx, args).skip_norm_wip();
                 let field_input = self.syn(field_type, tcx, resolver).to_string();
                 fields.push(format!("{field_name}: {field_input}"));
             }
@@ -272,7 +272,7 @@ impl<R: Rng> InputGen for RandomGen<R> {
             let mut fields = Vec::new();
             for field in adt_def.all_fields() {
                 let field_name = field.name.to_string();
-                let field_type = field.ty(tcx, args);
+                let field_type = field.ty(tcx, args).skip_norm_wip();
                 let field_input = self.syn(field_type, tcx, resolver).to_string();
                 fields.push(format!("{field_name}: {field_input}"));
             }
@@ -287,7 +287,7 @@ impl<R: Rng> InputGen for RandomGen<R> {
 
             for field in variant_def.fields.iter() {
                 let field_name = field.name.to_string();
-                let field_type = field.ty(tcx, args);
+                let field_type = field.ty(tcx, args).skip_norm_wip();
                 let field_input = self.syn(field_type, tcx, resolver).to_string();
                 fields.push(format!("{field_name}: {field_input}"));
             }

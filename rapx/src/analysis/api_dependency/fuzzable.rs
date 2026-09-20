@@ -2,8 +2,10 @@
 use rustc_hir::LangItem;
 #[cfg(rapx_ge_100)]
 use rustc_hir::attrs::lang_items::LangItem;
+use rustc_hir::find_attr;
 use rustc_middle::ty::{self, Ty, TyCtxt, TyKind};
 use rustc_span::sym;
+use rustc_type_ir::TypeVisitable;
 
 fn is_fuzzable_std_ty<'tcx>(ty: Ty<'tcx>, tcx: TyCtxt<'tcx>, depth: usize) -> bool {
     match ty.kind() {
@@ -127,7 +129,8 @@ pub fn is_fuzzable_ty<'tcx>(ty: Ty<'tcx>, tcx: TyCtxt<'tcx>, depth: usize) -> bo
 
             // if any field is not public or not fuzzable, then we consider it non-fuzzable
             if !adt_def.all_fields().all(|field| {
-                field.vis.is_public() && is_fuzzable_ty(field.ty(tcx, args), tcx, depth + 1)
+                field.vis.is_public()
+                    && is_fuzzable_ty(field.ty(tcx, args).skip_norm_wip(), tcx, depth + 1)
             }) {
                 return false;
             }

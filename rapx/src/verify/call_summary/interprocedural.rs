@@ -149,8 +149,7 @@ pub(super) fn try_pointer_arith_wrapper_effect<'tcx>(
 
         let inner_effect = if !is_add && !is_sub {
             helpers::dep_callee_def_id(func).and_then(|inner_callee| {
-                if tcx.intrinsic(inner_callee).is_some()
-                    || helpers::is_drop_in_place(inner_callee)
+                if tcx.intrinsic(inner_callee).is_some() || helpers::is_drop_in_place(inner_callee)
                 {
                     return None;
                 }

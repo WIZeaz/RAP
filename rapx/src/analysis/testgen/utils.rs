@@ -1,4 +1,4 @@
-pub use crate::analysis::core::api_dependency::is_fuzzable_ty;
+pub use crate::analysis::api_dependency::is_fuzzable_ty;
 use rustc_hir::def_id::DefId;
 use rustc_infer::infer::TyCtxtInferExt as _;
 use rustc_middle::ty::{self, FnSig, ParamEnv, Ty, TyCtxt, TyKind, TypingEnv};
@@ -31,7 +31,7 @@ pub fn is_ty_eq<'tcx>(ty1: Ty<'tcx>, ty2: Ty<'tcx>, tcx: TyCtxt<'tcx>) -> bool {
 
 pub fn fn_sig_with_identities<'tcx>(fn_did: DefId, tcx: TyCtxt<'tcx>) -> FnSig<'tcx> {
     let early_fn_sig = tcx.fn_sig(fn_did);
-    let binder_fn_sig = early_fn_sig.instantiate_identity();
+    let binder_fn_sig = early_fn_sig.instantiate_identity().skip_norm_wip();
     tcx.liberate_late_bound_regions(fn_did, binder_fn_sig)
 }
 
@@ -41,7 +41,7 @@ pub fn fn_sig_with_generic_args<'tcx>(
     tcx: TyCtxt<'tcx>,
 ) -> FnSig<'tcx> {
     let early_fn_sig = tcx.fn_sig(fn_did);
-    let binder_fn_sig = early_fn_sig.instantiate(tcx, args);
+    let binder_fn_sig = early_fn_sig.instantiate(tcx, args).skip_norm_wip();
     tcx.liberate_late_bound_regions(fn_did, binder_fn_sig)
 }
 
@@ -89,7 +89,7 @@ pub fn ty_check_ptr<'tcx>(ty: Ty<'tcx>, tcx: TyCtxt<'tcx>) -> PtrCheckResult {
             if adt_def.is_struct() {
                 // 检查所有字段是否为 pub 且类型可 Fuzz
                 adt_def.all_fields().fold(res, |res, inner_ty| {
-                    res.or(ty_check_ptr(inner_ty.ty(tcx, substs), tcx))
+                    res.or(ty_check_ptr(inner_ty.ty(tcx, substs).skip_norm_wip(), tcx))
                 })
             } else if adt_def.is_enum() {
                 adt_def
@@ -97,7 +97,7 @@ pub fn ty_check_ptr<'tcx>(ty: Ty<'tcx>, tcx: TyCtxt<'tcx>) -> PtrCheckResult {
                     .iter()
                     .fold(res, |res: PtrCheckResult, variant| {
                         variant.fields.iter().fold(res, |res, inner_ty| {
-                            res.or(ty_check_ptr(inner_ty.ty(tcx, substs), tcx))
+                            res.or(ty_check_ptr(inner_ty.ty(tcx, substs).skip_norm_wip(), tcx))
                         })
                     })
             } else {
@@ -142,7 +142,7 @@ pub fn visit_ty_fields_while<'tcx>(
         // ADT
         TyKind::Adt(adt_def, substs) => {
             adt_def.all_fields().for_each(|field| {
-                visit_ty_fields_while(field.ty(tcx, &substs), tcx, f);
+                visit_ty_fields_while(field.ty(tcx, &substs).skip_norm_wip(), tcx, f);
             });
         }
         _ => {}
