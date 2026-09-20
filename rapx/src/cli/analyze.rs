@@ -1,6 +1,8 @@
 use clap::{Args, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
+pub const DEFAULT_POSTFIX_REPEAT: usize = 0;
+
 #[derive(Debug, Clone, Args)]
 pub struct AdgArgs {
     #[arg(long)]
@@ -40,10 +42,20 @@ pub enum AnalysisKind {
     },
     /// generate API dependency graphs
     Adg(AdgArgs),
-    /// generate unsafety propagation graphs for each module
-    Upg,
-    /// generate unsafety propagation graphs for each module of the Rust standard library
-    UpgStd,
+    /// perform safety flow analysis (unsafety propagation graph)
+    #[clap(name = "safetyflow")]
+    SafetyFlow {
+        /// render safety flow graphs as PNG images (requires Graphviz)
+        #[arg(short, long)]
+        draw: bool,
+    },
+    /// perform safety flow analysis on the Rust standard library
+    #[clap(name = "safetyflowstd")]
+    SafetyFlowStd {
+        /// render safety flow graphs as PNG images (requires Graphviz)
+        #[arg(short, long)]
+        draw: bool,
+    },
     /// generate callgraphs
     Callgraph,
     /// generate dataflow graphs
@@ -51,9 +63,19 @@ pub enum AnalysisKind {
         /// print debug information during dataflow analysis
         #[arg(short, long)]
         debug: bool,
+        /// render dataflow graphs as PNG images (requires Graphviz)
+        #[arg(short, long)]
+        draw: bool,
     },
     /// analyze if the type holds a piece of memory on heap
-    OwnedHeap,
+    #[clap(name = "heapowner")]
+    HeapOwnership,
+    /// extract path-sensitive CFG paths
+    Paths {
+        /// allow repeated SCC postfix segments (default 0)
+        #[arg(long, default_value_t = DEFAULT_POSTFIX_REPEAT)]
+        postfix_repeat: usize,
+    },
     /// extract path constraints
     Pathcond,
     /// perform range analysis

@@ -1,0 +1,1359 @@
+//! Driver utilities for the staged verifier pipeline.
+//!
+//! The target collector owns selected functions and their callee requirements.
+//! The path extractor upgrades a function CFG into SCC-aware path metadata.
+//! `VerifyDriver` prepares paths for two kinds of checks (unsafe checkpoints and
+//! struct invariants) and delegates the actual backward/forward/SMT work to
+//! the shared `VerifyEngine`.
+
+use crate::analysis::Analysis;
+use crate::analysis::path::{
+    PathTree,
+    graph::{PathEnumerator, PathGraph},
+};
+use crate::cli::VerifyMode;
+use crate::helpers::fn_info::{
+    FnKind, get_cons, get_mutated_fields, get_muts, get_type, returns_wrapped_self,
+};
+use crate::verify::contract::PropertyKind;
+use crate::verify::property_checker::{
+    ref_send_check, no_internal_mut_check, no_raw_ptr_check, contain_no_type_check,
+    uni_internal_mut_check, atomic_update_check, field_invariant_check,
+};
+use crate::verify::target::get_contract_from_annotation;
+
+use crate::compat::{FxHashMap, FxHashSet};
+use rustc_middle::mir::BasicBlock;
+use rustc_middle::ty::TyCtxt;
+
+use super::{
+    contract::{Property, PropertyArg},
+    display::{
+        dedup_compound_props, emit_results_and_verdict, emit_verify_summary, fmt_contract_expanded,
+        fmt_fn_path_with_bounds, fmt_fn_path_with_generics, fmt_fn_with_params,
+    },
+    engine::VerifyEngine,
+    loop_sensitivity::{LoopSensitivityAnalyzer, RepeatStrategy},
+    path_extractor::{CallGroup, PATH_LIMIT, PathExtractor},
+    report::{CheckResult, PropertyCheckResult, VerificationReport},
+    slicer::RelevantItem,
+    target::{
+        FunctionTarget, MarkerTraitKind, TraitEnsurance, TraitEnsuranceKind,
+        VerifyTargetCollector,
+    },
+};
+
+use crate::helpers::mir_utils::collect_return_block_indices;
+
+use crate::helpers::mir_scan::{Checkpoint, CheckpointLocation};
+
+/// Orchestrates the three-stage verification pipeline (backward data-dependency
+/// analysis → forward state simulation → SMT checking) for a single function
+/// under analysis.
+///
+/// Each `VerifyDriver` instance bundles together:
+///
+/// 1. The **problem statement** (`target`) — which unsafe checkpoints and
+///    raw-pointer dereferences exist, what safety contracts they demand, and
+///    what entry assumptions (from `#[rapx::requires]`) and struct invariants
+///    apply.
+///
+/// 2. The **reachability model** (`path_info`) — SCC-aware acyclic paths
+///    from function entry to each checkpoint, produced by flattening the MIR
+///    control-flow graph with bounded loop unrolling.
+///
+/// 3. The **verification engine** (`engine`) — a stateless pipeline shared
+///    across all (checkpoint, path, property) triples.
+///
+/// 4. The **loop-unrolling budget** (`allow_repeat`) — caps how many extra
+///    iterations a loop body may appear beyond its first occurrence, trading
+///    completeness against path enumeration cost.
+///
+/// Verification proceeds in two phases per driver instance:
+/// - [`verify_function`](Self::verify_function): checks safety properties at
+///   each unsafe checkpoint (callee `#[rapx::requires]` contracts).
+/// - [`verify_struct_invariants`](Self::verify_struct_invariants): checks
+///   struct invariants at return-block checkpoints (constructors) or at all
+///   path endpoints (non-constructor methods).
+pub(crate) struct VerifyDriver<'target, 'tcx> {
+    tcx: TyCtxt<'tcx>,
+
+    target: &'target FunctionTarget<'tcx>,
+
+    path_info: Vec<CallGroup<'tcx>>,
+
+    engine: VerifyEngine<'tcx>,
+
+    allow_repeat: usize,
+}
+
+impl<'target, 'tcx> VerifyDriver<'target, 'tcx> {
+    pub(crate) fn new_with_repeat(
+        tcx: TyCtxt<'tcx>,
+        target: &'target FunctionTarget<'tcx>,
+        allow_repeat: usize,
+    ) -> Self {
+        let all_checkpoints: Vec<_> = target.all_checkpoints().into_iter().cloned().collect();
+        let path_info = PathExtractor::new(tcx, target.def_id, all_checkpoints, allow_repeat).run();
+        Self {
+            tcx,
+            target,
+            path_info,
+            engine: VerifyEngine::new(tcx),
+            allow_repeat,
+        }
+    }
+
+    /// Run unsafe-checkpoint verification for the managed function target.
+    pub(crate) fn verify_function(&self) -> VerificationReport<'tcx> {
+        let mut report = VerificationReport::new(self.target.def_id);
+
+        for view in self.iter_callsite_checks() {
+            let mut view_results: Vec<PropertyCheckResult<'tcx>> = Vec::new();
+
+            for (property_index, property) in view.properties.iter().enumerate() {
+                let bulk = self.check_property_paths(&view, property);
+                for (path_index, (result, path_desc)) in bulk.iter().enumerate() {
+                    let item = PropertyCheckResult {
+                        checkpoint: view.checkpoint.location(),
+                        checkpoint_index: view.checkpoint_index,
+                        path_index,
+                        property_index,
+                        property: property.clone(),
+                        result: result.clone(),
+                        diagnostics: Some(format!("vm-check: {:?}", result)),
+                        path_description: path_desc.clone(),
+                        callee_name: view.checkpoint.callee_name(self.tcx),
+                    };
+                    view_results.push(item);
+                }
+            }
+
+            for item in view_results {
+                report.push(item);
+            }
+        }
+
+        report
+    }
+
+    /// Check one property (atom / `And` / `Or`) across all paths, returning
+    /// per-path `(result, path_desc)` pairs.  `And`/`Or` are folded per path,
+    /// preserving per-leaf slicing for precision.
+    fn check_property_paths(
+        &self,
+        view: &CheckpointCheckView<'_, '_, 'tcx>,
+        property: &Property<'tcx>,
+    ) -> Vec<(CheckResult, String)> {
+        match property {
+            Property::Atom(_) => self.engine.check_callsite_from_tree(
+                view.tree,
+                view.checkpoint,
+                property,
+                &self.target.caller_requires,
+            ),
+            Property::And(and) => self.combine_check_paths(
+                view,
+                &and.conjuncts,
+                CheckResult::and,
+                |r| matches!(r, CheckResult::Failed | CheckResult::Unknown),
+            ),
+            Property::Or(or) => self.combine_check_paths(
+                view,
+                &or.disjuncts,
+                CheckResult::or,
+                |r| matches!(r, CheckResult::Proved),
+            ),
+        }
+    }
+
+    /// Fold `And`/`Or` children per path: `fold` combines results, and the
+    /// description is replaced when `replace_desc_on` matches the child result.
+    fn combine_check_paths(
+        &self,
+        view: &CheckpointCheckView<'_, '_, 'tcx>,
+        children: &[Box<Property<'tcx>>],
+        fold: fn(CheckResult, CheckResult) -> CheckResult,
+        replace_desc_on: fn(&CheckResult) -> bool,
+    ) -> Vec<(CheckResult, String)> {
+        let mut per_path: Vec<Option<(CheckResult, String)>> = Vec::new();
+        for child in children {
+            let bulk = self.check_property_paths(view, child);
+            if per_path.is_empty() {
+                per_path.resize(bulk.len(), None);
+            }
+            for (i, (result, desc)) in bulk.iter().enumerate() {
+                let slot = per_path[i].get_or_insert_with(|| (result.clone(), desc.clone()));
+                slot.0 = fold(slot.0.clone(), result.clone());
+                if replace_desc_on(result) {
+                    slot.1 = desc.clone();
+                }
+            }
+        }
+        per_path.into_iter().map(|x| x.unwrap()).collect()
+    }
+
+    /// Return the required properties for a concrete unsafe checkpoint.
+    ///
+    /// Dispatches on [`CheckpointKind`]: synthetic checkpoints (raw pointer
+    /// dereference, static mut access) carry their properties in
+    /// `target.raw_ptr_deref_checks` / `target.static_mut_checks`; real
+    /// unsafe calls look up `target.callee_requires` by callee `DefId`.
+    pub(crate) fn properties_for_callsite(
+        &self,
+        checkpoint: &Checkpoint<'tcx>,
+    ) -> &'target [Property<'tcx>] {
+        self.target.properties_for_callsite(checkpoint)
+    }
+
+    /// Iterate over checkpoints together with their shared path tree and properties.
+    pub(crate) fn iter_callsite_checks(
+        &self,
+    ) -> impl Iterator<Item = CheckpointCheckView<'_, 'target, 'tcx>> + '_ {
+        let mut checkpoint_index = 0usize;
+        self.path_info.iter().flat_map(move |group| {
+            group.checkpoints.iter().filter_map(move |checkpoint| {
+                let properties = self.properties_for_callsite(checkpoint);
+                if properties.is_empty() {
+                    return None;
+                }
+                let view = CheckpointCheckView {
+                    checkpoint_index,
+                    checkpoint,
+                    tree: &group.tree,
+                    properties,
+                };
+                checkpoint_index += 1;
+                Some(view)
+            })
+        })
+    }
+
+    /// Run struct invariant verification for the managed function target.
+    ///
+    /// For constructors (functions returning `Self`), paths are filtered to
+    /// return blocks to avoid unwinding paths where the struct may not be
+    /// fully initialised. For methods, all whole-CFG paths from
+    /// `PathGraph::enumerate_paths_repeat` are used directly.
+    pub(crate) fn verify_struct_invariants(&self) -> VerificationReport<'tcx> {
+        let mut report = VerificationReport::new(self.target.def_id);
+        let invariants = &self.target.struct_invariants;
+        if invariants.is_empty() {
+            return report;
+        }
+
+        let is_constructor = get_type(self.tcx, self.target.def_id) == FnKind::Constructor;
+        let caller_contracts = &self.target.caller_requires;
+
+        let fn_sig = self.tcx.fn_sig(self.target.def_id).skip_binder();
+        let output = fn_sig.output().skip_binder();
+        let returns_self = is_constructor || output.is_param(0);
+
+        let entry_facts: Vec<RelevantItem<'tcx>> = if is_constructor {
+            caller_contracts
+                .iter()
+                .filter(|c| !matches!(c.kind(), Some(PropertyKind::Unknown)))
+                .map(|c| RelevantItem::ContractFact {
+                    property: c.clone(),
+                })
+                .collect()
+        } else {
+            invariants
+                .iter()
+                .map(|inv| RelevantItem::ContractFact {
+                    property: inv.clone(),
+                })
+                .collect()
+        };
+
+        for (checkpoint, tree) in self.build_invariant_trees(is_constructor) {
+            rap_debug!(
+                "[rapx::verify] struct invariant checkpoint bb{}: {} tree node(s)",
+                checkpoint.block.as_usize(),
+                tree.len()
+            );
+
+            let paths = tree.to_vecs();
+
+            for (property_index, invariant) in invariants.iter().enumerate() {
+                let results = self.engine.check_invariant_from_tree(
+                    self.target.def_id,
+                    &tree,
+                    checkpoint,
+                    invariant,
+                    &entry_facts,
+                );
+
+                for (path_index, (result, _path_desc)) in results.iter().enumerate() {
+                    let path_description = paths
+                        .get(path_index)
+                        .map(|p| {
+                            p.iter()
+                                .map(|b| b.to_string())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        })
+                        .unwrap_or_default();
+                    report.push(PropertyCheckResult {
+                        checkpoint: checkpoint,
+                        checkpoint_index: checkpoint.block.as_usize(),
+                        path_index,
+                        property_index,
+                        property: invariant.clone(),
+                        result: result.clone(),
+                        diagnostics: Some(format!("vm-invariant: {:?}", result)),
+                        path_description,
+                        callee_name: format!("struct-invariant(bb{})", checkpoint.block.as_usize()),
+                    });
+                }
+            }
+        }
+
+        // For plain methods, and for "wrapped" constructors (`Result<Self>`,
+        // `Option<Self>`, `Box<Self>`), `Unknown` results are benign: methods
+        // don't construct the struct, and the `Err`/`None` paths of a wrapped
+        // constructor don't produce a `Self` to check. Keep `Unknown` only when
+        // some path actually `Failed`, so a genuine soundness gap still surfaces.
+        let wrapped_self = returns_wrapped_self(self.tcx, self.target.def_id);
+        if (!returns_self && !is_constructor) || (is_constructor && wrapped_self) {
+            let has_failed = report
+                .results
+                .iter()
+                .any(|r| matches!(r.result, CheckResult::Failed));
+            if !has_failed {
+                report
+                    .results
+                    .retain(|r| !matches!(r.result, CheckResult::Unknown));
+            }
+        }
+
+        report
+    }
+
+    fn build_invariant_trees(
+        &self,
+        is_constructor: bool,
+    ) -> FxHashMap<CheckpointLocation, PathTree> {
+        let mut pg = PathGraph::new(self.tcx, self.target.def_id);
+        pg.find_scc();
+        let mut enumerator = PathEnumerator::new(&pg);
+        let all_paths = enumerator.enumerate_paths_repeat(self.allow_repeat);
+
+        let kind_label = if is_constructor {
+            "constructor"
+        } else {
+            "method"
+        };
+        rap_debug!(
+            "[rapx::verify] struct invariant ({kind_label}): {} whole-cfg path(s) for {}",
+            all_paths.len(),
+            self.tcx.def_path_str(self.target.def_id),
+        );
+
+        let mut trees_by_checkpoint: FxHashMap<CheckpointLocation, PathTree> = FxHashMap::default();
+
+        if is_constructor {
+            let return_blocks = collect_return_block_indices(self.tcx, self.target.def_id);
+            for &return_block in &return_blocks {
+                let checkpoint = CheckpointLocation {
+                    caller: self.target.def_id,
+                    block: return_block,
+                };
+                let mut tree = PathTree::new();
+                let _ = all_paths.walk_prefixes(
+                    return_block.as_usize(),
+                    &mut |prefix: &[usize]| -> bool {
+                        if tree.len() >= PATH_LIMIT {
+                            return false;
+                        }
+                        tree.insert(prefix);
+                        true
+                    },
+                );
+                if !tree.is_empty() {
+                    trees_by_checkpoint.insert(checkpoint, tree);
+                }
+            }
+        } else {
+            let mut seen_paths = FxHashSet::default();
+            for path in all_paths.iter() {
+                if path.is_empty() {
+                    continue;
+                }
+                if !seen_paths.insert(path.clone()) {
+                    continue;
+                }
+                let last_block = BasicBlock::from(*path.last().unwrap());
+                let checkpoint = CheckpointLocation {
+                    caller: self.target.def_id,
+                    block: last_block,
+                };
+                trees_by_checkpoint
+                    .entry(checkpoint)
+                    .or_insert_with(PathTree::new)
+                    .insert(path.as_slice());
+            }
+        }
+
+        trees_by_checkpoint
+    }
+}
+
+/// Returns whether a function returns the owning struct type (i.e. is a constructor).
+/// Borrowed view of all verification inputs for one unsafe checkpoint.
+pub(crate) struct CheckpointCheckView<'view, 'target, 'tcx> {
+    /// Position among checkpoints that have properties to verify.
+    pub checkpoint_index: usize,
+    /// The concrete unsafe checkpoint in the caller MIR body.
+    pub checkpoint: &'view Checkpoint<'tcx>,
+    /// Per-checkpoint prefix tree of all verification paths to this checkpoint.
+    pub tree: &'view PathTree,
+    /// Required safety properties for the unsafe callee.
+    pub properties: &'target [Property<'tcx>],
+}
+
+/// Analysis pass that runs verification and emits function-level summaries.
+pub(crate) struct VerifyRun<'tcx> {
+    tcx: TyCtxt<'tcx>,
+    repeat_strategy: RepeatStrategy,
+    mode: VerifyMode,
+    skip_invariant: bool,
+    crate_filter: Option<String>,
+    module_filter: Option<String>,
+    debug_contracts: bool,
+    /// Per-struct verdict of the struct-invariant verification, consumed by the
+    /// type-level `Allocated`/`Owning` checks to discharge the field invariants.
+    struct_invariant_results: FxHashMap<rustc_hir::def_id::DefId, CheckResult>,
+}
+
+impl<'tcx> VerifyRun<'tcx> {
+    /// Create the default verify pass for the current compiler type context.
+    pub(crate) fn new(
+        tcx: TyCtxt<'tcx>,
+        repeat_strategy: RepeatStrategy,
+        mode: VerifyMode,
+        skip_invariant: bool,
+        crate_filter: Option<String>,
+        module_filter: Option<String>,
+        debug_contracts: bool,
+    ) -> Self {
+        Self {
+            tcx,
+            repeat_strategy,
+            mode,
+            skip_invariant,
+            crate_filter,
+            module_filter,
+            debug_contracts,
+            struct_invariant_results: FxHashMap::default(),
+        }
+    }
+
+    fn repeat_rounds_for_target(&self, target: &FunctionTarget<'tcx>) -> (usize, Vec<usize>) {
+        match self.repeat_strategy {
+            RepeatStrategy::Fixed(n) => (n, (0..=n).collect()),
+            RepeatStrategy::Auto => {
+                let plan = LoopSensitivityAnalyzer::new(self.tcx).analyze(target);
+                let repeat = plan.repeat;
+                (repeat, (0..=repeat).collect())
+            }
+        }
+    }
+
+    /// With `--skip-invariant`, generate verification sequences for each read method
+    /// that chain through constructors and mutators.
+    ///
+    /// Produces sequences like:
+    /// - `constructor → method`
+    /// - `constructor → mutator → method`
+    ///
+    /// Each sequence propagates the constructor's `#[rapx::requires]` through
+    /// the mutator chain to serve as entry assumptions for the read method.
+    fn run_invless_sequences(&self, targets: &[FunctionTarget<'tcx>]) {
+        for target in targets {
+            let read_def_id = target.def_id;
+            let cons = get_cons(self.tcx, read_def_id);
+            if cons.is_empty() {
+                continue;
+            }
+            let muts = get_muts(self.tcx, read_def_id);
+
+            for &con_id in &cons {
+                let con_target = self.build_virtual_target(target, read_def_id, con_id, &[]);
+                self.verify_and_emit_sequence(read_def_id, &con_target, con_id, &[]);
+
+                for &mut_id in &muts {
+                    let con_target =
+                        self.build_virtual_target(target, read_def_id, con_id, &[mut_id]);
+                    self.verify_and_emit_sequence(read_def_id, &con_target, con_id, &[mut_id]);
+                }
+            }
+        }
+    }
+
+    fn build_virtual_target(
+        &self,
+        read_target: &FunctionTarget<'tcx>,
+        read_def_id: rustc_hir::def_id::DefId,
+        con_id: rustc_hir::def_id::DefId,
+        mut_ids: &[rustc_hir::def_id::DefId],
+    ) -> FunctionTarget<'tcx> {
+        let mut accumulated_requires: Vec<Property<'tcx>> = Vec::new();
+
+        // Start with the constructor's requires, remapped to refer to struct
+        // fields (self.field) instead of constructor parameters.
+        let con_contracts: Vec<Property<'tcx>> = get_contract_from_annotation(self.tcx, con_id)
+            .into_iter()
+            .map(|c| remap_constructor_contract(c))
+            .collect();
+        accumulated_requires.extend(con_contracts);
+
+        // Remove contracts that are invalidated by mutators
+        if !mut_ids.is_empty() {
+            let mut mutated_fields: Vec<usize> = Vec::new();
+            for &mut_id in mut_ids {
+                for field_idx in get_mutated_fields(self.tcx, mut_id) {
+                    if !mutated_fields.contains(&field_idx) {
+                        mutated_fields.push(field_idx);
+                    }
+                }
+            }
+            if !mutated_fields.is_empty() {
+                accumulated_requires.retain(|prop| {
+                    let prop_fields = property_field_indices(prop);
+                    !prop_fields.iter().any(|f| mutated_fields.contains(f))
+                });
+            }
+        }
+
+        // Also include the read method's own caller requires (which already
+        // contains struct invariants merged by build_function_target).
+        // This is broader than just `get_contract_from_annotation` because
+        // it propagates struct-level properties even when the method has no
+        // explicit `#[rapx::requires]`.
+        accumulated_requires.extend(read_target.caller_requires.clone());
+
+        FunctionTarget {
+            def_id: read_def_id,
+            owner_struct_def_id: read_target.owner_struct_def_id,
+            checkpoints: read_target.checkpoints.clone(),
+            callee_requires: read_target.callee_requires.clone(),
+            caller_requires: accumulated_requires,
+            struct_invariants: Vec::new(),
+            raw_ptr_deref_checks: read_target.raw_ptr_deref_checks.clone(),
+            static_mut_checks: read_target.static_mut_checks.clone(),
+        }
+    }
+
+    /// Run `verify_function` across `repeat_rounds`, collecting results and
+    /// returning the crash message (if any round panicked).
+    fn run_repeat_rounds(
+        &self,
+        target: &FunctionTarget<'tcx>,
+        repeat_rounds: &[usize],
+        skip_label: &str,
+        all_results: &mut Vec<PropertyCheckResult<'tcx>>,
+    ) -> Option<String> {
+        for &repeat in repeat_rounds {
+            let driver = VerifyDriver::new_with_repeat(self.tcx, target, repeat);
+            match crate::helpers::mir_utils::catch_panic(|| driver.verify_function()) {
+                Ok(report) => {
+                    rap_debug!("{}", report.describe());
+                    all_results.extend(report.results);
+                }
+                Err(msg) => {
+                    rap_warn!("Skipping {} (repeat {}): {msg}", skip_label, repeat);
+                    all_results.clear();
+                    return Some(format!("repeat {repeat}: {msg}"));
+                }
+            }
+        }
+        None
+    }
+
+    fn verify_and_emit_sequence(
+        &self,
+        read_def_id: rustc_hir::def_id::DefId,
+        con_target: &FunctionTarget<'tcx>,
+        con_id: rustc_hir::def_id::DefId,
+        mut_ids: &[rustc_hir::def_id::DefId],
+    ) {
+        let mut all_results: Vec<PropertyCheckResult<'_>> = Vec::new();
+
+        let (_, repeat_rounds) = self.repeat_rounds_for_target(con_target);
+        let crashed = self.run_repeat_rounds(
+            con_target,
+            &repeat_rounds,
+            &format!("constructor {}", self.tcx.def_path_str(con_id)),
+            &mut all_results,
+        );
+
+        let read_name = short_fn_name(self.tcx, read_def_id);
+        let con_name = short_fn_name(self.tcx, con_id);
+        let mut chain_parts: Vec<String> = vec![con_name];
+        for &mut_id in mut_ids {
+            chain_parts.push(short_fn_name(self.tcx, mut_id));
+        }
+        chain_parts.push(read_name);
+        let chain_label = chain_parts.join(" -> ");
+
+        rap_info!("============================================================");
+        rap_info!("[rapx::verify] sequence: {chain_label}");
+        rap_info!("============================================================");
+
+        if let Some(msg) = &crashed {
+            rap_warn!("  result: UNKNOWN (verifier crashed: {msg})");
+        } else if all_results.is_empty() {
+            rap_info!("  result: SOUND (no unsafe checkpoints)");
+        } else {
+            emit_results_and_verdict(self.tcx, &all_results);
+        }
+        rap_info!("");
+    }
+}
+
+impl<'tcx> Analysis for VerifyRun<'tcx> {
+    /// Collect verify targets, run the staged driver, and emit a compact summary.
+    ///
+    /// For each target, extracts paths with increasing `postfix-repeat`
+    /// levels from 0 to the configured maximum, running verification at each
+    /// level. Earlier rounds use fewer loop unrollings; later rounds incrementally
+    /// add deeper paths.
+    fn run(&mut self) {
+        // Register `pred!`-emitted `#[rapx::def_property("...")]` definitions.
+        crate::verify::contract::compound::register_compound_properties(self.tcx);
+
+        let collector = VerifyTargetCollector::collect_all(
+            self.tcx,
+            self.mode,
+            self.skip_invariant,
+            self.crate_filter.clone(),
+            self.module_filter.clone(),
+        );
+
+        if self.debug_contracts {
+            self.print_contracts_debug(&collector.function_targets, &collector.trait_targets);
+            return;
+        }
+
+        for target in &collector.function_targets {
+            let target_path = fmt_fn_path_with_bounds(self.tcx, target.def_id);
+            let mut all_results: Vec<PropertyCheckResult<'_>> = Vec::new();
+            let mut fn_crashed: Option<String>;
+
+            let (planned_repeat, repeat_rounds) = self.repeat_rounds_for_target(target);
+
+            // Phase 1: unsafe checkpoint verification
+            fn_crashed = self.run_repeat_rounds(
+                target,
+                &repeat_rounds,
+                &format!("function {}", target_path),
+                &mut all_results,
+            );
+
+            // Phase 2: struct invariant verification
+            if !target.struct_invariants.is_empty() && !self.skip_invariant {
+                let driver = VerifyDriver::new_with_repeat(self.tcx, target, planned_repeat);
+                match crate::helpers::mir_utils::catch_panic(|| driver.verify_struct_invariants()) {
+                    Ok(struct_report) => {
+                        rap_debug!("{}", struct_report.describe());
+                        all_results.extend(struct_report.results.clone());
+                        // Record the per-struct verdict so the type-level
+                        // `Allocated`/`Owning` checks can discharge the field
+                        // invariants only when they actually hold.
+                        if let Some(struct_id) = target.owner_struct_def_id {
+                            let verdict = struct_report
+                                .results
+                                .iter()
+                                .fold(CheckResult::Proved, |acc, r| acc.and(r.result.clone()));
+                            self.struct_invariant_results
+                                .entry(struct_id)
+                                .and_modify(|v| *v = v.clone().and(verdict.clone()))
+                                .or_insert(verdict);
+                        }
+                    }
+                    Err(msg) => {
+                        rap_warn!("Skipping struct invariants for {} : {msg}", target_path);
+                        all_results.clear();
+                        fn_crashed = Some(format!("struct-invariant: {msg}"));
+                    }
+                }
+            }
+
+            if let Some(msg) = &fn_crashed {
+                rap_info!("============================================================");
+                rap_info!("[rapx::verify] function: {target_path}");
+                rap_info!("============================================================");
+                rap_warn!("  result: UNKNOWN (verifier crashed: {msg})");
+                rap_info!("");
+                continue;
+            }
+
+            if all_results.is_empty() {
+                let all_callees_skipped = !target.checkpoints.is_empty()
+                    && target.checkpoints.iter().all(|ckpt| {
+                        ckpt.callee.map_or(false, |callee| {
+                            target
+                                .callee_requires
+                                .get(&callee)
+                                .map_or(true, |c| c.is_empty())
+                        })
+                    });
+                if (target.checkpoints.is_empty() || all_callees_skipped)
+                    && target.raw_ptr_deref_checks.is_empty()
+                    && target.static_mut_checks.is_empty()
+                    && target.struct_invariants.is_empty()
+                {
+                    rap_info!("============================================================");
+                    rap_info!("[rapx::verify] function: {target_path}");
+                    rap_info!("============================================================");
+                    if self.skip_invariant {
+                        let cons = get_cons(self.tcx, target.def_id);
+                        for con in &cons {
+                            rap_info!("  + constructor: {}", self.tcx.def_path_str(*con));
+                        }
+                    }
+                    rap_info!("  --- unsafe checkpoints ---");
+                    rap_info!("      <none>");
+                    rap_info!("        <none>");
+                    rap_info!("  result: SOUND (no unsafe checkpoints)");
+                    rap_info!("");
+                }
+                continue;
+            }
+
+            // When --skip-invariant is set, skip standalone emission for methods that
+            // have constructors — sequences will generate dedicated entries.
+            if self.skip_invariant && !get_cons(self.tcx, target.def_id).is_empty() {
+                continue;
+            }
+
+            emit_verify_summary(
+                self.tcx,
+                &target_path,
+                target.def_id,
+                &all_results,
+                self.skip_invariant,
+            );
+        }
+
+        // Emit detected unsafe trait impls (verification deferred)
+        let mut unsafe_traits: Vec<_> = collector
+            .trait_targets
+            .iter()
+            .filter(|t| matches!(&t.kind, TraitEnsuranceKind::Unsafe(_)))
+            .collect();
+        unsafe_traits.sort_by_key(|t| self.tcx.def_path_str(t.def_id));
+        for trait_target in unsafe_traits {
+            let TraitEnsuranceKind::Unsafe(ensures) = &trait_target.kind else {
+                continue;
+            };
+            rap_info!("============================================================");
+            rap_info!(
+                "[rapx::verify] unsafe trait impl: {}",
+                self.tcx.def_path_str(trait_target.def_id)
+            );
+            rap_info!("============================================================");
+            if let Some(self_ty) = trait_target.self_ty_def_id {
+                rap_info!("  impl for: {}", self.tcx.def_path_str(self_ty));
+            }
+            if ensures.is_empty() {
+                rap_info!("  ensures: <none>");
+            } else {
+                rap_info!("  ensures (implementor must satisfy):");
+                for (method_name, contracts) in ensures {
+                    rap_info!("    fn {}:", method_name);
+                    for property in dedup_compound_props(contracts.iter()) {
+                        rap_info!(
+                            "      - {}",
+                            property.display_for_report(
+                                self.tcx,
+                                trait_target.self_ty_def_id,
+                                None,
+                            )
+                        );
+                    }
+                }
+            }
+            rap_info!("  verification: deferred");
+            rap_info!("");
+        }
+
+        // Verify marker-trait (`Send`/`Sync`) impls structurally.
+        let marker_targets: Vec<_> = collector
+            .trait_targets
+            .iter()
+            .filter(|t| matches!(&t.kind, TraitEnsuranceKind::Marker(..)))
+            .collect();
+        if !marker_targets.is_empty() {
+            self.emit_marker_trait_ensurance(&marker_targets);
+        }
+
+        // --skip-invariant: generate constructor-mutator-method sequences
+        if self.skip_invariant {
+            self.run_invless_sequences(&collector.function_targets);
+        }
+    }
+}
+
+impl<'tcx> VerifyRun<'tcx> {
+    /// Structurally verify collected `Send`/`Sync` marker-trait impls.
+    fn emit_marker_trait_ensurance(&self, units: &[&TraitEnsurance<'tcx>]) {
+        for unit in units {
+            let TraitEnsuranceKind::Marker(kind, obligations) = &unit.kind else {
+                continue;
+            };
+            let trait_name = match kind {
+                MarkerTraitKind::Send => "Send",
+                MarkerTraitKind::Sync => "Sync",
+            };
+            let is_sync = matches!(kind, MarkerTraitKind::Sync);
+            let self_ty_label = unit
+                .self_ty_def_id
+                .map(|d| self.tcx.def_path_str(d))
+                .unwrap_or_else(|| "<unknown>".to_string());
+
+            rap_info!("============================================================");
+            rap_info!("[rapx::verify] unsafe impl {trait_name} for {self_ty_label}");
+            rap_info!("============================================================");
+
+            if obligations.is_empty() {
+                rap_info!("  ensures: <none>");
+            }
+
+            let mut any_failed = false;
+            let mut any_unknown = false;
+            for property in obligations {
+                let Some(self_ty) = unit
+                    .self_ty_def_id
+                    .map(|d| self.tcx.type_of(d).skip_binder())
+                else {
+                    any_unknown = true;
+                    continue;
+                };
+                let result = self.check_type_obligation(
+                    property,
+                    unit.impl_def_id,
+                    self_ty,
+                    is_sync,
+                );
+                let label = property.display_for_report(self.tcx, unit.self_ty_def_id, None);
+                let verdict = match result {
+                    CheckResult::Proved => "PROVED",
+                    CheckResult::Failed => "FAILED",
+                    CheckResult::Unknown => "UNKNOWN",
+                };
+                rap_info!("  - {label} => {verdict}");
+                any_failed |= matches!(result, CheckResult::Failed);
+                any_unknown |= matches!(result, CheckResult::Unknown);
+            }
+
+            let verdict = if any_failed {
+                "UNSAFE (obligation failed)"
+            } else if any_unknown {
+                "UNKNOWN"
+            } else {
+                "SAFE (all obligations proved)"
+            };
+            rap_info!("  verdict: {verdict}");
+            rap_info!("");
+        }
+    }
+
+    /// Dispatch a single type-level obligation (`ContainNoType` / `NoRawPtr` /
+    /// `NoInternalMut` / `UniInternalMut` / `AtomicUpdate` / `Allocated` /
+    /// `Owning` / `RefSend`).
+    fn check_type_obligation(
+        &self,
+        property: &Property<'tcx>,
+        impl_def_id: rustc_hir::def_id::DefId,
+        self_ty: rustc_middle::ty::Ty<'tcx>,
+        is_sync: bool,
+    ) -> CheckResult {
+        match property {
+            Property::Atom(atom) => match atom.kind {
+                PropertyKind::ContainNoType => {
+                    let Some(ty) = atom.args.first().and_then(|a| match a {
+                        PropertyArg::Ty(t) => Some(*t),
+                        _ => None,
+                    }) else {
+                        return CheckResult::Unknown;
+                    };
+                    let negatives: Vec<String> = atom.args[1..]
+                        .iter()
+                        .filter_map(|a| match a {
+                            PropertyArg::Ident(n) => Some(n.clone()),
+                            _ => None,
+                        })
+                        .collect();
+                    contain_no_type_check(self.tcx, ty, &negatives, impl_def_id, is_sync)
+                }
+                PropertyKind::NoRawPtr => {
+                    let Some(ty) = atom.args.first().and_then(|a| match a {
+                        PropertyArg::Ty(t) => Some(*t),
+                        _ => None,
+                    }) else {
+                        return CheckResult::Unknown;
+                    };
+                    no_raw_ptr_check(self.tcx, ty, impl_def_id, is_sync)
+                }
+                PropertyKind::NoInternalMut => {
+                    let Some(ty) = atom.args.first().and_then(|a| match a {
+                        PropertyArg::Ty(t) => Some(*t),
+                        _ => None,
+                    }) else {
+                        return CheckResult::Unknown;
+                    };
+                    no_internal_mut_check(self.tcx, ty)
+                }
+                PropertyKind::UniInternalMut => {
+                    let Some(ty) = atom.args.first().and_then(|a| match a {
+                        PropertyArg::Ty(t) => Some(*t),
+                        _ => None,
+                    }) else {
+                        return CheckResult::Unknown;
+                    };
+                    uni_internal_mut_check(self.tcx, ty)
+                }
+                PropertyKind::Allocated | PropertyKind::Owning => {
+                    // Type-level `Allocated(ptr, T, n)` / `Owning(ptr)` reached
+                    // through a `TamedRawPtr` compound: check that the type declares
+                    // a matching `#[rapx::invariant(...)]` (optionally restricted to
+                    // the field named in the property) and that it verified.
+                    let adt_def_id = match self_ty.kind() {
+                        rustc_middle::ty::TyKind::Adt(adt_def, _) => adt_def.did(),
+                        _ => return CheckResult::Unknown,
+                    };
+                    let field = atom.args.first().and_then(|a| {
+                        crate::verify::contract::place::field_name_from_arg(
+                            self.tcx,
+                            adt_def_id,
+                            a,
+                        )
+                    });
+                    field_invariant_check(
+                        self.tcx,
+                        self_ty,
+                        atom.kind,
+                        field.as_deref(),
+                        &self.struct_invariant_results,
+                    )
+                }
+                PropertyKind::AtomicUpdate => {
+                    let Some(ty) = atom.args.first().and_then(|a| match a {
+                        PropertyArg::Ty(t) => Some(*t),
+                        _ => None,
+                    }) else {
+                        return CheckResult::Unknown;
+                    };
+                    atomic_update_check(self.tcx, ty, impl_def_id, is_sync)
+                }
+                PropertyKind::RefSend => {
+                    let Some(ty) = atom.args.first().and_then(|a| match a {
+                        PropertyArg::Ty(t) => Some(*t),
+                        _ => None,
+                    }) else {
+                        return CheckResult::Unknown;
+                    };
+                    ref_send_check(self.tcx, ty, impl_def_id, is_sync)
+                }
+                _ => CheckResult::Unknown,
+            },
+            Property::And(and) => {
+                let mut overall = CheckResult::Proved;
+                for conjunct in &and.conjuncts {
+                    overall = overall
+                        .and(self.check_type_obligation(conjunct, impl_def_id, self_ty, is_sync));
+                }
+                overall
+            }
+            Property::Or(or) => {
+                let mut overall = CheckResult::Failed;
+                for disjunct in &or.disjuncts {
+                    overall = overall
+                        .or(self.check_type_obligation(disjunct, impl_def_id, self_ty, is_sync));
+                }
+                overall
+            }
+        }
+    }
+
+    fn print_contracts_debug(
+        &self,
+        targets: &[FunctionTarget<'tcx>],
+        trait_targets: &[TraitEnsurance<'tcx>],
+    ) {
+        rap_info!("{:=<1$}", "", 76);
+        rap_info!("[rapx::debug-contracts] Expanded Contract Assertions");
+        rap_info!("{:=<1$}", "", 76);
+        rap_info!("");
+
+        let mut struct_groups: FxHashMap<rustc_hir::def_id::DefId, Vec<&FunctionTarget<'tcx>>> =
+            FxHashMap::default();
+        let mut free_targets: Vec<&FunctionTarget<'tcx>> = Vec::new();
+
+        for target in targets {
+            if let Some(sid) = target.owner_struct_def_id {
+                struct_groups.entry(sid).or_default().push(target);
+            } else {
+                free_targets.push(target);
+            }
+        }
+
+        let mut struct_ids: Vec<_> = struct_groups.keys().copied().collect();
+        struct_ids.sort_by_key(|did| self.tcx.def_path_str(*did));
+
+        for struct_def_id in struct_ids {
+            let methods = &struct_groups[&struct_def_id];
+            let struct_name = self.tcx.def_path_str(struct_def_id);
+
+            // -- Struct invariants (once) --
+            let inv_target = methods.iter().find(|t| !t.struct_invariants.is_empty());
+            let have_invariants = inv_target.is_some();
+
+            if have_invariants || methods.iter().any(|t| self.has_printable_contracts(t)) {
+                rap_info!("{:=<1$}", "", 76);
+                rap_info!("[rapx::debug-contracts] struct: {struct_name}");
+                rap_info!("{:=<1$}", "", 76);
+            }
+
+            if let Some(tgt) = inv_target {
+                rap_info!("  [Struct Invariants]:");
+                let invariants = dedup_compound_props(tgt.struct_invariants.iter());
+                let inv_count = invariants.len();
+                for (ii, property) in invariants.iter().enumerate() {
+                    let ibranch = if ii + 1 == inv_count { "`-" } else { "|-" };
+                    let (call, meaning) = fmt_contract_expanded(
+                        self.tcx,
+                        property,
+                        tgt.owner_struct_def_id,
+                        Some(tgt.def_id),
+                    );
+                    self.print_contract_lines("  ", &ibranch, &call, &meaning);
+                }
+                rap_info!("");
+            }
+
+            // -- Each method --
+            let mut printed = false;
+            for (mi, target) in methods.iter().enumerate() {
+                let is_last_method = mi + 1 == methods.len();
+                let branch = if is_last_method { "`-" } else { "|-" };
+                let cont = if is_last_method { "  " } else { "| " };
+                if self.print_target_contracts(target, branch, cont) {
+                    printed = true;
+                }
+            }
+            if printed {
+                rap_info!("{:=<1$}", "", 76);
+                rap_info!("");
+            }
+        }
+
+        // -- Free functions --
+        for target in &free_targets {
+            self.print_target_contracts(target, "- ", "  ");
+        }
+
+        // -- Traits (ensures / marker obligations) --
+        let mut traits = trait_targets.iter().collect::<Vec<_>>();
+        traits.sort_by_key(|t| self.tcx.def_path_str(t.def_id));
+        for trait_target in traits {
+            match &trait_target.kind {
+                TraitEnsuranceKind::Unsafe(ensures) => {
+                    let trait_path = self.tcx.def_path_str(trait_target.def_id);
+                    rap_info!("{:=<1$}", "", 76);
+                    rap_info!("[rapx::debug-contracts] unsafe trait: {trait_path}");
+                    rap_info!("{:=<1$}", "", 76);
+                    if let Some(self_ty) = trait_target.self_ty_def_id {
+                        rap_info!("  impl for: {}", self.tcx.def_path_str(self_ty));
+                    }
+                    if ensures.is_empty() {
+                        rap_info!("  ensures: <none>");
+                    } else {
+                        for (method_name, contracts) in ensures {
+                            rap_info!("  fn {method_name}:");
+                            for property in dedup_compound_props(contracts.iter()) {
+                                let (call, meaning) = fmt_contract_expanded(
+                                    self.tcx,
+                                    property,
+                                    trait_target.self_ty_def_id,
+                                    Some(trait_target.def_id),
+                                );
+                                self.print_contract_lines("  ", "|-", &call, &meaning);
+                            }
+                        }
+                    }
+                    rap_info!("");
+                }
+                TraitEnsuranceKind::Marker(kind, obligations) => {
+                    let name = match kind {
+                        MarkerTraitKind::Send => "Send",
+                        MarkerTraitKind::Sync => "Sync",
+                    };
+                    rap_info!("{:=<1$}", "", 76);
+                    rap_info!("[rapx::debug-contracts] marker trait: {name}");
+                    rap_info!("{:=<1$}", "", 76);
+                    if let Some(self_ty) = trait_target.self_ty_def_id {
+                        rap_info!("  impl for: {}", self.tcx.def_path_str(self_ty));
+                    }
+                    if obligations.is_empty() {
+                        rap_info!("  obligations: <none>");
+                    } else {
+                        for property in obligations {
+                            let (call, meaning) = fmt_contract_expanded(
+                                self.tcx,
+                                property,
+                                trait_target.self_ty_def_id,
+                                None,
+                            );
+                            self.print_contract_lines("  ", "|-", &call, &meaning);
+                        }
+                    }
+                    rap_info!("");
+                }
+            }
+        }
+    }
+
+    fn is_unsafe_fn(&self, def_id: rustc_hir::def_id::DefId) -> bool {
+        self.tcx.fn_sig(def_id).skip_binder().safety() == rustc_hir::Safety::Unsafe
+    }
+
+    fn has_caller_contracts(&self, target: &FunctionTarget<'tcx>, is_unsafe_fn: bool) -> bool {
+        is_unsafe_fn
+            && target
+                .caller_requires
+                .iter()
+                .any(|p| p.kind() != Some(PropertyKind::Unknown))
+    }
+
+    fn has_printable_contracts(&self, target: &FunctionTarget<'tcx>) -> bool {
+        let is_unsafe_fn = self.is_unsafe_fn(target.def_id);
+        self.has_caller_contracts(target, is_unsafe_fn)
+            || target
+                .callee_requires
+                .values()
+                .any(|c| c.iter().any(|p| p.kind() != Some(PropertyKind::Unknown)))
+    }
+
+    fn print_contract_lines(&self, prefix: &str, branch: &str, call: &str, meaning: &str) {
+        rap_info!("{prefix}{branch} {call}");
+        let cont = if branch == "`-" { "  " } else { "| " };
+        for line in meaning.lines() {
+            rap_info!("{prefix}{cont} {line}");
+        }
+    }
+
+    fn print_target_contracts(
+        &self,
+        target: &FunctionTarget<'tcx>,
+        branch: &str,
+        cont: &str,
+    ) -> bool {
+        use crate::verify::contract::PropertyKind;
+
+        let (arg_names_typed, ret_ty) = self.resolve_arg_names_with_types(target.def_id);
+        let is_unsafe_fn = self.is_unsafe_fn(target.def_id);
+
+        let target_path = fmt_fn_path_with_generics(self.tcx, target.def_id);
+        let short_name = short_fn_name(self.tcx, target.def_id);
+
+        // Collect what to print first
+        let has_caller = self.has_caller_contracts(target, is_unsafe_fn);
+        let mut callee_ids: Vec<_> = target.callee_requires.keys().copied().collect();
+        callee_ids.retain(|did| {
+            target
+                .callee_requires
+                .get(did)
+                .is_some_and(|c| c.iter().any(|p| p.kind() != Some(PropertyKind::Unknown)))
+        });
+        callee_ids.sort_by_key(|did| self.tcx.def_path_str(*did));
+        let has_callees = !callee_ids.is_empty();
+
+        if !has_caller && !has_callees {
+            return false;
+        }
+
+        let fn_display = fmt_fn_with_params(&target_path, &arg_names_typed, ret_ty.as_deref());
+        let header = format!("--- method: {short_name}");
+        let dashes = 72usize.saturating_sub(header.len());
+        rap_info!("{branch} {header} {}", "-".repeat(dashes));
+        rap_info!("{cont}  {fn_display}");
+
+        // Caller Contracts (only for unsafe functions)
+        if has_caller {
+            rap_info!("{cont}  [Caller Contracts]:");
+            let caller_props = dedup_compound_props(
+                target
+                    .caller_requires
+                    .iter()
+                    .filter(|p| p.kind() != Some(PropertyKind::Unknown)),
+            );
+            for (pi, property) in caller_props.iter().enumerate() {
+                let is_last = pi + 1 == caller_props.len();
+                let pbranch = if is_last { "`-" } else { "|-" };
+                let (call, meaning) = fmt_contract_expanded(
+                    self.tcx,
+                    property,
+                    target.owner_struct_def_id,
+                    Some(target.def_id),
+                );
+                self.print_contract_lines(&format!("{cont}  "), pbranch, &call, &meaning);
+            }
+            if !has_callees {
+                rap_info!("");
+            }
+        }
+
+        // Callee Contracts (for each unsafe callee)
+        if has_callees {
+            rap_info!("{cont}  [Unsafe Callees]:");
+            for (ci, &callee_id) in callee_ids.iter().enumerate() {
+                let is_last_callee = ci + 1 == callee_ids.len();
+                let cbranch = if is_last_callee { "`-" } else { "|-" };
+                let ccont = if is_last_callee { "  " } else { "| " };
+                let contracts = target.callee_requires.get(&callee_id).unwrap();
+                let (callee_typed, callee_ret) = self.resolve_arg_names_with_types(callee_id);
+                let callee_path = fmt_fn_path_with_generics(self.tcx, callee_id);
+                rap_info!(
+                    "{cont}  {cbranch} {}",
+                    fmt_fn_with_params(&callee_path, &callee_typed, callee_ret.as_deref())
+                );
+                let props = dedup_compound_props(
+                    contracts
+                        .iter()
+                        .filter(|p| p.kind() != Some(PropertyKind::Unknown)),
+                );
+                for (pi, property) in props.iter().enumerate() {
+                    let is_last_prop = pi + 1 == props.len();
+                    let pbranch = if is_last_prop { "`-" } else { "|-" };
+                    let (call, meaning) =
+                        fmt_contract_expanded(self.tcx, property, None, Some(callee_id));
+                    self.print_contract_lines(
+                        &format!("{cont}  {ccont}"),
+                        pbranch,
+                        &call,
+                        &meaning,
+                    );
+                }
+            }
+        }
+
+        rap_info!("");
+        true
+    }
+
+    fn resolve_arg_names_with_types(
+        &self,
+        def_id: rustc_hir::def_id::DefId,
+    ) -> (Vec<String>, Option<String>) {
+        if !self.tcx.is_mir_available(def_id) {
+            return (Vec::new(), None);
+        }
+        let body = self.tcx.optimized_mir(def_id);
+        let args: Vec<String> = body
+            .local_decls
+            .iter()
+            .enumerate()
+            .skip(1)
+            .take(body.arg_count)
+            .map(|(i, decl)| {
+                let name = {
+                    let span = decl.source_info.span;
+                    self.tcx
+                        .sess
+                        .source_map()
+                        .span_to_snippet(span)
+                        .unwrap_or_else(|_| format!("_{}", i))
+                };
+                let ty = decl.ty.to_string();
+                format!("{name}: {ty}")
+            })
+            .collect();
+        let ret_ty = self.tcx.fn_sig(def_id).skip_binder().output().skip_binder();
+        let ret_ty = if ret_ty.is_unit() {
+            None
+        } else {
+            Some(ret_ty.to_string())
+        };
+        (args, ret_ty)
+    }
+}
+
+use crate::helpers::name::short_fn_name;
+
+/// Collect struct field indices referenced by a property's contract places.
+///
+/// Used to determine which invariants are invalidated when a mutator writes
+/// to specific struct fields.
+fn property_field_indices(property: &crate::verify::contract::Property<'_>) -> Vec<usize> {
+    use crate::verify::contract::{ContractExpr, PropertyArg};
+    let mut indices = Vec::new();
+    for arg in property.args() {
+        let place = match arg {
+            PropertyArg::Expr(ContractExpr::Place(p)) => Some(p),
+            _ => None,
+        };
+        if let Some(place) = place {
+            for proj in &place.projections {
+                match proj {
+                    crate::verify::contract::ContractProjection::Field { index, .. } => {
+                        let idx = *index;
+                        if !indices.contains(&idx) {
+                            indices.push(idx);
+                        }
+                    }
+                    crate::verify::contract::ContractProjection::Downcast { .. } => {}
+                    crate::verify::contract::ContractProjection::ForEach => {}
+                }
+            }
+        }
+    }
+    indices
+}
+
+fn remap_constructor_contract<'tcx>(
+    property: crate::verify::contract::Property<'tcx>,
+) -> crate::verify::contract::Property<'tcx> {
+    use crate::verify::contract::{
+        ContractExpr, ContractPlace, ContractProjection, PlaceBase, PropertyArg,
+    };
+
+    fn remap_place_arg<'tcx>(arg: &PropertyArg<'tcx>) -> PropertyArg<'tcx> {
+        let place = match arg {
+            PropertyArg::Expr(ContractExpr::Place(p)) => p,
+            _ => return arg.clone(),
+        };
+        let PlaceBase::Arg(field_idx) = place.base else {
+            return arg.clone();
+        };
+        let projection = ContractProjection::Field {
+            index: field_idx,
+            ty: None,
+        };
+        let mut new_place = ContractPlace {
+            base: PlaceBase::Arg(0),
+            projections: vec![projection],
+        };
+        new_place
+            .projections
+            .extend(place.projections.iter().cloned());
+        PropertyArg::Expr(ContractExpr::Place(new_place))
+    }
+
+    let new_args: Vec<PropertyArg<'tcx>> = property
+        .args()
+        .iter()
+        .map(|arg| remap_place_arg(arg))
+        .collect();
+
+    match property {
+        crate::verify::contract::Property::Atom(mut atom) => {
+            atom.args = new_args;
+            crate::verify::contract::Property::Atom(atom)
+        }
+        crate::verify::contract::Property::And(and) => crate::verify::contract::Property::And(and),
+        crate::verify::contract::Property::Or(or) => crate::verify::contract::Property::Or(or),
+    }
+}

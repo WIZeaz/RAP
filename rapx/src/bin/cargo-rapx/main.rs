@@ -1,5 +1,5 @@
 /*
-    This is a cargo program to start RAP.
+    This is a cargo program to start RAPx.
     The file references the cargo file for Miri: https://github.com/rust-lang/miri/blob/master/cargo-miri/src/main.rs
 */
 #![feature(rustc_private)]
@@ -49,7 +49,7 @@ fn phase_rustc_wrapper() {
 #[command(name = "cargo")]
 #[command(bin_name = "cargo")]
 #[command(version, about)]
-#[command(styles = help::CARGO_RAPX_STYLING)]
+#[command(styles = help::RAPX_STYLING)]
 enum CargoCli {
     #[command(override_usage = help::styled_cargo_rapx_usage())]
     #[command(version= help::RAPX_VERSION)]

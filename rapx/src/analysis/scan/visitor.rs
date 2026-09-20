@@ -1,17 +1,15 @@
 use super::statistic::Statistics;
-use crate::{rap_debug, rap_info, rap_trace};
+
 use rustc_hir::{
-    BodyId, BodyOwnerKind, FnDecl,
+    BodyId, FnDecl,
     def_id::{DefId, LocalDefId},
     intravisit::{FnKind, Visitor, walk_block, walk_fn},
 };
 use rustc_middle::{
     hir::nested_filter,
-    ty::{self, FnSig, ParamEnv, Ty, TyCtxt, TyKind},
+    ty::{self, TyCtxt, TyKind},
 };
 use rustc_span::Span;
-use serde::Serialize;
-use std::io::Write;
 
 pub struct FnVisitor<'tcx> {
     tcx: TyCtxt<'tcx>,
@@ -40,73 +38,6 @@ fn is_api_public(fn_def_id: impl Into<DefId>, tcx: TyCtxt<'_>) -> bool {
         || tcx.effective_visibilities(()).is_exported(local_id)
 }
 
-fn num_lifetime_params(did: impl Into<DefId>, tcx: TyCtxt<'_>) -> usize {
-    let fn_def_id: DefId = did.into();
-    let generics = tcx.generics_of(fn_def_id);
-
-    let parent_count = if let Some(parent) = generics.parent {
-        num_lifetime_params(parent, tcx)
-    } else {
-        0
-    };
-
-    let own_count = generics
-        .own_params
-        .iter()
-        .filter(|p| matches!(p.kind, ty::GenericParamDefKind::Lifetime { .. }))
-        .count();
-
-    own_count + parent_count
-}
-
-fn num_late_bound_lifetime_params(did: impl Into<DefId>, tcx: TyCtxt<'_>) -> usize {
-    let fn_def_id: DefId = did.into();
-    tcx.fn_sig(fn_def_id)
-        .skip_binder()
-        .bound_vars()
-        .iter()
-        .filter(|kind| matches!(kind, ty::BoundVariableKind::Region(_)))
-        .count()
-}
-
-fn is_api_has_multi_lifetime_params(fn_def_id: impl Into<DefId>, tcx: TyCtxt<'_>) -> bool {
-    let fn_def_id: DefId = fn_def_id.into();
-    let generics = tcx.generics_of(fn_def_id);
-
-    let early_count = num_lifetime_params(fn_def_id, tcx);
-    let late_count = num_late_bound_lifetime_params(fn_def_id, tcx);
-    rap_debug!("num of lifetime params = {}", early_count + late_count);
-    (early_count + late_count) > 1
-}
-
-fn has_outlive_pred(fn_def_id: impl Into<DefId>, tcx: TyCtxt<'_>) -> bool {
-    let fn_def_id: DefId = fn_def_id.into();
-    let generics = tcx.generics_of(fn_def_id);
-    let predicates = tcx.explicit_predicates_of(fn_def_id);
-    predicates
-        .predicates
-        .iter()
-        .any(|(pred, _)| match pred.kind().skip_binder() {
-            ty::ClauseKind::RegionOutlives(_) | ty::ClauseKind::TypeOutlives(..) => true,
-            _ => false,
-        })
-}
-
-fn has_complex_type(fn_def_id: impl Into<DefId>, tcx: TyCtxt<'_>) -> bool {
-    let fn_def_id: DefId = fn_def_id.into();
-    let fn_sig = tcx.fn_sig(fn_def_id);
-    fn_sig
-        .instantiate_identity()
-        .inputs_and_output()
-        .iter()
-        .any(|ty| match ty.skip_binder().kind() {
-            TyKind::Adt(adt_def, args) => {
-                args.iter().filter(|arg| arg.as_region().is_some()).count() >= 1
-            }
-            _ => false,
-        })
-}
-
 impl<'tcx> FnVisitor<'tcx> {
     pub fn new(tcx: TyCtxt<'tcx>) -> FnVisitor<'tcx> {
         FnVisitor {
@@ -121,22 +52,33 @@ impl<'tcx> FnVisitor<'tcx> {
     fn work_at_fn<'v>(
         &mut self,
         fk: FnKind<'v>,
-        fd: &'v FnDecl<'v>,
-        b: BodyId,
-        span: Span,
+        _fd: &'v FnDecl<'v>,
+        _b: BodyId,
+        _span: Span,
         id: LocalDefId,
     ) {
         let fn_did = id.to_def_id();
         rap_debug!("API path: {}", self.tcx.def_path_str(fn_did));
+        #[cfg(not(rapx_ge_99))]
+        #[cfg(not(rapx_ge_99))]
         rap_debug!(
             "fn_sig: {}",
             self.tcx.type_of(fn_did).instantiate_identity()
+        );
+        #[cfg(rapx_ge_99)]
+        rap_debug!(
+            "fn_sig: {}",
+            self.tcx
+                .type_of(fn_did)
+                .instantiate_identity()
+                .skip_norm_wip()
         );
         rap_debug!(
             "visibility: {:?}",
             self.tcx
                 .effective_visibilities(())
                 .effective_vis(fn_did.as_local().unwrap())
+                .unwrap()
         );
 
         if !is_api_public(fn_did, self.tcx) {
@@ -144,34 +86,22 @@ impl<'tcx> FnVisitor<'tcx> {
             return;
         }
 
-        let is_api_has_multi_lifetime_params = is_api_has_multi_lifetime_params(fn_did, self.tcx);
-        let is_api_has_outlive_pred = has_outlive_pred(fn_did, self.tcx);
-        let is_api_has_complex_type = has_complex_type(fn_did, self.tcx);
-
-        rap_debug!(
-            "is_api_has_multi_lifetime_params: {}, is_api_has_outlive_pred: {}, is_api_has_complex_type: {}",
-            is_api_has_multi_lifetime_params,
-            is_api_has_outlive_pred,
-            is_api_has_complex_type
-        );
-
-        self.lifetime_info.push(ApiLifetimeInfo {
-            path: self.tcx.def_path_str(fn_did),
-            num_lifetime_params: num_lifetime_params(fn_did, self.tcx)
-                + num_late_bound_lifetime_params(fn_did, self.tcx),
-            has_outlive_pred: is_api_has_outlive_pred,
-            has_compound_type: is_api_has_complex_type,
-        });
-
-        let is_type_generic = self
+        let is_generic = self
             .tcx
             .generics_of(fn_did)
             .requires_monomorphization(self.tcx);
         let fn_sig = self.tcx.fn_sig(fn_did);
-        for input in fn_sig.instantiate_identity().inputs_and_output().iter() {
+        #[cfg(not(rapx_ge_99))]
+        rap_debug!("fn_sig: {}", fn_sig.instantiate_identity());
+        #[cfg(rapx_ge_99)]
+        rap_debug!("fn_sig: {:?}", fn_sig);
+        let inst_fn_sig = fn_sig.instantiate_identity();
+        #[cfg(rapx_ge_99)]
+        let inst_fn_sig = inst_fn_sig.skip_norm_wip();
+        let inputs = inst_fn_sig.inputs_and_output();
+        for input in inputs.iter() {
             rap_debug!("param: {:?}", input);
-            let input_ty = input.skip_binder();
-            if let TyKind::Ref(r, ty, _) = input.skip_binder().kind() {
+            if let TyKind::Ref(r, _ty, _) = input.skip_binder().kind() {
                 rap_debug!("region kind: {:?} {:?}", r.type_flags(), r.kind());
                 match r.kind() {
                     ty::ReEarlyParam(re) => {
@@ -185,11 +115,18 @@ impl<'tcx> FnVisitor<'tcx> {
             }
         }
 
+        #[cfg(not(rapx_ge_99))]
         rap_debug!("type(debug): {:?}", self.tcx.type_of(fn_did));
+        #[cfg(rapx_ge_99)]
+        rap_debug!(
+            "type(debug): {:?}",
+            self.tcx
+                .type_of(fn_did)
+                .instantiate_identity()
+                .skip_norm_wip()
+        );
         rap_debug!("fn_sig(debug): {:?}", fn_sig);
-        let late_fn_sig = self
-            .tcx
-            .liberate_late_bound_regions(fn_did, fn_sig.instantiate_identity());
+        let late_fn_sig = self.tcx.liberate_late_bound_regions(fn_did, inst_fn_sig);
         rap_debug!("late_fn_sig: {:?}", late_fn_sig);
 
         if is_type_generic {

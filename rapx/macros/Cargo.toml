@@ -1,0 +1,14 @@
+[package]
+name = "rapx-macros"
+version = "0.7.38"
+edition = "2024"
+description = "Procedural macros for RAPx contract definitions"
+license = "MPL-2.0"
+authors = ["safer-rust <xuh@fudan.edu.cn>"]
+repository = "https://github.com/safer-rust/RAPx"
+
+[lib]
+proc-macro = true
+
+[dependencies]
+quote = "1"

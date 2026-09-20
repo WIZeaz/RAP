@@ -21,8 +21,8 @@ will perform two kinds of detection in a row.
 
 <underline>Environment Variables (Values are case insensitive):</underline>
 
-    RAP_LOG          verbosity of logging: trace, debug, info, warn
-                     trace: print all the detailed RAP execution traces.
+    RAPX_LOG          verbosity of logging: trace, debug, info, warn
+                     trace: print all the detailed RAPx execution traces.
                      debug: display intermediate analysis results.
                      warn: show bugs detected only.
                      RAP_LOG supports both global and module level settings. For example:
@@ -30,10 +30,10 @@ will perform two kinds of detection in a row.
                      * Module level: `RAP_LOG=some::module:DEBUG`
                      * Mixed: `RAP_LOG=TRACE,some::module:INFO,other::module:DEBUG`
 
-    RAP_CLEAN        run cargo clean before check: true, false
-                     * true is the default value except that false is set
+    RAPX_CLEAN        run cargo clean before check: true, false
+                      * true is the default value except that false is set
 
-    RAP_RECURSIVE    scope of packages to check: none, shallow, deep
+    RAPX_RECURSIVE    scope of packages to check: none, shallow, deep
                      * none or the variable not set: check for current folder
                      * shallow: check for current workpace members
                      * deep: check for all workspaces from current folder
@@ -51,7 +51,6 @@ pub const RAPX_VERSION: &str = concat!(
     env!("CARGO_PKG_AUTHORS"),
 );
 
-pub const CARGO_RAPX_STYLING: Styles = clap_cargo::style::CLAP_STYLING;
 pub const RAPX_STYLING: Styles = clap_cargo::style::CLAP_STYLING;
 
 pub fn styled_str(s: &str, style: &Style, bold: bool) -> String {
@@ -65,7 +64,7 @@ pub fn styled_str(s: &str, style: &Style, bold: bool) -> String {
 }
 
 pub fn styled_cargo_rapx_usage() -> String {
-    let style = CARGO_RAPX_STYLING.get_literal();
+    let style = RAPX_STYLING.get_literal();
     format!(
         "{} {}",
         styled_str("cargo rapx", &style, true),
@@ -77,7 +76,7 @@ pub fn styled_rapx_usage() -> String {
     let style = RAPX_STYLING.get_literal();
     format!(
         "{} {} {}",
-        styled_str("RAPFLAGS=\"[OPTIONS] <COMMAND>\"", &style, false),
+        styled_str("RAPXFLAGS=\"[OPTIONS] <COMMAND>\"", &style, false),
         styled_str("rapx", &style, true),
         styled_str("[RUSTFLAGS]", &style, false)
     )

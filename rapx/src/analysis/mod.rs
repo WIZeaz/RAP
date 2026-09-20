@@ -1,24 +1,20 @@
-pub mod core;
+pub mod alias;
+pub mod api_dependency;
 pub mod extract;
-pub mod graphs;
+pub mod callgraph;
+pub mod dataflow;
+pub mod heap_ownership;
 pub mod naive_check;
-pub mod opt;
-pub mod rcanary;
-pub mod safedrop;
+pub mod path;
+pub mod points_to;
+pub mod range;
+pub mod safety_flow;
 pub mod scan;
 pub mod senryx;
-pub mod testgen;
 pub mod upg;
 pub mod utils;
 
 /// This is a general trait designed for all program analysis features.
 pub trait Analysis {
-    /// Return the name of the analysis.
-    fn name(&self) -> &'static str;
-
-    /// Execute the analysis.
     fn run(&mut self);
-
-    /// Reset the analysis and cleanup the memory.
-    fn reset(&mut self);
 }

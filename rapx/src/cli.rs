@@ -1,6 +1,12 @@
 mod analyze;
+mod check;
+mod verify;
+
 pub use analyze::*;
-use clap::{Args, Subcommand, ValueEnum};
+pub use check::*;
+use clap::{Args, Subcommand};
+pub use verify::PostfixRepeat;
+pub use verify::*;
 
 #[derive(Args, Debug, Clone)]
 pub struct RapxArgs {
@@ -24,73 +30,25 @@ pub enum Commands {
     },
     /// check potential vulnerabilities in the crate,
     /// e.g., use-after-free, memory leak
-    Check {
-        /// detect use-after-free/double-free
-        #[arg(
-            short = 'f',
-            num_args=0..=1,
-            default_missing_value = "1",
-            long,
-        )]
-        uaf: Option<usize>,
-
-        /// detect memory leakage
-        #[arg(short = 'm', long)]
-        mleak: bool,
-
-        /// automatically detect code optimization chances
-        #[arg(short = 'o', long, default_missing_value = "default")]
-        opt: Option<OptLevel>,
-
-        /// (under development) infer the safety properties required by unsafe APIs.
-        #[arg(long)]
-        infer: bool,
-
-        /// (under development) verify if the safety requirements of unsafe API are satisfied.
-        #[arg(long)]
-        verify: bool,
-
-        /// (under development) verify if the safety requirements of unsafe API are satisfied.
-        #[arg(long)]
-        verify_std: bool,
-    },
-    /// extract unsafe APIs and output a JSON document
-    #[command(arg_required_else_help = true)]
-    Extract {
-        #[command(subcommand)]
-        kind: ExtractKind,
-    },
+    Check(CheckArgs),
+    /// detect code optimization opportunities
+    Opt,
+    /// verify annotated functions in the crate, e.g., identify #[rapx::verify] targets
+    Verify(VerifyArgs),
     /// test the crate with automatically generated test cases
     Test {
         #[arg(long, default_value = "false")]
         naive_check: bool,
-
         #[arg(long)]
         glob: Option<String>,
     },
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
-pub enum OptLevel {
-    Report,
-    Default,
-    All,
-}
-
-// use command string to automatically generate help messages
-#[derive(Debug, Clone, Copy, Subcommand)]
-pub enum ExtractKind {
-    /// output all `pub unsafe` APIs of the current crate as JSON
-    UnsafeApis,
-    /// output all `pub unsafe` APIs of the Rust standard library as JSON
-    StdUnsafeApis,
-}
-
 impl RapxArgs {
     pub fn init_env(&self) {
-        let Commands::Check {
+        let Commands::Check(CheckArgs {
             uaf: Some(level), ..
-        } = self.command
+        }) = &self.command
         else {
             return;
         };

@@ -1,21 +1,23 @@
 #![feature(rustc_private)]
-#![feature(box_patterns)]
-#![feature(macro_metavar_expr_concat)]
-#![feature(slice_pattern)]
 
 #[macro_use]
 pub mod utils;
 pub mod analysis;
+pub mod check;
 pub mod cli;
-pub mod def_id;
+pub(crate) mod compat;
+pub(crate) mod def_id;
+pub(crate) mod graphs;
 pub mod help;
-pub mod preprocess;
+pub(crate) mod helpers;
+pub(crate) mod preprocess;
+pub(crate) mod verify;
 
 extern crate rustc_abi;
 extern crate rustc_ast;
 extern crate rustc_data_structures;
 extern crate rustc_driver;
-extern crate rustc_errors;
+
 extern crate rustc_hir;
 extern crate rustc_hir_pretty;
 extern crate rustc_index;
@@ -27,54 +29,45 @@ extern crate rustc_mir_dataflow;
 extern crate rustc_public;
 extern crate rustc_session;
 extern crate rustc_span;
-extern crate rustc_target;
+
 extern crate rustc_trait_selection;
-extern crate rustc_traits;
+
 extern crate rustc_type_ir;
 extern crate thin_vec;
 
 use crate::{
-    analysis::{
-        core::{alias_analysis::mfp::MfpAliasAnalyzer, api_dependency},
-        naive_check,
-        scan::ScanAnalysis,
-        testgen::Testgen,
+    analysis::{alias::mfp::MfpAliasAnalyzer, api_dependency, scan::ScanAnalysis},
+    check::{opt::Opt, rcanary::rCanary, safedrop::SafeDrop},
+    cli::{
+        AliasStrategyKind, AnalysisKind, CheckArgs, Commands, PostfixRepeat, RapxArgs, VerifyArgs,
     },
-    cli::{AliasStrategyKind, AnalysisKind, Commands, ExtractKind, OptLevel, RapxArgs},
-    utils::log::rap_error_and_exit,
+    verify::{driver::VerifyRun, loop_sensitivity::RepeatStrategy, target::PrepareTargets},
 };
 use analysis::{
     Analysis,
-    core::{
-        alias_analysis::{AliasAnalysis, FnAliasMapWrapper, default::AliasAnalyzer},
-        api_dependency::ApiDependencyAnalyzer,
-        callgraph::{CallGraphAnalysis, FnCallDisplay, default::CallGraphAnalyzer},
-        dataflow::{
-            Arg2RetMapWrapper, DataFlowAnalysis, DataFlowGraphMapWrapper, default::DataFlowAnalyzer,
-        },
-        ownedheap_analysis::{OHAResultMapWrapper, OwnedHeapAnalysis, default::OwnedHeapAnalyzer},
-        range_analysis::{
-            PathConstraintMapWrapper, RAResultMapWrapper, RangeAnalysis, default::RangeAnalyzer,
-        },
-        ssa_transform::SSATrans,
+    alias::{AliasAnalysis, FnAliasMapWrapper, default::AliasAnalyzer},
+    api_dependency::ApiDependencyAnalyzer,
+    callgraph::{CallGraphAnalysis, FnCallDisplay, default::CallGraphAnalyzer},
+    dataflow::{Arg2RetMapWrapper, DataflowAnalysis, default::DataflowAnalyzer},
+    heap_ownership::{
+        HeapOwnershipAnalysis, HeapOwnershipResultMapWrapper, default::HeapOwnershipAnalyzer,
     },
-    extract::ExtractUnsafeApis,
-    opt::Opt,
-    rcanary::rCanary,
-    safedrop::SafeDrop,
-    senryx::{CheckLevel, SenryxCheck},
-    upg::{TargetCrate, UPGAnalysis},
-    utils::show_mir::ShowMir,
+    path::{PathMapWrapper, default::PathAnalyzer},
+    range::{PathConstraintMapWrapper, RAResultMapWrapper, RangeAnalysis, default::RangeAnalyzer},
+    safety_flow::{SafetyFlowAnalysis, TargetCrate},
+    ssa_transform::SSATrans,
 };
+use helpers::show_mir::ShowMir;
 use rustc_ast::ast;
 use rustc_driver::{Callbacks, Compilation};
 use rustc_interface::interface::{self, Compiler};
 use rustc_middle::{ty::TyCtxt, util::Providers};
+#[cfg(not(rapx_ge_99))]
 use rustc_session::search_paths::PathKind;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-pub static RAP_DEFAULT_ARGS: &[&str] = &[
+pub static RAPX_DEFAULT_ARGS: &[&str] = &[
     "-Zalways-encode-mir",
     "-Zmir-opt-level=0",
     "-Zinline-mir-threshold=0",
@@ -117,7 +110,14 @@ impl Callbacks for RapCallback {
                 // HACK: rustc will emit "crate ... required to be available in rlib format, but
                 // was not found in this form" errors once we use `tcx.dependency_formats()` if
                 // there's no rlib provided, so setting a dummy path here to workaround those errors.
-                Arc::make_mut(&mut crate_source).rlib = Some((PathBuf::new(), PathKind::All));
+                #[cfg(rapx_ge_99)]
+                {
+                    Arc::make_mut(&mut crate_source).rlib = Some(PathBuf::new());
+                }
+                #[cfg(not(rapx_ge_99))]
+                {
+                    Arc::make_mut(&mut crate_source).rlib = Some((PathBuf::new(), PathKind::All));
+                }
                 crate_source
             };
         });
@@ -133,7 +133,7 @@ impl Callbacks for RapCallback {
             .opts
             .crate_name
             .as_deref()
-            .map(|s| matches!(s, "core" | "std"))
+            .map(|s| matches!(s, "core" | "std" | "alloc" | "proc_macro" | "test"))
             .unwrap_or(false);
         match self.args.command {
             Commands::Analyze {
@@ -173,53 +173,21 @@ impl Callbacks for RapCallback {
 /// Start the analysis with the features enabled.
 pub fn start_analyzer(tcx: TyCtxt, callback: &RapCallback) {
     match &callback.args.command {
-        &Commands::Check {
-            uaf,
-            mleak,
-            opt,
-            infer,
-            verify,
-            verify_std,
-        } => {
+        Commands::Check(CheckArgs { uaf, mleak }) => {
             if uaf.is_some() {
                 SafeDrop::new(tcx).start();
             }
-            if mleak {
-                let mut heap = OwnedHeapAnalyzer::new(tcx);
+            if *mleak {
+                let mut heap = HeapOwnershipAnalyzer::new(tcx);
                 heap.run();
                 let adt_owner = heap.get_all_items();
                 rCanary::new(tcx, adt_owner).start();
             }
-            if let Some(opt_level) = opt {
-                match opt_level {
-                    OptLevel::Report => Opt::new(tcx, 0).start(),
-                    OptLevel::Default => Opt::new(tcx, 1).start(),
-                    OptLevel::All => Opt::new(tcx, 2).start(),
-                }
-            }
-            if infer {
-                let check_level = CheckLevel::Medium;
-                SenryxCheck::new(tcx, 2).start(check_level, false);
-            }
-            if verify {
-                let check_level = CheckLevel::Medium;
-                SenryxCheck::new(tcx, 2).start(check_level, true);
-            }
-
-            if verify_std {
-                SenryxCheck::new(tcx, 2).start_analyze_std_func();
-                // SenryxCheck::new(tcx, 2).generate_uig_by_def_id();
-            }
         }
 
-        &Commands::Extract { kind } => match kind {
-            ExtractKind::UnsafeApis => {
-                ExtractUnsafeApis::new(tcx).run_local();
-            }
-            ExtractKind::StdUnsafeApis => {
-                ExtractUnsafeApis::new(tcx).run_std();
-            }
-        },
+        Commands::Opt => {
+            Opt::new(tcx, 1).start();
+        }
 
         Commands::Analyze { kind } => match kind {
             AnalysisKind::Alias { strategy } => {
@@ -253,11 +221,15 @@ pub fn start_analyzer(tcx: TyCtxt, callback: &RapCallback) {
                 let mut analyzer = ApiDependencyAnalyzer::new(tcx, config);
                 analyzer.run();
             }
-            AnalysisKind::Upg => {
-                UPGAnalysis::new(tcx).start(TargetCrate::Other);
+            &AnalysisKind::SafetyFlow { draw } => {
+                SafetyFlowAnalysis::new(tcx)
+                    .with_draw(draw)
+                    .start(TargetCrate::Other);
             }
-            AnalysisKind::UpgStd => {
-                UPGAnalysis::new(tcx).start(TargetCrate::Std);
+            &AnalysisKind::SafetyFlowStd { draw } => {
+                SafetyFlowAnalysis::new(tcx)
+                    .with_draw(draw)
+                    .start(TargetCrate::Std);
             }
             AnalysisKind::Callgraph => {
                 let mut analyzer = CallGraphAnalyzer::new(tcx);
@@ -271,24 +243,23 @@ pub fn start_analyzer(tcx: TyCtxt, callback: &RapCallback) {
                     }
                 );
             }
-            &AnalysisKind::Dataflow { debug } => {
-                if debug {
-                    let mut analyzer = DataFlowAnalyzer::new(tcx, true);
-                    analyzer.run();
-                    let result = analyzer.get_all_dataflow();
-                    rap_info!("{}", DataFlowGraphMapWrapper(result));
-                } else {
-                    let mut analyzer = DataFlowAnalyzer::new(tcx, false);
-                    analyzer.run();
-                    let result = analyzer.get_all_arg2ret();
-                    rap_info!("{}", Arg2RetMapWrapper(result));
-                }
+            &AnalysisKind::Dataflow { debug, draw } => {
+                let mut analyzer = DataflowAnalyzer::new(tcx, debug).with_draw(draw);
+                analyzer.run();
+                let result = analyzer.get_all_arg2ret();
+                rap_info!("{}", Arg2RetMapWrapper(result));
             }
-            AnalysisKind::OwnedHeap => {
-                let mut analyzer = OwnedHeapAnalyzer::new(tcx);
+            AnalysisKind::HeapOwnership => {
+                let mut analyzer = HeapOwnershipAnalyzer::new(tcx);
                 analyzer.run();
                 let result = analyzer.get_all_items();
-                rap_info!("{}", OHAResultMapWrapper(result));
+                rap_info!("{}", HeapOwnershipResultMapWrapper(result));
+            }
+            &AnalysisKind::Paths { postfix_repeat } => {
+                let mut analyzer = PathAnalyzer::new(tcx, false);
+                analyzer.run_with_repeat(postfix_repeat);
+                let result = analyzer.get_all_paths();
+                rap_info!("{}", PathMapWrapper(result, &analyzer.graphs));
             }
             AnalysisKind::Pathcond => {
                 let mut analyzer = RangeAnalyzer::<i64>::new(tcx, false);
@@ -325,6 +296,43 @@ pub fn start_analyzer(tcx: TyCtxt, callback: &RapCallback) {
                 }
             } else {
                 Testgen::new(tcx).start();
+            }
+        },
+
+        Commands::Verify(VerifyArgs {
+            prepare_targets,
+            postfix_repeat,
+            mode,
+            skip_invariant,
+            crate_name,
+            module,
+            debug_contracts,
+            ..
+        }) => {
+            if *prepare_targets {
+                PrepareTargets::new(
+                    tcx,
+                    *mode,
+                    *skip_invariant,
+                    crate_name.clone(),
+                    module.clone(),
+                )
+                .run();
+            } else {
+                let repeat_strategy = match postfix_repeat {
+                    PostfixRepeat::Auto => RepeatStrategy::Auto,
+                    PostfixRepeat::Fixed(n) => RepeatStrategy::Fixed(*n),
+                };
+                VerifyRun::new(
+                    tcx,
+                    repeat_strategy,
+                    *mode,
+                    *skip_invariant,
+                    crate_name.clone(),
+                    module.clone(),
+                    *debug_contracts,
+                )
+                .run();
             }
         }
     }

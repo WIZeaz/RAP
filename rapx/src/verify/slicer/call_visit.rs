@@ -1,0 +1,104 @@
+//! Call-terminator visiting logic.
+//!
+//! When the backward visitor encounters a call terminator, it delegates to this
+//! module, which consults the interprocedural dependency summaries to decide
+//! which arguments flow through to the destination and whether the call may
+//! modify relevant state.
+
+use crate::compat::Spanned;
+use rustc_hir::def_id::DefId;
+use rustc_middle::mir::{BasicBlock, Body, Operand, Place};
+use rustc_middle::ty::TyCtxt;
+
+use crate::analysis::dataflow::types::DataflowGraph;
+
+use super::super::{
+    call_summary,
+    def_use::{PlaceKey, RelevantPlaces, call_args_uses_at, operand_uses},
+};
+
+use super::types::RelevantItem;
+
+/// Visit a call terminator using an interprocedural dependency summary.
+pub(crate) fn visit<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    def_id: DefId,
+    block: BasicBlock,
+    func: &Operand<'tcx>,
+    args: &[Spanned<Operand<'tcx>>],
+    destination: &Place<'tcx>,
+    flow: &DataflowGraph,
+    body: &Body<'tcx>,
+    relevant: &mut RelevantPlaces,
+    items: &mut Vec<RelevantItem<'tcx>>,
+) {
+    let mut defs = RelevantPlaces::new();
+    defs.insert_mir_place(destination);
+
+    let tpos = body.basic_blocks[block].statements.len();
+    let mut arg_uses = RelevantPlaces::new();
+    for &edge_idx in &flow.node(destination.local).in_edges {
+        let edge = &flow.edges[edge_idx];
+        if edge.block == block.as_usize() && edge.statement_index == tpos {
+            arg_uses.insert_local(edge.src);
+        }
+    }
+
+    let summary = call_summary::dependency_summary(tcx, func, args.len());
+
+    if defs.intersects(relevant) {
+        if summary.unsupported {
+            items.push(RelevantItem::Forget);
+        }
+        items.push(RelevantItem::Terminator { def_id, block });
+        relevant.remove_all(&defs);
+        relevant.extend(call_args_uses_at(args, &summary.return_depends_on_args));
+        return;
+    }
+
+    let relevant_written_arg = summary.may_write_args.iter().any(|index| {
+        args.get(*index)
+            .is_some_and(|arg| operand_uses(&arg.node).intersects(relevant))
+    });
+    let summarized_write = !summary.may_write_args.is_empty();
+    if relevant_written_arg
+        || summarized_write
+        || (summary.unsupported && arg_uses.intersects(relevant))
+    {
+        if summary.unsupported {
+            items.push(RelevantItem::Forget);
+        }
+        items.push(RelevantItem::Terminator { def_id, block });
+        relevant.extend(call_args_uses_at(args, &summary.may_write_args));
+    }
+
+    // If the contract requires the length of a place (via `Len(place)`),
+    // and this call is a `slice::len()` whose argument traces to the
+    // same origin, add the destination to relevance so the length term
+    // is available for the contract obligation.
+    if !relevant.need_len.is_empty() {
+        let callee = crate::helpers::mir_utils::dep_callee_def_id(func);
+        if crate::verify::api_classify::is_len(callee) {
+            if let Some(first) = args.first() {
+                let arg_place = crate::helpers::mir_utils::operand_place(&first.node);
+                if let Some(arg_key) = arg_place {
+                    let matches = relevant.need_len.contains(&arg_key)
+                        || relevant.need_len.iter().any(|nl| {
+                            crate::verify::def_use::trace_place_origin(flow, nl)
+                                == crate::verify::def_use::trace_place_origin(flow, &arg_key)
+                        });
+                    if matches {
+                        let dest_key = PlaceKey::from_mir_place(destination);
+                        if relevant.places.insert(dest_key.clone()) {
+                            relevant.just_added.insert(dest_key.clone());
+                        }
+                        if let Some(local) = dest_key.local() {
+                            relevant.locals.insert(local);
+                        }
+                        items.push(RelevantItem::Terminator { def_id, block });
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,8 @@
+[package]
+name = "split_transmute_unsound"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+
+[workspace]
