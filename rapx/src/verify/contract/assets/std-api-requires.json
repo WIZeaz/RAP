@@ -528,6 +528,13 @@
       "args": [
         "slot"
       ]
+    },
+    {
+      "tag": "Drop",
+      "args": [
+        "slot",
+        "T"
+      ]
     }
   ],
   "core::mem::maybe_uninit::assume_init": [
@@ -4515,6 +4522,12 @@
       ]
     },
     {
+      "tag": "Owning",
+      "args": [
+        "ptr"
+      ]
+    },
+    {
       "tag": "Alias",
       "kind": "hazard",
       "args": [
@@ -4558,7 +4571,7 @@
     {
       "tag": "ValidNum",
       "args": [
-        "size_of(T) * count <= isize::MAX"
+        "size_of(T) * length <= isize::MAX"
       ]
     },
     {
@@ -4605,7 +4618,7 @@
     {
       "tag": "ValidNum",
       "args": [
-        "size_of(T) * count <= isize::MAX"
+        "size_of(T) * length <= isize::MAX"
       ]
     },
     {
@@ -4614,6 +4627,12 @@
         "ptr",
         "T",
         "capacity"
+      ]
+    },
+    {
+      "tag": "Owning",
+      "args": [
+        "ptr"
       ]
     },
     {
@@ -4660,7 +4679,7 @@
     {
       "tag": "ValidNum",
       "args": [
-        "size_of(T) * count <= isize::MAX"
+        "size_of(T) * length <= isize::MAX"
       ]
     },
     {
@@ -5325,6 +5344,12 @@
       "tag": "ValidNum",
       "args": [
         "size_of(u8) * length <= isize::MAX"
+      ]
+    },
+    {
+      "tag": "Owning",
+      "args": [
+        "buf"
       ]
     },
     {

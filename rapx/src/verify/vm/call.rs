@@ -201,6 +201,13 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
             for effect in &summary.effects {
                 self.apply_call_effect(effect, &arg_values, &caller_arg_locals, destination);
             }
+            // Mark the call destination as forward-assigned so the backward
+            // `propagate_pass` does not re-apply the effect. Allocation effects
+            // (`ReturnBoxAllocation`, `ReturnFreshAllocation`, ...) consume a
+            // fresh `next_alloc_id` on each application, so a second application
+            // would allocate a *different* heap object and the pointer derived
+            // before it (`&mut *boxed`) would keep stale provenance.
+            self.forward_assigned.insert(destination);
         } else {
             self.notes
                 .push(format!("unsupported call: {}", summary.name));
@@ -2865,15 +2872,20 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
                 }
             }
             CallEffect::ReturnNewAllocationFromBox => {
-                // Box→Vec conversion (into_vec, box_assume_init_into_vec_unsafe).
+                // Box→Vec conversion (into_vec, box_assume_init_into_vec_unsafe)
+                // and `slice::to_vec` (a fresh copy of a slice).
                 self.ensure_local_allocation(dest);
                 let dest_ty = self.body.local_decls[dest].ty;
                 let elem_ty = crate::verify::call_summary::vec_elem_ty(self.tcx, dest_ty);
-                let heap_align = elem_ty
-                    .map(|ty| self.align_sym(ty))
-                    .unwrap_or_else(|| Int::from_u64(self.ctx, 1));
-                let max = Int::from_u64(self.ctx, i64::MAX as u64);
-                let (alloc_id, base) = self.allocate_external(max, heap_align, elem_ty);
+                let heap_align = elem_ty.map(|ty| self.align_sym(ty)).unwrap_or_else(|| Int::from_u64(self.ctx, 1));
+                // Use the receiver's slice length as the allocation size when
+                // known (`to_vec`/`into_vec`), else a symbolic upper bound.
+                let size = args
+                    .first()
+                    .and_then(|v| v.provenance.as_ref())
+                    .and_then(|p| self.alloc(p.alloc_id).slice_len.clone())
+                    .unwrap_or_else(|| Int::from_u64(self.ctx, i64::MAX as u64));
+                let (alloc_id, base) = self.allocate_external(size, heap_align, elem_ty);
                 let dest_alloc_id = self.local_alloc_ids.get(&dest).copied();
                 if let Some(ref dest_alloc_id) = dest_alloc_id {
                     self.alloc_mut(*dest_alloc_id).slice_data = Some(alloc_id);
@@ -2981,6 +2993,31 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
                         }
                     }
                     self.set_local(dest, val);
+                }
+            }
+            CallEffect::DropMemory { pointer_arg } => {
+                // `ManuallyDrop::drop(slot)` / `drop_in_place(x)` frees the heap
+                // allocation behind the argument. A reference argument carries the
+                // *stack* provenance of the referent (penetrate to its heap field);
+                // a value argument (`Box`/`Vec`) carries the heap provenance
+                // directly. The first drop marks the allocation dead; a second drop
+                // (already dead) records a double free.
+                if let Some(arg_val) = args.get(*pointer_arg) {
+                    let alloc_id = if matches!(arg_val.ty.kind(), rustc_middle::ty::TyKind::Ref(..))
+                    {
+                        self.find_local_by_address(&arg_val.term)
+                            .and_then(|r| self.owner_ptr_field(r))
+                            .and_then(|v| v.provenance_alloc_id())
+                    } else {
+                        arg_val.provenance_alloc_id()
+                    };
+                    if let Some(alloc_id) = alloc_id {
+                        if self.alloc(alloc_id).dead {
+                            self.double_freed.insert(alloc_id);
+                        } else {
+                            self.alloc_mut(alloc_id).dead = true;
+                        }
+                    }
                 }
             }
             CallEffect::ReturnPowerOfTwo => {

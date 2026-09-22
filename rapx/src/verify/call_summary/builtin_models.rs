@@ -64,6 +64,10 @@ static REGISTRY: &[Entry] = &[
     // `into_vec` / `box_assume_init_into_vec_unsafe`: needed on older
     // toolchains where `vec![…]` literals lower to `into_vec` (not `from_elem`).
     ED!(api_classify::is_vec_from_box, eff_vec_from_box),
+    // `slice::to_vec` allocates a fresh buffer and copies the slice — model it
+    // like `into_vec`/`box_assume_init_into_vec_unsafe` (fresh allocation, len
+    // == cap), so `String::from(&str)`'s internal Vec buffer gets provenance.
+    ED!(api_classify::is_slice_to_vec, eff_vec_from_box),
     ED!(
         api_classify::is_vec_with_capacity,
         eff_new_allocation_from_cap
@@ -130,6 +134,10 @@ static REGISTRY: &[Entry] = &[
         api_classify::is_ownership_reconstruction,
         eff_ownership_recon
     ),
+    // `ManuallyDrop::drop` releases the pointee's heap allocation.
+    ED!(api_classify::is_manually_drop_drop, eff_drop_memory),
+    // `std::mem::drop` frees the argument's heap allocation.
+    ED!(api_classify::is_std_drop, eff_drop_memory),
     // Slice helpers.
     ED!(api_classify::is_split_at, eff_split_at),
     ED!(api_classify::is_from_raw_parts, eff_from_raw_parts),
@@ -374,6 +382,10 @@ fn eff_ownership_recon(_: &EffCtx<'_, '_>) -> Vec<CallEffect> {
         CallEffect::ReturnNonZero,
         CallEffect::OwnsInitMemory { arg: 0 },
     ]
+}
+
+fn eff_drop_memory(_: &EffCtx<'_, '_>) -> Vec<CallEffect> {
+    vec![CallEffect::DropMemory { pointer_arg: 0 }]
 }
 
 fn eff_align_to(_: &EffCtx<'_, '_>) -> Vec<CallEffect> {

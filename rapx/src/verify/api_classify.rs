@@ -52,6 +52,19 @@ pub fn is_ownership_reconstruction(callee: Option<DefId>) -> bool {
     )
 }
 
+/// Whether `callee` is `ManuallyDrop::<T>::drop` — the *manual* drop that frees
+/// the pointee's allocation without the `ManuallyDrop` wrapper's own (no-op)
+/// drop glue.
+pub fn is_manually_drop_drop(callee: Option<DefId>) -> bool {
+    any_of(callee, &[crate::def_id::manually_drop()])
+}
+
+/// Whether `callee` is `std::mem::drop` / `core::mem::drop` — the value drop
+/// that frees the argument's heap allocation.
+pub fn is_std_drop(callee: Option<DefId>) -> bool {
+    any_of(callee, &[crate::def_id::drop()])
+}
+
 // ── Pointer extraction / cast ─────────────────────────────────────
 
 /// Whether `callee` produces a raw pointer (or `NonNull`) alias of its first
@@ -420,6 +433,11 @@ pub fn is_vec_from_box(callee: Option<DefId>) -> bool {
             crate::def_id::box_assume_init_into_vec_unsafe(),
         ],
     )
+}
+/// `slice::to_vec` (`<[T]>::to_vec` via `to_vec_in::ConvertVec::to_vec`) —
+/// allocates a fresh buffer and copies the slice's elements.
+pub fn is_slice_to_vec(callee: Option<DefId>) -> bool {
+    any_of(callee, &[crate::def_id::slice_to_vec()])
 }
 /// `Vec::with_capacity` — matched by `DefId` via
 /// [`crate::def_id::with_capacity_fns`].
