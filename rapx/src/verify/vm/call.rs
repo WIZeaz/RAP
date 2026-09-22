@@ -2877,7 +2877,9 @@ impl<'ctx, 'tcx> VmState<'ctx, 'tcx> {
                 self.ensure_local_allocation(dest);
                 let dest_ty = self.body.local_decls[dest].ty;
                 let elem_ty = crate::verify::call_summary::vec_elem_ty(self.tcx, dest_ty);
-                let heap_align = elem_ty.map(|ty| self.align_sym(ty)).unwrap_or_else(|| Int::from_u64(self.ctx, 1));
+                let heap_align = elem_ty
+                    .map(|ty| self.align_sym(ty))
+                    .unwrap_or_else(|| Int::from_u64(self.ctx, 1));
                 // Use the receiver's slice length as the allocation size when
                 // known (`to_vec`/`into_vec`), else a symbolic upper bound.
                 let size = args

@@ -163,9 +163,8 @@ impl<'tcx> VerifyEngine<'tcx> {
             // and never uses `slot` again).
             let mut seen = std::collections::HashSet::new();
             let unrolled = path.iter().any(|&g| {
-                tree.block_fn_of(g).is_some_and(|(def, local)| {
-                    def == caller && !seen.insert(local)
-                })
+                tree.block_fn_of(g)
+                    .is_some_and(|(def, local)| def == caller && !seen.insert(local))
             });
             if unrolled {
                 continue;
