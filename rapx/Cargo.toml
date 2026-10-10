@@ -63,6 +63,7 @@ toml = "1.1.6"
 
 [dev-dependencies]
 fs4 = "0.13.1"
+insta = "1"
 pathdiff = "0.2.3"
 serde-value = "0.7.0"
 unicode_escape = "0.1.0"
