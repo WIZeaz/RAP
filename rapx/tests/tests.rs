@@ -236,6 +236,9 @@ const CMD_ANALYZE_SSA: &[&str] = &["analyze", "ssa"];
 const CMD_ANALYZE_RANGE: &[&str] = &["analyze", "range"];
 const CMD_ANALYZE_CALLGRAPH: &[&str] = &["analyze", "callgraph"];
 const CMD_ANALYZE_ADG: &[&str] = &["analyze", "adg", "--dump", "api_graph.yml"];
+const CMD_ANALYZE_CONTRACT: &[&str] = &["analyze", "contract"];
+const CMD_ANALYZE_CONTRACT_GLOB: &[&str] = &["analyze", "contract", "--glob", "*via_helper*"];
+const CMD_ANALYZE_CONTRACT_DUMP: &[&str] = &["analyze", "contract", "--dump", "api_contracts.json"];
 const CMD_VERIFY_SCAN: &[&str] = &["verify", "--mode", "scan"];
 
 // ── Verify backend ──────────────────────────────────────────────

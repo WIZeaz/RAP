@@ -34,8 +34,8 @@ extern crate thin_vec;
 
 use crate::{
     analysis::{
-        alias::mfp::MfpAliasAnalyzer, api_dependency, naive_check, scan::ScanAnalysis,
-        testgen::Testgen,
+        alias::mfp::MfpAliasAnalyzer, api_contracts::ApiContractsAnalyzer, api_dependency,
+        naive_check, scan::ScanAnalysis, testgen::Testgen,
     },
     check::{opt::Opt, rcanary::rCanary, safedrop::SafeDrop},
     cli::{
@@ -233,6 +233,10 @@ pub fn start_analyzer(tcx: TyCtxt, callback: &RapCallback) {
                         tcx
                     }
                 );
+            }
+            AnalysisKind::Contract { glob, dump } => {
+                let mut analyzer = ApiContractsAnalyzer::new(tcx, glob.clone(), dump.clone());
+                analyzer.run();
             }
             &AnalysisKind::Dataflow { debug, draw } => {
                 let mut analyzer = DataflowAnalyzer::new(tcx, debug).with_draw(draw);

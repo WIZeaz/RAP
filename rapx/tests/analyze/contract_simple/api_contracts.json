@@ -1,0 +1,53 @@
+{
+  "apis": [
+    {
+      "api": "make_slice",
+      "std_callees": [
+        {
+          "callee": "std::slice::from_raw_parts",
+          "call_paths": [
+            [
+              "make_slice",
+              "std::slice::from_raw_parts"
+            ]
+          ],
+          "contracts": [
+            "NonNull(data)",
+            "ValidPtr(data, T, len)",
+            "ValidPtr(data, T, len)",
+            "Init(data, T, len)",
+            "Alive(data, a)",
+            "Alias(data, ret)",
+            "Align(data, T)",
+            "ValidNum(size_of(T) * len <= 9223372036854775807)"
+          ]
+        }
+      ]
+    },
+    {
+      "api": "make_slice_via_helper",
+      "std_callees": [
+        {
+          "callee": "std::slice::from_raw_parts",
+          "call_paths": [
+            [
+              "make_slice_via_helper",
+              "slice_helper",
+              "std::slice::from_raw_parts"
+            ]
+          ],
+          "contracts": [
+            "NonNull(data)",
+            "ValidPtr(data, T, len)",
+            "ValidPtr(data, T, len)",
+            "Init(data, T, len)",
+            "Alive(data, a)",
+            "Alias(data, ret)",
+            "Align(data, T)",
+            "ValidNum(size_of(T) * len <= 9223372036854775807)"
+          ]
+        }
+      ]
+    }
+  ]
+}

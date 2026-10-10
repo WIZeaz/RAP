@@ -1,4 +1,5 @@
 pub mod alias;
+pub mod api_contracts;
 pub mod api_dependency;
 pub mod callgraph;
 pub mod dataflow;

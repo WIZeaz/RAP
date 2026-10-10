@@ -58,6 +58,20 @@ pub enum AnalysisKind {
     },
     /// generate callgraphs
     Callgraph,
+    /// collect std/core/alloc contracts reachable from each public API via the callgraph
+    Contract {
+        /// glob pattern to filter API function names (e.g. "my_crate::*")
+        #[arg(long)]
+        glob: Option<String>,
+        /// dump the report as JSON.
+        /// default PATH = `./api_contracts.json`.
+        #[arg(
+            long,
+            default_missing_value = "./api_contracts.json",
+            value_name = "PATH"
+        )]
+        dump: Option<PathBuf>,
+    },
     /// generate dataflow graphs
     Dataflow {
         /// print debug information during dataflow analysis

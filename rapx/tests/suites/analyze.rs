@@ -487,3 +487,42 @@ fn scan_static_mut() {
     assert_contain(&output, "Unknown");
     assert_contain(&output, "UNSOUND");
 }
+
+// ===============Contract Analysis Tests==============
+#[test]
+fn contract_simple() {
+    let output = run_with_args("analyze/contract_simple", CMD_ANALYZE_CONTRACT);
+    // Both public APIs must be listed.
+    assert_contain(&output, "API: make_slice:");
+    assert_contain(&output, "API: make_slice_via_helper:");
+    // The std leaf reachable from both APIs must appear with its contracts.
+    assert_contain(&output, "from_raw_parts");
+    assert_contain(&output, "ValidPtr");
+    assert_contain(&output, "NonNull");
+    // The intermediate private function must show up in a recorded call path.
+    assert_contain(&output, "slice_helper");
+}
+
+#[test]
+fn contract_glob_filter() {
+    let output = run_with_args("analyze/contract_simple", CMD_ANALYZE_CONTRACT_GLOB);
+    assert_contain(&output, "make_slice_via_helper");
+    // The non-matching API must be filtered out entirely.
+    assert_not_contain(&output, "API: make_slice:");
+}
+
+#[test]
+fn contract_dump_json() {
+    let output = run_with_args("analyze/contract_simple", CMD_ANALYZE_CONTRACT_DUMP);
+    // With --dump, the contract report goes to the JSON file only,
+    // not to stdout.
+    assert_not_contain(&output, "API Contracts Report");
+    assert_not_contain(&output, "ValidPtr");
+    let json =
+        std::fs::read_to_string(project_path("analyze/contract_simple").join("api_contracts.json"))
+            .expect("read api_contracts.json fail");
+    assert_contain(&json, "make_slice");
+    assert_contain(&json, "from_raw_parts");
+    assert_contain(&json, "ValidPtr");
+    assert_contain(&json, "call_paths");
+}
