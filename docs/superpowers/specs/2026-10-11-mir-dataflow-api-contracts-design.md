@@ -192,7 +192,9 @@ query_contracts(def_id, generic_args):
 - **实现要点**：`analyze_body` 期间读到任何 in-progress 缓存项（即真处于环上）时置
   "在环上"标志，作为是否继续迭代的判据之一；非递归函数一轮结束，零额外开销。
 - **终止性**：单函数内 contract 宇宙有限（投影长度上限 8 保证）+ 集合只增不减 ⇒ 升链
-  必终止。
+  必终止。**收敛判定忽略 provenance**（按 kind+args+flags 比较语义内容）：递归环上
+  provenance 每轮 prepend 一跳会无限增长，若参与 `changed` 全等比较则循环不终止。
+  provenance 是元数据，不属于语义内容。
 - **单态化发散兜底**：`f<T>` 调 `f<Vec<T>>` 这类环上 key 永不重复，环检测命不中。加
   **查询深度上限 32 层**，超限返回空集 + `recursion` 标志。
 - 结果保留 `recursion` 信息性标志（说明经由环上迭代得到，不代表欠近似）。
