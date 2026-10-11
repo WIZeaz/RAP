@@ -113,12 +113,13 @@ impl<'tcx> ContractQuery<'tcx> {
         result
     }
 
-    /// Task 3 replaces this stub with the real dataflow analysis.
+    /// Intraprocedural backward dataflow over `def_id`'s optimized MIR,
+    /// extracting signature-view contracts at IN[START_BLOCK].
     fn analyze_body(
         &self,
-        _def_id: DefId,
-        _generic_args: GenericArgsRef<'tcx>,
+        def_id: DefId,
+        generic_args: GenericArgsRef<'tcx>,
     ) -> ApiContracts<'tcx> {
-        ApiContracts::default()
+        super::dataflow::run_body_dataflow(self, def_id, generic_args)
     }
 }
