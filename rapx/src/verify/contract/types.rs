@@ -100,7 +100,7 @@ impl<'tcx> ContractPlace<'tcx> {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum NumericBinOp {
     Add,
     Sub,
@@ -158,7 +158,7 @@ impl<'tcx> ContractExpr<'tcx> {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum RelOp {
     Eq,
     Ne,

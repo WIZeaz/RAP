@@ -1,0 +1,339 @@
+//! API-signature-view contract types, converted from `verify::contract::Property`.
+//!
+//! Places reuse `mir::Place` with the standard local-numbering convention:
+//! `Local(0)` = return value, `Local(n+1)` = n-th parameter.
+//! Each kind's argument shape is fixed inline in its enum variant.
+
+use rustc_abi::{FieldIdx, VariantIdx};
+use rustc_hir::def_id::DefId;
+use rustc_middle::mir::{Local, Location, Place, PlaceElem};
+use rustc_middle::ty::{Ty, TyCtxt};
+
+use crate::verify::contract::types::{
+    ContractExpr, ContractPlace, ContractProjection, NumericBinOp, PlaceBase, Property,
+    PropertyArg, PropertyKind, RelOp,
+};
+
+/// Numeric/value expression: places, constants, and size/align arithmetic.
+/// Place arguments and numeric exprs are one tree so WP substitution is a
+/// single recursive traversal.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum CNumExpr<'tcx> {
+    Place(Place<'tcx>),
+    Const(u128),
+    SizeOf(Ty<'tcx>),
+    AlignOf(Ty<'tcx>),
+    Len(Box<CNumExpr<'tcx>>),
+    Binary {
+        op: NumericBinOp,
+        lhs: Box<CNumExpr<'tcx>>,
+        rhs: Box<CNumExpr<'tcx>>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct CNumericPredicate<'tcx> {
+    pub lhs: CNumExpr<'tcx>,
+    pub op: RelOp,
+    pub rhs: CNumExpr<'tcx>,
+}
+
+/// The six supported safety-property kinds, argument shapes fixed per variant.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ApiContractKind<'tcx> {
+    NonNull {
+        ptr: CNumExpr<'tcx>,
+    },
+    Allocated {
+        ptr: CNumExpr<'tcx>,
+        ty: Ty<'tcx>,
+        len: CNumExpr<'tcx>,
+    },
+    InBound {
+        ptr: CNumExpr<'tcx>,
+        ty: Ty<'tcx>,
+        len: CNumExpr<'tcx>,
+    },
+    Init {
+        ptr: CNumExpr<'tcx>,
+        ty: Ty<'tcx>,
+        len: CNumExpr<'tcx>,
+    },
+    Align {
+        ptr: CNumExpr<'tcx>,
+        ty: Ty<'tcx>,
+    },
+    /// `ValidNum(size_of(T)*len <= MAX)` => target=None;
+    /// `ValidNum(place, [lo, hi])` => target=Some.
+    ValidNum {
+        target: Option<CNumExpr<'tcx>>,
+        predicates: Vec<CNumericPredicate<'tcx>>,
+    },
+}
+
+impl<'tcx> ApiContractKind<'tcx> {
+    /// Visit every expression in this contract (target + predicates included).
+    pub fn for_each_expr(&self, f: &mut dyn FnMut(&CNumExpr<'tcx>)) {
+        match self {
+            Self::NonNull { ptr } => f(ptr),
+            Self::Allocated { ptr, len, .. }
+            | Self::InBound { ptr, len, .. }
+            | Self::Init { ptr, len, .. } => {
+                f(ptr);
+                f(len);
+            }
+            Self::Align { ptr, .. } => f(ptr),
+            Self::ValidNum { target, predicates } => {
+                if let Some(t) = target {
+                    f(t);
+                }
+                for p in predicates {
+                    f(&p.lhs);
+                    f(&p.rhs);
+                }
+            }
+        }
+    }
+
+    /// Map every expression (fe; None = drop the whole contract) and every
+    /// type (ft) in this contract.
+    pub fn map_exprs_tys(
+        &self,
+        fe: &mut dyn FnMut(&CNumExpr<'tcx>) -> Option<CNumExpr<'tcx>>,
+        ft: &mut dyn FnMut(Ty<'tcx>) -> Ty<'tcx>,
+    ) -> Option<ApiContractKind<'tcx>> {
+        Some(match self {
+            Self::NonNull { ptr } => Self::NonNull { ptr: fe(ptr)? },
+            Self::Allocated { ptr, ty, len } => Self::Allocated {
+                ptr: fe(ptr)?,
+                ty: ft(*ty),
+                len: fe(len)?,
+            },
+            Self::InBound { ptr, ty, len } => Self::InBound {
+                ptr: fe(ptr)?,
+                ty: ft(*ty),
+                len: fe(len)?,
+            },
+            Self::Init { ptr, ty, len } => Self::Init {
+                ptr: fe(ptr)?,
+                ty: ft(*ty),
+                len: fe(len)?,
+            },
+            Self::Align { ptr, ty } => Self::Align {
+                ptr: fe(ptr)?,
+                ty: ft(*ty),
+            },
+            Self::ValidNum { target, predicates } => Self::ValidNum {
+                target: match target {
+                    Some(t) => Some(fe(t)?),
+                    None => None,
+                },
+                predicates: predicates
+                    .iter()
+                    .map(|p| {
+                        Some(CNumericPredicate {
+                            lhs: fe(&p.lhs)?,
+                            op: p.op,
+                            rhs: fe(&p.rhs)?,
+                        })
+                    })
+                    .collect::<Option<Vec<_>>>()?,
+            },
+        })
+    }
+}
+
+/// Display metadata from a compound-property expansion (own copy of
+/// `ContractOrigin` so we can derive Eq/Hash).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct COrigin {
+    pub name: String,
+    pub args: Vec<String>,
+    pub meaning: Option<String>,
+}
+
+/// Where a contract came from: `source` is the leaf (usually std) function;
+/// `path[i] = (caller, callsite)` from the queried root down to `source`'s
+/// direct caller.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Provenance {
+    pub source: DefId,
+    pub path: Vec<(DefId, Location)>,
+}
+
+/// One inferred contract, And-related to all others in an `ApiContracts`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ApiContract<'tcx> {
+    pub kind: ApiContractKind<'tcx>,
+    pub origin: Option<COrigin>,
+    pub provenance: Provenance,
+}
+
+/// Why a result may be incomplete. Propagates up the call chain.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct Incompleteness {
+    pub recursion: bool,
+    pub indirect_call: bool,
+    pub unresolved_local: bool,
+    pub unsupported_assign: bool,
+}
+
+/// Contracts of one API instance: a flat, And-related set plus flags.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct ApiContracts<'tcx> {
+    pub contracts: Vec<ApiContract<'tcx>>,
+    pub flags: Incompleteness,
+}
+
+/// ContractPlace -> mir::Place. None = drop the whole contract silently:
+/// `ForEach` (element quantification) is unsupported by design, and a `Field`
+/// projection without its `Ty` cannot be built in MIR.
+fn convert_place<'tcx>(tcx: TyCtxt<'tcx>, place: &ContractPlace<'tcx>) -> Option<Place<'tcx>> {
+    let local = match place.base {
+        PlaceBase::Arg(n) => Local::from_usize(n + 1),
+        PlaceBase::Return => Local::from_usize(0),
+        PlaceBase::Local(n) => Local::from_usize(n),
+    };
+    let mut elems: Vec<PlaceElem<'tcx>> = Vec::new();
+    for proj in &place.projections {
+        match proj {
+            ContractProjection::Field {
+                index,
+                ty: Some(ty),
+            } => elems.push(PlaceElem::Field(FieldIdx::from_usize(*index), *ty)),
+            ContractProjection::Field { ty: None, .. } => return None,
+            ContractProjection::Downcast { variant_index } => elems.push(PlaceElem::Downcast(
+                None,
+                VariantIdx::from_usize(*variant_index),
+            )),
+            ContractProjection::ForEach => return None,
+        }
+    }
+    Some(Place {
+        local,
+        projection: tcx.mk_place_elems(&elems),
+    })
+}
+
+/// None = unsupported expression variant (ConstParam / IndexAccess / Unary):
+/// the whole contract is silently dropped.
+fn convert_expr<'tcx>(tcx: TyCtxt<'tcx>, expr: &ContractExpr<'tcx>) -> Option<CNumExpr<'tcx>> {
+    Some(match expr {
+        ContractExpr::Place(p) => CNumExpr::Place(convert_place(tcx, p)?),
+        ContractExpr::Const(n) => CNumExpr::Const(*n),
+        ContractExpr::SizeOf(ty) => CNumExpr::SizeOf(*ty),
+        ContractExpr::AlignOf(ty) => CNumExpr::AlignOf(*ty),
+        ContractExpr::Len(inner) => CNumExpr::Len(Box::new(convert_expr(tcx, inner)?)),
+        ContractExpr::Binary { op, lhs, rhs } => CNumExpr::Binary {
+            op: *op,
+            lhs: Box::new(convert_expr(tcx, lhs)?),
+            rhs: Box::new(convert_expr(tcx, rhs)?),
+        },
+        _ => return None,
+    })
+}
+
+fn convert_predicates<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    preds: &[crate::verify::contract::types::NumericPredicate<'tcx>],
+) -> Option<Vec<CNumericPredicate<'tcx>>> {
+    preds
+        .iter()
+        .map(|p| {
+            Some(CNumericPredicate {
+                lhs: convert_expr(tcx, &p.lhs)?,
+                op: p.op,
+                rhs: convert_expr(tcx, &p.rhs)?,
+            })
+        })
+        .collect()
+}
+
+/// Match the atom's args against the fixed shape of its kind.
+/// Shape mismatch (or any unsupported arg) drops the contract silently.
+fn convert_atom<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    atom: &crate::verify::contract::types::AtomProperty<'tcx>,
+    source: DefId,
+) -> Option<ApiContract<'tcx>> {
+    use ApiContractKind as K;
+    use PropertyArg as A;
+    let args = &atom.args;
+    let kind = match atom.kind {
+        PropertyKind::NonNull => match args.as_slice() {
+            [A::Expr(ptr)] => K::NonNull {
+                ptr: convert_expr(tcx, ptr)?,
+            },
+            _ => return None,
+        },
+        PropertyKind::Allocated | PropertyKind::InBound | PropertyKind::Init => {
+            let (ptr, ty, len) = match args.as_slice() {
+                [A::Expr(ptr), A::Ty(ty), A::Expr(len)] => {
+                    (convert_expr(tcx, ptr)?, *ty, convert_expr(tcx, len)?)
+                }
+                _ => return None,
+            };
+            match atom.kind {
+                PropertyKind::Allocated => K::Allocated { ptr, ty, len },
+                PropertyKind::InBound => K::InBound { ptr, ty, len },
+                _ => K::Init { ptr, ty, len },
+            }
+        }
+        PropertyKind::Align => match args.as_slice() {
+            [A::Expr(ptr), A::Ty(ty)] => K::Align {
+                ptr: convert_expr(tcx, ptr)?,
+                ty: *ty,
+            },
+            _ => return None,
+        },
+        PropertyKind::ValidNum => match args.as_slice() {
+            [A::Predicates(ps)] => K::ValidNum {
+                target: None,
+                predicates: convert_predicates(tcx, ps)?,
+            },
+            [A::Expr(target), A::Predicates(ps)] => K::ValidNum {
+                target: Some(convert_expr(tcx, target)?),
+                predicates: convert_predicates(tcx, ps)?,
+            },
+            _ => return None,
+        },
+        _ => return None, // unsupported kind: silently dropped
+    };
+    Some(ApiContract {
+        kind,
+        origin: atom.origin.as_ref().map(|o| COrigin {
+            name: o.name.clone(),
+            args: o.args.clone(),
+            meaning: o.meaning.clone(),
+        }),
+        provenance: Provenance {
+            source,
+            path: Vec::new(),
+        },
+    })
+}
+
+/// Convert one `Property` into zero or more `ApiContract`s.
+/// `And` flattens; `Or`, unsupported kinds/shapes, and `for_each` properties
+/// are silently dropped.
+pub(crate) fn contracts_from_property<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    prop: &Property<'tcx>,
+    source: DefId,
+) -> Vec<ApiContract<'tcx>> {
+    let mut out = Vec::new();
+    match prop {
+        Property::And(and) => {
+            for conjunct in &and.conjuncts {
+                out.extend(contracts_from_property(tcx, conjunct, source));
+            }
+        }
+        Property::Or(_) => {}
+        Property::Atom(atom) => {
+            if atom.for_each.is_none() {
+                out.extend(convert_atom(tcx, atom, source));
+            }
+        }
+    }
+    out
+}
