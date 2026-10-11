@@ -525,4 +525,12 @@ fn contract_dump_json() {
     assert_contain(&json, "from_raw_parts");
     assert_contain(&json, "ValidPtr");
     assert_contain(&json, "call_paths");
+    // Compound-expanded properties (e.g. ValidPtr expands to NonNull + Or(...))
+    // must be deduplicated by their compound origin: exactly one rendered
+    // `ValidPtr(data, T, len)` per API record (two APIs reach from_raw_parts).
+    let count = json.matches("ValidPtr(data, T, len)").count();
+    assert_eq!(
+        count, 2,
+        "expected one ValidPtr per API record, got {count}:\n{json}"
+    );
 }

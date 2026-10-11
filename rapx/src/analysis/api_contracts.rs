@@ -6,8 +6,11 @@
 //! with one witnessing call path, and attach its `requires` contracts from the
 //! bundled JSON database (see [`crate::verify::contract::json`]).
 //!
-//! Results are printed as a text report via `rap_info!`, or dumped as JSON
-//! when `--dump` is given (the two outputs are mutually exclusive).
+//! Results are stored in typed form ([`ApiContractsReport`], holding `DefId`s
+//! and [`Property`] values) for downstream consumers; rendering to text
+//! (`rap_info!`) or JSON (`--dump`) happens only at output time, where
+//! compound-expanded properties are deduplicated by their origin like the
+//! verify report does.
 
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::DefId;
@@ -23,28 +26,32 @@ use crate::analysis::api_dependency::is_def_id_public;
 use crate::analysis::callgraph::default::{CallGraph, CallGraphAnalyzer};
 use crate::analysis::callgraph::visitor::CallGraphVisitor;
 use crate::helpers::mir_utils::is_std_crate_def_id;
+use crate::verify::contract::Property;
 use crate::verify::contract::json::query_json_contracts;
+use crate::verify::display::dedup_compound_props;
 
 /// One reachable std/core/alloc callee: its contracts plus every recorded
 /// call path (first-discovered path per callee during DFS).
-#[derive(Debug, Clone, Serialize)]
-pub struct StdCalleeRecord {
-    pub callee: String,
-    pub call_paths: Vec<Vec<String>>,
-    pub contracts: Vec<String>,
+#[derive(Debug)]
+pub(crate) struct StdCalleeRecord<'tcx> {
+    pub callee: DefId,
+    pub call_paths: Vec<Vec<DefId>>,
+    /// Raw contract properties. Compound-expanded members sharing one origin
+    /// are kept as-is; deduplication is a display concern handled at output.
+    pub contracts: Vec<Property<'tcx>>,
 }
 
 /// Contracts collected for a single public API.
-#[derive(Debug, Clone, Serialize)]
-pub struct ApiRecord {
-    pub api: String,
-    pub std_callees: Vec<StdCalleeRecord>,
+#[derive(Debug)]
+pub(crate) struct ApiRecord<'tcx> {
+    pub api: DefId,
+    pub std_callees: Vec<StdCalleeRecord<'tcx>>,
 }
 
 /// The full analysis result.
-#[derive(Debug, Clone, Serialize)]
-pub struct ApiContractsReport {
-    pub apis: Vec<ApiRecord>,
+#[derive(Debug)]
+pub(crate) struct ApiContractsReport<'tcx> {
+    pub apis: Vec<ApiRecord<'tcx>>,
 }
 
 pub struct ApiContractsAnalyzer<'tcx> {
@@ -52,7 +59,7 @@ pub struct ApiContractsAnalyzer<'tcx> {
     glob: Option<Pattern>,
     dump: Option<PathBuf>,
     graph: CallGraph<'tcx>,
-    report: ApiContractsReport,
+    report: ApiContractsReport<'tcx>,
 }
 
 impl<'tcx> Analysis for ApiContractsAnalyzer<'tcx> {
@@ -84,15 +91,29 @@ impl<'tcx> ApiContractsAnalyzer<'tcx> {
         }
     }
 
+    /// The collected report in typed form, for downstream analyses.
+    // NOTE: no in-crate consumer yet; this is the intended downstream surface
+    // (e.g. fuzzing-oriented analyses) that needs typed `Property` data.
+    #[allow(dead_code)]
+    pub(crate) fn report(&self) -> &ApiContractsReport<'tcx> {
+        &self.report
+    }
+
+    /// Consume the analyzer and return the collected report.
+    #[allow(dead_code)]
+    pub(crate) fn into_report(self) -> ApiContractsReport<'tcx> {
+        self.report
+    }
+
     /// Collect contracts for every public API matching the glob filter.
     fn collect(&mut self) {
-        for (api_name, api_def_id) in self.public_apis() {
+        for api_def_id in self.public_apis() {
             let std_callees = self.collect_std_callees(api_def_id);
             if std_callees.is_empty() {
                 continue;
             }
             self.report.apis.push(ApiRecord {
-                api: api_name,
+                api: api_def_id,
                 std_callees,
             });
         }
@@ -100,7 +121,7 @@ impl<'tcx> ApiContractsAnalyzer<'tcx> {
 
     /// Public functions of the current crate, sorted by path name for
     /// deterministic output.
-    fn public_apis(&self) -> Vec<(String, DefId)> {
+    fn public_apis(&self) -> Vec<DefId> {
         let mut apis = Vec::new();
         for local_def_id in self.tcx.mir_keys(()) {
             let def_id = local_def_id.to_def_id();
@@ -110,22 +131,21 @@ impl<'tcx> ApiContractsAnalyzer<'tcx> {
             if !is_def_id_public(def_id, self.tcx) {
                 continue;
             }
-            let name = self.tcx.def_path_str(def_id);
             if let Some(pattern) = &self.glob {
-                if !pattern.matches(&name) {
+                if !pattern.matches(&self.tcx.def_path_str(def_id)) {
                     continue;
                 }
             }
-            apis.push((name, def_id));
+            apis.push(def_id);
         }
-        apis.sort_by(|a, b| a.0.cmp(&b.0));
+        apis.sort_by_key(|id| self.tcx.def_path_str(*id));
         apis
     }
 
     /// Iterative DFS from `root` over the call graph, expanding the graph
     /// on demand. Returns one record per reachable std callee, sorted by
     /// callee name.
-    fn collect_std_callees(&mut self, root: DefId) -> Vec<StdCalleeRecord> {
+    fn collect_std_callees(&mut self, root: DefId) -> Vec<StdCalleeRecord<'tcx>> {
         // callee DefId -> witnessing call paths (root ..= callee)
         let mut found: HashMap<DefId, Vec<Vec<DefId>>> = HashMap::new();
         let mut visited: HashSet<DefId> = HashSet::new();
@@ -153,11 +173,15 @@ impl<'tcx> ApiContractsAnalyzer<'tcx> {
             }
         }
 
-        let mut records: Vec<StdCalleeRecord> = found
+        let mut records: Vec<StdCalleeRecord<'tcx>> = found
             .into_iter()
-            .map(|(def_id, paths)| self.build_record(def_id, paths))
+            .map(|(def_id, paths)| StdCalleeRecord {
+                callee: def_id,
+                call_paths: paths,
+                contracts: query_json_contracts(self.tcx, def_id),
+            })
             .collect();
-        records.sort_by(|a, b| a.callee.cmp(&b.callee));
+        records.sort_by_key(|r| self.tcx.def_path_str(r.callee));
         records
     }
 
@@ -175,40 +199,44 @@ impl<'tcx> ApiContractsAnalyzer<'tcx> {
         visitor.visit();
     }
 
-    fn build_record(&self, def_id: DefId, paths: Vec<Vec<DefId>>) -> StdCalleeRecord {
-        let callee = self.tcx.def_path_str(def_id);
-        let contracts = query_json_contracts(self.tcx, def_id)
+    /// Render a callee's contracts for display: collapse compound-expanded
+    /// properties sharing one origin, then render each as text.
+    fn render_contracts(&self, record: &StdCalleeRecord<'tcx>) -> Vec<String> {
+        dedup_compound_props(record.contracts.iter())
             .iter()
-            .map(|prop| prop.display_for_report(self.tcx, None, Some(def_id)))
-            .collect();
-        let call_paths = paths
-            .iter()
-            .map(|path| path.iter().map(|id| self.tcx.def_path_str(*id)).collect())
-            .collect();
-        StdCalleeRecord {
-            callee,
-            call_paths,
-            contracts,
-        }
+            .map(|prop| prop.display_for_report(self.tcx, None, Some(record.callee)))
+            .collect()
+    }
+
+    fn fn_name(&self, def_id: DefId) -> String {
+        self.tcx.def_path_str(def_id)
+    }
+
+    fn render_call_path(&self, path: &[DefId]) -> String {
+        path.iter()
+            .map(|id| self.fn_name(*id))
+            .collect::<Vec<_>>()
+            .join(" -> ")
     }
 
     fn emit_text(&self) {
         let mut out = String::from("API Contracts Report:\n");
         for api in &self.report.apis {
-            out.push_str(&format!("API: {}:\n", api.api));
+            out.push_str(&format!("API: {}:\n", self.fn_name(api.api)));
             for record in &api.std_callees {
-                out.push_str(&format!("  callee: {}\n", record.callee));
-                if record.contracts.is_empty() {
+                out.push_str(&format!("  callee: {}\n", self.fn_name(record.callee)));
+                let contracts = self.render_contracts(record);
+                if contracts.is_empty() {
                     out.push_str("    contracts: (none)\n");
                 } else {
                     out.push_str("    contracts:\n");
-                    for contract in &record.contracts {
+                    for contract in contracts {
                         out.push_str(&format!("      - {contract}\n"));
                     }
                 }
                 out.push_str("    call paths:\n");
                 for path in &record.call_paths {
-                    out.push_str(&format!("      - {}\n", path.join(" -> ")));
+                    out.push_str(&format!("      - {}\n", self.render_call_path(path)));
                 }
             }
         }
@@ -219,10 +247,58 @@ impl<'tcx> ApiContractsAnalyzer<'tcx> {
         let Some(path) = &self.dump else {
             return;
         };
-        let json = serde_json::to_string_pretty(&self.report)
+        let json = serde_json::to_string_pretty(&self.to_json_report())
             .expect("failed to serialize API contracts report");
         std::fs::write(path, &json)
             .unwrap_or_else(|err| panic!("failed to write {}: {err}", path.display()));
         rap_info!("API contracts report dumped to {}", path.display());
     }
+
+    /// Build the serializable mirror of the report (string-rendered).
+    fn to_json_report(&self) -> JsonReport {
+        JsonReport {
+            apis: self
+                .report
+                .apis
+                .iter()
+                .map(|api| JsonApiRecord {
+                    api: self.fn_name(api.api),
+                    std_callees: api
+                        .std_callees
+                        .iter()
+                        .map(|record| JsonStdCalleeRecord {
+                            callee: self.fn_name(record.callee),
+                            call_paths: record
+                                .call_paths
+                                .iter()
+                                .map(|path| {
+                                    path.iter().map(|id| self.fn_name(*id)).collect::<Vec<_>>()
+                                })
+                                .collect(),
+                            contracts: self.render_contracts(record),
+                        })
+                        .collect(),
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Serializable mirror of [`ApiContractsReport`] for `--dump`.
+#[derive(Serialize)]
+struct JsonReport {
+    apis: Vec<JsonApiRecord>,
+}
+
+#[derive(Serialize)]
+struct JsonApiRecord {
+    api: String,
+    std_callees: Vec<JsonStdCalleeRecord>,
+}
+
+#[derive(Serialize)]
+struct JsonStdCalleeRecord {
+    callee: String,
+    call_paths: Vec<Vec<String>>,
+    contracts: Vec<String>,
 }

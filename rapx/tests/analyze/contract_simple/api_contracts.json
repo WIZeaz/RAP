@@ -14,7 +14,6 @@
           "contracts": [
             "NonNull(data)",
             "ValidPtr(data, T, len)",
-            "ValidPtr(data, T, len)",
             "Init(data, T, len)",
             "Alive(data, a)",
             "Alias(data, ret)",
@@ -38,7 +37,6 @@
           ],
           "contracts": [
             "NonNull(data)",
-            "ValidPtr(data, T, len)",
             "ValidPtr(data, T, len)",
             "Init(data, T, len)",
             "Alive(data, a)",
