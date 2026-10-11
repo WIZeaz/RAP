@@ -1,5 +1,9 @@
 //! Memoized interprocedural contract query with Kleene-iteration recursion
 //! handling (spec §"过程间查询、递归与终止性").
+//!
+//! Note: on recursive cycles `provenance.path` grows by one prepend per Kleene
+//! iteration, so the loop's convergence check compares only semantic content
+//! (kind+args+flags), ignoring provenance (see [`semantically_same`]).
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -94,7 +98,7 @@ impl<'tcx> ContractQuery<'tcx> {
             let new = Rc::new(self.analyze_body(def_id, generic_args));
             let hit = self.hit_in_progress.get();
             self.hit_in_progress.set(outer_hit);
-            let changed = **self.cache.borrow().get(&key).unwrap() != *new;
+            let changed = !semantically_same(self.cache.borrow().get(&key).unwrap(), &new);
             // Propagate the recursion informational flag.
             let new = if hit {
                 let mut n = (*new).clone();
@@ -122,4 +126,20 @@ impl<'tcx> ContractQuery<'tcx> {
     ) -> ApiContracts<'tcx> {
         super::dataflow::run_body_dataflow(self, def_id, generic_args)
     }
+}
+
+/// Semantic convergence check for the Kleene loop: compares kind+args as an
+/// unordered set plus flags, IGNORING provenance (provenance grows by one
+/// prepend per iteration on recursive cycles and must not prevent
+/// termination).
+fn semantically_same<'tcx>(a: &ApiContracts<'tcx>, b: &ApiContracts<'tcx>) -> bool {
+    if a.flags != b.flags {
+        return false;
+    }
+    // ApiContractKind derives PartialEq; sort via Debug string for determinism.
+    let mut ka: Vec<_> = a.contracts.iter().map(|c| c.kind.clone()).collect();
+    let mut kb: Vec<_> = b.contracts.iter().map(|c| c.kind.clone()).collect();
+    ka.sort_by(|x, y| format!("{x:?}").cmp(&format!("{y:?}")));
+    kb.sort_by(|x, y| format!("{x:?}").cmp(&format!("{y:?}")));
+    ka == kb
 }
