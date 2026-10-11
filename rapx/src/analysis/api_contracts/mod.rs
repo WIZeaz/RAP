@@ -3,6 +3,8 @@
 
 #[allow(dead_code)]
 pub mod contract;
+#[allow(dead_code)]
+pub mod query;
 
 // TODO(task-4): replaced by the real analyzer. lib.rs calls
 // `ApiContractsAnalyzer::new(tcx, glob, dump)` and `.run()`.
