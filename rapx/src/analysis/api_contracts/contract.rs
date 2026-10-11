@@ -337,3 +337,95 @@ pub(crate) fn contracts_from_property<'tcx>(
     }
     out
 }
+
+fn render_place(place: &Place<'_>, param_names: &[String]) -> String {
+    let idx = place.local.as_usize();
+    let mut s = if idx == 0 {
+        "ret".to_string()
+    } else {
+        param_names
+            .get(idx - 1)
+            .cloned()
+            .unwrap_or_else(|| format!("arg{}", idx - 1))
+    };
+    for elem in place.projection.iter() {
+        match elem {
+            PlaceElem::Field(i, _) => s.push_str(&format!(".{}", i.as_usize())),
+            PlaceElem::Deref => s = format!("*({s})"),
+            PlaceElem::Downcast(_, v) => s.push_str(&format!(" as variant#{}", v.as_usize())),
+            _ => s.push_str(".?"),
+        }
+    }
+    s
+}
+
+pub(crate) fn render_expr(expr: &CNumExpr<'_>, param_names: &[String]) -> String {
+    match expr {
+        CNumExpr::Place(p) => render_place(p, param_names),
+        CNumExpr::Const(n) => n.to_string(),
+        CNumExpr::SizeOf(t) => format!("size_of({t})"),
+        CNumExpr::AlignOf(t) => format!("align_of({t})"),
+        CNumExpr::Len(inner) => format!("len({})", render_expr(inner, param_names)),
+        CNumExpr::Binary { op, lhs, rhs } => format!(
+            "{} {:?} {}",
+            render_expr(lhs, param_names),
+            op,
+            render_expr(rhs, param_names)
+        ),
+    }
+}
+
+/// `Kind(arg0, arg1, ...)`; ValidNum renders its predicates.
+pub(crate) fn render_contract(c: &ApiContract<'_>, param_names: &[String]) -> String {
+    use ApiContractKind as K;
+    match &c.kind {
+        K::NonNull { ptr } => format!("NonNull({})", render_expr(ptr, param_names)),
+        K::Allocated { ptr, ty, len } => format!(
+            "Allocated({}, {}, {})",
+            render_expr(ptr, param_names),
+            ty,
+            render_expr(len, param_names)
+        ),
+        K::InBound { ptr, ty, len } => format!(
+            "InBound({}, {}, {})",
+            render_expr(ptr, param_names),
+            ty,
+            render_expr(len, param_names)
+        ),
+        K::Init { ptr, ty, len } => format!(
+            "Init({}, {}, {})",
+            render_expr(ptr, param_names),
+            ty,
+            render_expr(len, param_names)
+        ),
+        K::Align { ptr, ty } => format!("Align({}, {})", render_expr(ptr, param_names), ty),
+        K::ValidNum { target, predicates } => {
+            let preds = predicates
+                .iter()
+                .map(|p| {
+                    format!(
+                        "{} {:?} {}",
+                        render_expr(&p.lhs, param_names),
+                        p.op,
+                        render_expr(&p.rhs, param_names)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" && ");
+            match target {
+                Some(t) => format!("ValidNum({}, {})", render_expr(t, param_names), preds),
+                None => format!("ValidNum({preds})"),
+            }
+        }
+    }
+}
+
+pub(crate) fn render_provenance(tcx: TyCtxt<'_>, prov: &Provenance) -> String {
+    let mut parts: Vec<String> = prov
+        .path
+        .iter()
+        .map(|(caller, loc)| format!("{}@bb{}", tcx.def_path_str(*caller), loc.block.as_usize()))
+        .collect();
+    parts.push(tcx.def_path_str(prov.source));
+    parts.join(" -> ")
+}

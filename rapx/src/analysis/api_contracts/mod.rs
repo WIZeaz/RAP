@@ -1,23 +1,171 @@
 //! API contract inference via interprocedural backward dataflow on MIR.
 //! See docs/superpowers/specs/2026-10-11-mir-dataflow-api-contracts-design.md.
 
-#[allow(dead_code)]
 pub mod contract;
-#[allow(dead_code)]
 pub mod dataflow;
-#[allow(dead_code)]
 pub mod query;
 
-// TODO(task-4): replaced by the real analyzer. lib.rs calls
-// `ApiContractsAnalyzer::new(tcx, glob, dump)` and `.run()`.
-pub struct ApiContractsAnalyzer;
-impl ApiContractsAnalyzer {
-    pub fn new(
-        _tcx: rustc_middle::ty::TyCtxt<'_>,
-        _glob: Option<String>,
-        _dump: Option<std::path::PathBuf>,
-    ) -> Self {
-        Self
+use std::path::PathBuf;
+use std::rc::Rc;
+
+use glob::Pattern;
+use rustc_hir::def::DefKind;
+use rustc_hir::def_id::DefId;
+use rustc_middle::ty::TyCtxt;
+use serde::Serialize;
+
+use crate::analysis::Analysis;
+use crate::analysis::api_dependency::is_def_id_public;
+
+use contract::{ApiContracts, render_contract, render_provenance};
+use query::ContractQuery;
+
+pub struct ApiContractsAnalyzer<'tcx> {
+    tcx: TyCtxt<'tcx>,
+    glob: Option<Pattern>,
+    dump: Option<PathBuf>,
+    query: ContractQuery<'tcx>,
+    report: Vec<(DefId, Rc<ApiContracts<'tcx>>)>,
+}
+
+impl<'tcx> Analysis for ApiContractsAnalyzer<'tcx> {
+    fn run(&mut self) {
+        for api in self.public_apis() {
+            let args = rustc_middle::ty::GenericArgs::identity_for_item(self.tcx, api);
+            let contracts = self.query.query_contracts(api, args);
+            if contracts.contracts.is_empty() {
+                continue;
+            }
+            self.report.push((api, contracts));
+        }
+        if self.dump.is_none() {
+            self.emit_text();
+        }
+        self.emit_json();
     }
-    pub fn run(&mut self) {}
+}
+
+impl<'tcx> ApiContractsAnalyzer<'tcx> {
+    pub fn new(tcx: TyCtxt<'tcx>, glob: Option<String>, dump: Option<PathBuf>) -> Self {
+        let glob = glob.map(|pattern| {
+            Pattern::new(&pattern)
+                .unwrap_or_else(|err| panic!("invalid glob pattern `{pattern}`: {err}"))
+        });
+        Self {
+            tcx,
+            glob,
+            dump,
+            query: ContractQuery::new(tcx),
+            report: Vec::new(),
+        }
+    }
+
+    fn public_apis(&self) -> Vec<DefId> {
+        let mut apis = Vec::new();
+        for local_def_id in self.tcx.mir_keys(()) {
+            let def_id = local_def_id.to_def_id();
+            if !matches!(self.tcx.def_kind(def_id), DefKind::Fn | DefKind::AssocFn) {
+                continue;
+            }
+            if !is_def_id_public(def_id, self.tcx) {
+                continue;
+            }
+            if let Some(pattern) = &self.glob {
+                if !pattern.matches(&self.tcx.def_path_str(def_id)) {
+                    continue;
+                }
+            }
+            apis.push(def_id);
+        }
+        apis.sort_by_key(|id| self.tcx.def_path_str(*id));
+        apis
+    }
+
+    fn param_names(&self, api: DefId) -> Vec<String> {
+        crate::helpers::name::parse_signature(self.tcx, api).0
+    }
+
+    /// Dedup contracts sharing one compound origin (render the origin once).
+    fn render_api_contracts(
+        &self,
+        api: DefId,
+        contracts: &ApiContracts<'tcx>,
+    ) -> Vec<(String, String)> {
+        let names = self.param_names(api);
+        let mut seen_origins = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for c in &contracts.contracts {
+            let text = if let Some(origin) = &c.origin {
+                if !seen_origins.insert(origin.name.clone()) {
+                    continue;
+                }
+                format!("{}({})", origin.name, origin.args.join(", "))
+            } else {
+                render_contract(c, &names)
+            };
+            out.push((text, render_provenance(self.tcx, &c.provenance)));
+        }
+        out
+    }
+
+    fn emit_text(&self) {
+        let mut out = String::from("API Contracts Report:\n");
+        for (api, contracts) in &self.report {
+            out.push_str(&format!("API: {}:\n", self.tcx.def_path_str(*api)));
+            let flags = contracts.flags;
+            if flags != Default::default() {
+                out.push_str(&format!("  incomplete: {flags:?}\n"));
+            }
+            for (text, prov) in self.render_api_contracts(*api, contracts) {
+                out.push_str(&format!("  contract: {text}\n"));
+                out.push_str(&format!("    from: {prov}\n"));
+            }
+        }
+        rap_info!("{out}");
+    }
+
+    fn emit_json(&self) {
+        let Some(path) = &self.dump else {
+            return;
+        };
+        let report = JsonReport {
+            apis: self
+                .report
+                .iter()
+                .map(|(api, contracts)| JsonApi {
+                    api: self.tcx.def_path_str(*api),
+                    contracts: self
+                        .render_api_contracts(*api, contracts)
+                        .into_iter()
+                        .map(|(contract, provenance)| JsonContract {
+                            contract,
+                            provenance,
+                        })
+                        .collect(),
+                })
+                .collect(),
+        };
+        let json = serde_json::to_string_pretty(&report)
+            .expect("failed to serialize API contracts report");
+        std::fs::write(path, &json)
+            .unwrap_or_else(|err| panic!("failed to write {}: {err}", path.display()));
+        rap_info!("API contracts report dumped to {}", path.display());
+    }
+}
+
+#[derive(Serialize)]
+struct JsonReport {
+    apis: Vec<JsonApi>,
+}
+
+#[derive(Serialize)]
+struct JsonApi {
+    api: String,
+    contracts: Vec<JsonContract>,
+}
+
+#[derive(Serialize)]
+struct JsonContract {
+    contract: String,
+    provenance: String,
 }
