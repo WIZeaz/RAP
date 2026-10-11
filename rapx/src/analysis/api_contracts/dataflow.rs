@@ -343,11 +343,16 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
         let operands: Vec<Option<CNumExpr<'tcx>>> =
             args.iter().map(|a| operand_to_cexpr(&a.node)).collect();
         for c in &callee_contracts.contracts {
-            // Instantiate types (incl. Tys embedded in place projections)
-            // with this caller's generic args.
+            // Instantiate types (incl. Tys embedded in place projections) with
+            // the call-site (callee) args: callee contracts may carry the
+            // callee's own generic params (e.g. from JSON leaf annotations),
+            // and `callee_args` is their replacement source already expressed
+            // in this caller's context.
             let Some(instantiated) = c
                 .kind
-                .map_exprs_tys(&mut |e| Some(self.inst_expr(e)), &mut |t| self.inst_ty(t))
+                .map_exprs_tys(&mut |e| Some(self.inst_expr(callee_args, e)), &mut |t| {
+                    self.inst_ty(callee_args, t)
+                })
             else {
                 continue; // inst_expr never fails today
             };
@@ -370,30 +375,30 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
         }
     }
 
-    fn inst_ty(&self, t: ty::Ty<'tcx>) -> ty::Ty<'tcx> {
+    fn inst_ty(&self, args: GenericArgsRef<'tcx>, t: ty::Ty<'tcx>) -> ty::Ty<'tcx> {
         self.tcx.instantiate_and_normalize_erasing_regions(
-            self.generic_args,
+            args,
             self.typing_env,
             EarlyBinder::bind(self.tcx, t),
         )
     }
 
-    fn inst_expr(&self, e: &CNumExpr<'tcx>) -> CNumExpr<'tcx> {
+    fn inst_expr(&self, args: GenericArgsRef<'tcx>, e: &CNumExpr<'tcx>) -> CNumExpr<'tcx> {
         match e {
             CNumExpr::Place(p) => {
                 CNumExpr::Place(self.tcx.instantiate_and_normalize_erasing_regions(
-                    self.generic_args,
+                    args,
                     self.typing_env,
                     EarlyBinder::bind(self.tcx, *p),
                 ))
             }
-            CNumExpr::SizeOf(t) => CNumExpr::SizeOf(self.inst_ty(*t)),
-            CNumExpr::AlignOf(t) => CNumExpr::AlignOf(self.inst_ty(*t)),
-            CNumExpr::Len(inner) => CNumExpr::Len(Box::new(self.inst_expr(inner))),
+            CNumExpr::SizeOf(t) => CNumExpr::SizeOf(self.inst_ty(args, *t)),
+            CNumExpr::AlignOf(t) => CNumExpr::AlignOf(self.inst_ty(args, *t)),
+            CNumExpr::Len(inner) => CNumExpr::Len(Box::new(self.inst_expr(args, inner))),
             CNumExpr::Binary { op, lhs, rhs } => CNumExpr::Binary {
                 op: *op,
-                lhs: Box::new(self.inst_expr(lhs)),
-                rhs: Box::new(self.inst_expr(rhs)),
+                lhs: Box::new(self.inst_expr(args, lhs)),
+                rhs: Box::new(self.inst_expr(args, rhs)),
             },
             CNumExpr::Const(n) => CNumExpr::Const(*n),
         }

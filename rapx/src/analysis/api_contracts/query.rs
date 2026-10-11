@@ -129,17 +129,22 @@ impl<'tcx> ContractQuery<'tcx> {
 }
 
 /// Semantic convergence check for the Kleene loop: compares kind+args as an
-/// unordered set plus flags, IGNORING provenance (provenance grows by one
-/// prepend per iteration on recursive cycles and must not prevent
-/// termination).
+/// unordered SET plus flags, IGNORING provenance. Provenance grows by one
+/// prepend per iteration on recursive cycles (and the domain set dedups on the
+/// full contract incl. provenance, so one kind may appear with many provenance
+/// variants); neither must prevent termination — hence the dedup below.
 fn semantically_same<'tcx>(a: &ApiContracts<'tcx>, b: &ApiContracts<'tcx>) -> bool {
     if a.flags != b.flags {
         return false;
     }
     // ApiContractKind derives PartialEq; sort via Debug string for determinism.
+    // Equal kinds have equal Debug strings, so duplicates are adjacent after
+    // sorting and `dedup` yields set semantics.
     let mut ka: Vec<_> = a.contracts.iter().map(|c| c.kind.clone()).collect();
     let mut kb: Vec<_> = b.contracts.iter().map(|c| c.kind.clone()).collect();
     ka.sort_by(|x, y| format!("{x:?}").cmp(&format!("{y:?}")));
     kb.sort_by(|x, y| format!("{x:?}").cmp(&format!("{y:?}")));
+    ka.dedup();
+    kb.dedup();
     ka == kb
 }
