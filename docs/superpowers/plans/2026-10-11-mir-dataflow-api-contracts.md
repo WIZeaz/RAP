@@ -4,7 +4,7 @@
 
 **Goal:** 将 `rapx/src/analysis/api_contracts.rs` 从 callgraph DFS 重构为 MIR backward 数据流分析，产出以 API 参数表达、带 provenance 的 contracts。
 
-**Architecture:** `query_contracts(def_id, generic_args)` memoized 查询为核心；std 函数走 JSON 标注（无标注则深入 MIR）；函数体内用 `rustc_mir_dataflow` backward 分析（Call terminator 实例化并集 + Assign 的 WP 代入）；递归用从 ∅ 出发的 Kleene 迭代逼近。place 直接复用 `mir::Place<'tcx>`（Local 编号约定：`Local(0)`=返回值，`Local(n+1)`=第 n 个参数）。
+**Architecture:** `query_contracts(def_id, generic_args)` memoized 查询为核心；std 函数走 JSON 标注（无标注则深入 MIR）；函数体内用 `rustc_mir_dataflow` backward 分析（Call terminator 实例化并集 + Assign 的 WP 代入）；递归用从 ∅ 出发的 Kleene 迭代逼近。place 直接复用 `mir::Place<'tcx>`（Local 编号约定：`Local(0)`=返回值，`Local(n+1)`=第 n 个参数）。每种 contract kind 的参数形状内联在 enum variant 中。
 
 **Tech Stack:** Rust + rustc internal API（rustc_middle::mir / rustc_mir_dataflow），nightly 1.100.0-nightly (215a8af4b 2026-09-15)。
 
@@ -16,9 +16,10 @@
 - 新代码按当前工具链写（`rapx_ge_100` 形态：`Analysis` 方法为 `&self`，`apply_primary_terminator_effect` 返回 `()`）。若编译器报签名不匹配，仿照 `rapx/src/analysis/alias/mfp/intraproc.rs` 的 cfg 双实现模式。
 - `ApiContract` 等类型不复用 `crate::verify::contract::Property`；但叶子枚举 `NumericBinOp` / `RelOp` 可以复用（`crate::verify::contract::types`）。
 - **place 一律用 `rustc_middle::mir::Place<'tcx>`**，Local 编号约定：`Local(0)`=返回值，`Local(n+1)`=第 n 个参数。投影只接受 Deref/Field/Downcast（白名单过滤）。
+- **contract 的参数形状内联在 `ApiContractKind` 的 enum variant 里**（不用 `Vec<CArg>`）；所有对 expr 的遍历/代入/实例化都经过 `ApiContractKind::for_each_expr` / `map_exprs_tys` 两个统一入口。
 - 每个 task 结束跑 `cargo fmt` 并 commit（commit message 末尾带 `Co-Authored-By: Claude Code <noreply@anthropic.com>`）。
-- 测试命令：`cd /home/wizeaz/RAP/rapx && cargo test --test tests contract`（substring 过滤，命中 `suites::analyze::contract_*` 测试）。
-- 只支持 6 种 contract kind：NonNull / Allocated / InBound / Init / Align / ValidNum；其余静默丢弃。ForEach（`iter()`）contract 静默丢弃。
+- 测试命令：`cd /home/wizeaz/RAP/rapx && cargo test --test tests contract`（substring 过滤）。
+- 只支持 6 种 contract kind：NonNull / Allocated / InBound / Init / Align / ValidNum；其余静默丢弃。ForEach（`iter()`）contract 静默丢弃。转换时 arity 形状不符静默丢弃。
 - `rapx/src/analysis/api_contracts/` 为目录模块，替换旧单文件；`rapx/src/analysis/mod.rs` 中的 `mod api_contracts;` 声明不变。
 
 ## 背景知识（执行者需要知道的）
@@ -29,6 +30,7 @@
 - `PropertyArg = Ty(Ty) | Expr(ContractExpr) | Predicates(Vec<NumericPredicate>) | Ident(String)`。
 - `ContractExpr = Place(ContractPlace) | Const(u128) | ConstParam{..} | SizeOf(Ty) | AlignOf(Ty) | Len(Box) | IndexAccess{..} | Binary{..} | Unary{..}`。
 - `ContractPlace { base: PlaceBase, projections: Vec<ContractProjection> }`；`PlaceBase = Return | Arg(usize) | Local(usize)`；`ContractProjection = Field{index, ty: Option<Ty>} | Downcast{variant_index} | ForEach`。
+- JSON 条目的实际形状（assets/std-api-requires.json）：`NonNull(ptr)`；`Allocated(ptr, T, len)`；`InBound(ptr, T, len)`；`Init(ptr, T, len)`；`Align(ptr, T)`；`ValidNum` 有两种形态：`["size_of(T) * len <= isize::MAX"]`（单个谓词字符串）和 `["self.iter()", "[0, 127]"]`（目标 + 区间；该条是 ForEach，会被丢弃）。
 - `mir::Place<'tcx> { local: Local, projection: &'tcx List<PlaceElem<'tcx>> }`，实现 `Copy + Eq + Hash + TypeFoldable`；构建投影列表用 `tcx.mk_place_elems(iter)`。
 - `is_std_crate_def_id(tcx, def_id)`（`rapx/src/helpers/mir_utils.rs`）判断 core/std/alloc。
 - `crate::compat::FxHashMap`（`pub use rustc_hash::FxHashMap`）；`FxHashSet` 同样从 `rustc_hash` 来。
@@ -51,13 +53,14 @@
 - Produces（后续 task 依赖这些名字，签名必须一致）:
   - `CNumExpr<'tcx> { Place(Place<'tcx>), Const(u128), SizeOf(Ty<'tcx>), AlignOf(Ty<'tcx>), Len(Box<CNumExpr<'tcx>>), Binary{op: NumericBinOp, lhs: Box<CNumExpr<'tcx>>, rhs: Box<CNumExpr<'tcx>>} }`
   - `CNumericPredicate<'tcx> { lhs: CNumExpr<'tcx>, op: RelOp, rhs: CNumExpr<'tcx> }`
-  - `CArg<'tcx> { Ty(Ty<'tcx>), Expr(CNumExpr<'tcx>), Predicates(Vec<CNumericPredicate<'tcx>>), Ident(String) }`
+  - `ApiContractKind<'tcx> { NonNull{ptr}, Allocated{ptr,ty,len}, InBound{ptr,ty,len}, Init{ptr,ty,len}, Align{ptr,ty}, ValidNum{target: Option<CNumExpr>, predicates: Vec<CNumericPredicate>} }`
   - `COrigin { name: String, args: Vec<String>, meaning: Option<String> }`
-  - `ApiContractKind { NonNull, Allocated, InBound, Init, Align, ValidNum }`
   - `Provenance { source: DefId, path: Vec<(DefId, Location)> }`
-  - `ApiContract<'tcx> { kind: ApiContractKind, args: Vec<CArg<'tcx>>, origin: Option<COrigin>, provenance: Provenance }`
+  - `ApiContract<'tcx> { kind: ApiContractKind<'tcx>, origin: Option<COrigin>, provenance: Provenance }`
   - `Incompleteness { recursion: bool, indirect_call: bool, unresolved_local: bool, unsupported_assign: bool }`
   - `ApiContracts<'tcx> { contracts: Vec<ApiContract<'tcx>>, flags: Incompleteness }`
+  - `ApiContractKind::for_each_expr(&self, f: &mut dyn FnMut(&CNumExpr<'tcx>))`
+  - `ApiContractKind::map_exprs_tys(&self, fe: &mut dyn FnMut(&CNumExpr<'tcx>) -> Option<CNumExpr<'tcx>>, ft: &mut dyn FnMut(Ty<'tcx>) -> Ty<'tcx>) -> Option<ApiContractKind<'tcx>>`（`fe` 返回 None = 丢弃整个 contract）
   - `pub fn contracts_from_property<'tcx>(tcx: TyCtxt<'tcx>, prop: &Property<'tcx>, source: DefId) -> Vec<ApiContract<'tcx>>`
 
 - [ ] **Step 1: 删除旧文件，建立模块骨架**
@@ -93,13 +96,14 @@ impl ApiContractsAnalyzer {
 
 （Task 4 删除此桩。）
 
-- [ ] **Step 2: 写 `contract.rs` 完整类型定义**
+- [ ] **Step 2: 写 `contract.rs` 类型定义 + `for_each_expr` / `map_exprs_tys`**
 
 ```rust
 //! API-signature-view contract types, converted from `verify::contract::Property`.
 //!
 //! Places reuse `mir::Place` with the standard local-numbering convention:
 //! `Local(0)` = return value, `Local(n+1)` = n-th parameter.
+//! Each kind's argument shape is fixed inline in its enum variant.
 
 use rustc_hir::def_id::DefId;
 use rustc_middle::mir::{Location, Place};
@@ -131,13 +135,109 @@ pub struct CNumericPredicate<'tcx> {
     pub rhs: CNumExpr<'tcx>,
 }
 
-/// One argument of a contract predicate (mirrors `PropertyArg`).
+/// The six supported safety-property kinds, argument shapes fixed per variant.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum CArg<'tcx> {
-    Ty(Ty<'tcx>),
-    Expr(CNumExpr<'tcx>),
-    Predicates(Vec<CNumericPredicate<'tcx>>),
-    Ident(String),
+pub enum ApiContractKind<'tcx> {
+    NonNull {
+        ptr: CNumExpr<'tcx>,
+    },
+    Allocated {
+        ptr: CNumExpr<'tcx>,
+        ty: Ty<'tcx>,
+        len: CNumExpr<'tcx>,
+    },
+    InBound {
+        ptr: CNumExpr<'tcx>,
+        ty: Ty<'tcx>,
+        len: CNumExpr<'tcx>,
+    },
+    Init {
+        ptr: CNumExpr<'tcx>,
+        ty: Ty<'tcx>,
+        len: CNumExpr<'tcx>,
+    },
+    Align {
+        ptr: CNumExpr<'tcx>,
+        ty: Ty<'tcx>,
+    },
+    /// `ValidNum(size_of(T)*len <= MAX)` => target=None;
+    /// `ValidNum(place, [lo, hi])` => target=Some.
+    ValidNum {
+        target: Option<CNumExpr<'tcx>>,
+        predicates: Vec<CNumericPredicate<'tcx>>,
+    },
+}
+
+impl<'tcx> ApiContractKind<'tcx> {
+    /// Visit every expression in this contract (target + predicates included).
+    pub fn for_each_expr(&self, f: &mut dyn FnMut(&CNumExpr<'tcx>)) {
+        match self {
+            Self::NonNull { ptr } => f(ptr),
+            Self::Allocated { ptr, len, .. }
+            | Self::InBound { ptr, len, .. }
+            | Self::Init { ptr, len, .. } => {
+                f(ptr);
+                f(len);
+            }
+            Self::Align { ptr, .. } => f(ptr),
+            Self::ValidNum { target, predicates } => {
+                if let Some(t) = target {
+                    f(t);
+                }
+                for p in predicates {
+                    f(&p.lhs);
+                    f(&p.rhs);
+                }
+            }
+        }
+    }
+
+    /// Map every expression (fe; None = drop the whole contract) and every
+    /// type (ft) in this contract.
+    pub fn map_exprs_tys(
+        &self,
+        fe: &mut dyn FnMut(&CNumExpr<'tcx>) -> Option<CNumExpr<'tcx>>,
+        ft: &mut dyn FnMut(Ty<'tcx>) -> Ty<'tcx>,
+    ) -> Option<ApiContractKind<'tcx>> {
+        Some(match self {
+            Self::NonNull { ptr } => Self::NonNull { ptr: fe(ptr)? },
+            Self::Allocated { ptr, ty, len } => Self::Allocated {
+                ptr: fe(ptr)?,
+                ty: ft(*ty),
+                len: fe(len)?,
+            },
+            Self::InBound { ptr, ty, len } => Self::InBound {
+                ptr: fe(ptr)?,
+                ty: ft(*ty),
+                len: fe(len)?,
+            },
+            Self::Init { ptr, ty, len } => Self::Init {
+                ptr: fe(ptr)?,
+                ty: ft(*ty),
+                len: fe(len)?,
+            },
+            Self::Align { ptr, ty } => Self::Align {
+                ptr: fe(ptr)?,
+                ty: ft(*ty),
+            },
+            Self::ValidNum { target, predicates } => Self::ValidNum {
+                target: match target {
+                    Some(t) => Some(fe(t)?),
+                    None => None,
+                },
+                predicates: predicates
+                    .iter()
+                    .map(|p| {
+                        Some(CNumericPredicate {
+                            lhs: fe(&p.lhs)?,
+                            op: p.op,
+                            rhs: fe(&p.rhs)?,
+                        })
+                    })
+                    .collect::<Option<Vec<_>>>()?,
+            },
+        })
+    }
 }
 
 /// Display metadata from a compound-property expansion (own copy of
@@ -147,17 +247,6 @@ pub struct COrigin {
     pub name: String,
     pub args: Vec<String>,
     pub meaning: Option<String>,
-}
-
-/// The six supported safety-property kinds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum ApiContractKind {
-    NonNull,
-    Allocated,
-    InBound,
-    Init,
-    Align,
-    ValidNum,
 }
 
 /// Where a contract came from: `source` is the leaf (usually std) function;
@@ -172,8 +261,7 @@ pub struct Provenance {
 /// One inferred contract, And-related to all others in an `ApiContracts`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ApiContract<'tcx> {
-    pub kind: ApiContractKind,
-    pub args: Vec<CArg<'tcx>>,
+    pub kind: ApiContractKind<'tcx>,
     pub origin: Option<COrigin>,
     pub provenance: Provenance,
 }
@@ -197,7 +285,7 @@ pub struct ApiContracts<'tcx> {
 
 注意：`Property`/`PropertyKind` 等是 `pub(crate)`，本模块同 crate 可直接用；若 `types` 子模块不公开，从 `crate::verify::contract` 的 re-export 导入（参照旧 `api_contracts.rs` 的 `use crate::verify::contract::Property;`）。
 
-- [ ] **Step 3: 写 `contracts_from_property` 转换**
+- [ ] **Step 3: 写 `contracts_from_property` 转换（含 arity 校验）**
 
 追加到 `contract.rs`：
 
@@ -241,56 +329,104 @@ fn convert_place(tcx: TyCtxt<'tcx>, place: &ContractPlace<'tcx>) -> Option<Place
 
 /// None = unsupported expression variant (ConstParam / IndexAccess / Unary):
 /// the whole contract is silently dropped.
-fn convert_expr(expr: &ContractExpr<'tcx>, tcx: TyCtxt<'tcx>) -> Option<CNumExpr<'tcx>> {
+fn convert_expr(tcx: TyCtxt<'tcx>, expr: &ContractExpr<'tcx>) -> Option<CNumExpr<'tcx>> {
     Some(match expr {
         ContractExpr::Place(p) => CNumExpr::Place(convert_place(tcx, p)?),
         ContractExpr::Const(n) => CNumExpr::Const(*n),
         ContractExpr::SizeOf(ty) => CNumExpr::SizeOf(*ty),
         ContractExpr::AlignOf(ty) => CNumExpr::AlignOf(*ty),
-        ContractExpr::Len(inner) => CNumExpr::Len(Box::new(convert_expr(inner, tcx)?)),
+        ContractExpr::Len(inner) => CNumExpr::Len(Box::new(convert_expr(tcx, inner)?)),
         ContractExpr::Binary { op, lhs, rhs } => CNumExpr::Binary {
             op: *op,
-            lhs: Box::new(convert_expr(lhs, tcx)?),
-            rhs: Box::new(convert_expr(rhs, tcx)?),
+            lhs: Box::new(convert_expr(tcx, lhs)?),
+            rhs: Box::new(convert_expr(tcx, rhs)?),
         },
         _ => return None,
     })
 }
 
-fn convert_arg(arg: &PropertyArg<'tcx>, tcx: TyCtxt<'tcx>) -> Option<CArg<'tcx>> {
-    Some(match arg {
-        PropertyArg::Ty(ty) => CArg::Ty(*ty),
-        PropertyArg::Expr(e) => CArg::Expr(convert_expr(e, tcx)?),
-        PropertyArg::Predicates(preds) => CArg::Predicates(
-            preds
-                .iter()
-                .map(|p| {
-                    Some(CNumericPredicate {
-                        lhs: convert_expr(&p.lhs, tcx)?,
-                        op: p.op,
-                        rhs: convert_expr(&p.rhs, tcx)?,
-                    })
-                })
-                .collect::<Option<Vec<_>>>()?,
-        ),
-        PropertyArg::Ident(s) => CArg::Ident(s.clone()),
-    })
+fn convert_predicates(
+    tcx: TyCtxt<'tcx>,
+    preds: &[crate::verify::contract::types::NumericPredicate<'tcx>],
+) -> Option<Vec<CNumericPredicate<'tcx>>> {
+    preds
+        .iter()
+        .map(|p| {
+            Some(CNumericPredicate {
+                lhs: convert_expr(tcx, &p.lhs)?,
+                op: p.op,
+                rhs: convert_expr(tcx, &p.rhs)?,
+            })
+        })
+        .collect()
 }
 
-fn convert_kind(kind: PropertyKind) -> Option<ApiContractKind> {
-    Some(match kind {
-        PropertyKind::NonNull => ApiContractKind::NonNull,
-        PropertyKind::Allocated => ApiContractKind::Allocated,
-        PropertyKind::InBound => ApiContractKind::InBound,
-        PropertyKind::Init => ApiContractKind::Init,
-        PropertyKind::Align => ApiContractKind::Align,
-        PropertyKind::ValidNum => ApiContractKind::ValidNum,
-        _ => return None,
+/// Match the atom's args against the fixed shape of its kind.
+/// Shape mismatch (or any unsupported arg) drops the contract silently.
+fn convert_atom(
+    tcx: TyCtxt<'tcx>,
+    atom: &crate::verify::contract::types::AtomProperty<'tcx>,
+    source: DefId,
+) -> Option<ApiContract<'tcx>> {
+    use ApiContractKind as K;
+    use PropertyArg as A;
+    let args = &atom.args;
+    let kind = match atom.kind {
+        PropertyKind::NonNull => match args.as_slice() {
+            [A::Expr(ptr)] => K::NonNull {
+                ptr: convert_expr(tcx, ptr)?,
+            },
+            _ => return None,
+        },
+        PropertyKind::Allocated | PropertyKind::InBound | PropertyKind::Init => {
+            let (ptr, ty, len) = match args.as_slice() {
+                [A::Expr(ptr), A::Ty(ty), A::Expr(len)] => {
+                    (convert_expr(tcx, ptr)?, *ty, convert_expr(tcx, len)?)
+                }
+                _ => return None,
+            };
+            match atom.kind {
+                PropertyKind::Allocated => K::Allocated { ptr, ty, len },
+                PropertyKind::InBound => K::InBound { ptr, ty, len },
+                _ => K::Init { ptr, ty, len },
+            }
+        }
+        PropertyKind::Align => match args.as_slice() {
+            [A::Expr(ptr), A::Ty(ty)] => K::Align {
+                ptr: convert_expr(tcx, ptr)?,
+                ty: *ty,
+            },
+            _ => return None,
+        },
+        PropertyKind::ValidNum => match args.as_slice() {
+            [A::Predicates(ps)] => K::ValidNum {
+                target: None,
+                predicates: convert_predicates(tcx, ps)?,
+            },
+            [A::Expr(target), A::Predicates(ps)] => K::ValidNum {
+                target: Some(convert_expr(tcx, target)?),
+                predicates: convert_predicates(tcx, ps)?,
+            },
+            _ => return None,
+        },
+        _ => return None, // unsupported kind: silently dropped
+    };
+    Some(ApiContract {
+        kind,
+        origin: atom.origin.as_ref().map(|o| COrigin {
+            name: o.name.clone(),
+            args: o.args.clone(),
+            meaning: o.meaning.clone(),
+        }),
+        provenance: Provenance {
+            source,
+            path: Vec::new(),
+        },
     })
 }
 
 /// Convert one `Property` into zero or more `ApiContract`s.
-/// `And` flattens; `Or`, unsupported kinds/args, and `for_each` properties
+/// `And` flattens; `Or`, unsupported kinds/shapes, and `for_each` properties
 /// are silently dropped.
 pub fn contracts_from_property<'tcx>(
     tcx: TyCtxt<'tcx>,
@@ -306,33 +442,9 @@ pub fn contracts_from_property<'tcx>(
         }
         Property::Or(_) => {}
         Property::Atom(atom) => {
-            if atom.for_each.is_some() {
-                return out; // element-quantified: dropped by design
+            if atom.for_each.is_none() {
+                out.extend(convert_atom(tcx, atom, source));
             }
-            let Some(kind) = convert_kind(atom.kind) else {
-                return out;
-            };
-            let Some(args) = atom
-                .args
-                .iter()
-                .map(|a| convert_arg(a, tcx))
-                .collect::<Option<Vec<_>>>()
-            else {
-                return out;
-            };
-            out.push(ApiContract {
-                kind,
-                args,
-                origin: atom.origin.as_ref().map(|o| COrigin {
-                    name: o.name.clone(),
-                    args: o.args.clone(),
-                    meaning: o.meaning.clone(),
-                }),
-                provenance: Provenance {
-                    source,
-                    path: Vec::new(),
-                },
-            });
         }
     }
     out
@@ -342,7 +454,7 @@ pub fn contracts_from_property<'tcx>(
 - [ ] **Step 4: 编译检查**
 
 Run: `cd /home/wizeaz/RAP/rapx && cargo check 2>&1 | tail -20`
-Expected: 编译通过（contract.rs 暂未被使用，在 `pub mod contract;` 上加 `#[allow(dead_code)]` 或给模块属性）。常见修补点：`tcx.mk_place_elems` 的精确签名（接受 `impl IntoIterator<Item = PlaceElem>`）；`PlaceElem::Downcast` 的第一个字段类型（`Option<Symbol>`）。
+Expected: 编译通过（在 `pub mod contract;` 上加 `#[allow(dead_code)]`）。常见修补点：`tcx.mk_place_elems` 的精确签名；`PlaceElem::Downcast` 的第一个字段类型（`Option<Symbol>`）；`AtomProperty`/`NumericPredicate` 的可见性路径。
 
 - [ ] **Step 5: Commit**
 
@@ -526,15 +638,14 @@ Co-Authored-By: Claude Code <noreply@anthropic.com>"
 - Modify: `rapx/src/analysis/api_contracts/query.rs`（`analyze_body` 桩 → 真实实现）
 
 **Interfaces:**
-- Consumes: Task 1 类型；Task 2 的 `ContractQuery`（字段 `tcx` 公开）。
+- Consumes: Task 1 类型（`ApiContractKind::map_exprs_tys` / `for_each_expr` 是唯一的遍历入口）；Task 2 的 `ContractQuery`。
 - Produces:
   - `pub struct ContractDomain<'tcx> { pub set: FxHashSet<ApiContract<'tcx>>, pub flags: Incompleteness }`（`Clone + Debug + Default + PartialEq`，实现 `JoinSemiLattice`）
   - `pub struct ContractDataflow<'a, 'tcx>`（实现 `Analysis<'tcx>`，backward）
   - `pub fn run_body_dataflow(query: &ContractQuery<'tcx>, def_id: DefId, generic_args: GenericArgsRef<'tcx>) -> ApiContracts<'tcx>` —— 跑引擎 + 提取 IN[START_BLOCK] + 存活规则过滤
   - `const MAX_PROJ_LEN: usize = 8;`
-  - `pub fn visit_contract_places<'tcx>(c: &ApiContract<'tcx>, f: &mut dyn FnMut(&Place<'tcx>))`
 
-- [ ] **Step 1: 写 domain 与 place 遍历/映射工具（`dataflow.rs` 上半）**
+- [ ] **Step 1: 写 domain 与 operand 转换（`dataflow.rs` 上半）**
 
 ```rust
 //! Intraprocedural backward dataflow (spec §"过程内数据流分析").
@@ -548,9 +659,7 @@ use rustc_middle::mir::{
 use rustc_middle::ty::{self, EarlyBinder, GenericArgsRef, TyCtxt, TypingEnv};
 use rustc_mir_dataflow::{Analysis, Direction, JoinSemiLattice};
 
-use super::contract::{
-    ApiContract, ApiContracts, CArg, CNumExpr, CNumericPredicate, Incompleteness,
-};
+use super::contract::{ApiContract, ApiContracts, CNumExpr, Incompleteness};
 use super::query::ContractQuery;
 
 /// Cap on projection-chain length after substitution: bounds the contract
@@ -602,45 +711,34 @@ fn operand_to_cexpr(op: &Operand<'tcx>) -> Option<CNumExpr<'tcx>> {
         _ => None,
     }
 }
-
-pub fn visit_expr_places<'tcx>(e: &CNumExpr<'tcx>, f: &mut dyn FnMut(&Place<'tcx>)) {
-    match e {
-        CNumExpr::Place(p) => f(p),
-        CNumExpr::Const(_) | CNumExpr::SizeOf(_) | CNumExpr::AlignOf(_) => {}
-        CNumExpr::Len(inner) => visit_expr_places(inner, f),
-        CNumExpr::Binary { lhs, rhs, .. } => {
-            visit_expr_places(lhs, f);
-            visit_expr_places(rhs, f);
-        }
-    }
-}
-
-pub fn visit_contract_places<'tcx>(c: &ApiContract<'tcx>, f: &mut dyn FnMut(&Place<'tcx>)) {
-    for arg in &c.args {
-        match arg {
-            CArg::Expr(e) => visit_expr_places(e, f),
-            CArg::Predicates(preds) => {
-                for p in preds {
-                    visit_expr_places(&p.lhs, f);
-                    visit_expr_places(&p.rhs, f);
-                }
-            }
-            _ => {}
-        }
-    }
-}
 ```
 
-- [ ] **Step 2: 写 expr 级的 base 替换工具（`dataflow.rs` 中段）**
+- [ ] **Step 2: 写代入原语（`dataflow.rs` 中段）**
 
-代入的统一原语：**把 local 为 `target` 的 place 替换为 replacement**（replacement 本身是 place 时投影前拼接，是常量时仅当原 place 无投影才可替换）。
+代入 = 把 local 为 `target` 的 place 替换为 replacement（place → 投影前拼接；常量 → 仅当原 place 无投影）。通过 `map_exprs_tys` 应用到整个 contract：
 
 ```rust
-/// Replace every place whose local is `target` inside an expr tree.
-/// `replacement` is what the target local stands for (a place or a const).
-/// None = replacement impossible (const under projections / chain too long):
-/// the whole contract is dropped.
-fn subst_expr<'tcx>(
+/// Substitute every place with local == `target` inside one contract.
+/// None = substitution impossible (const under projections / chain too
+/// long): the caller drops the contract.
+fn subst_contract_local<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    c: &ApiContract<'tcx>,
+    target: Local,
+    replacement: &CNumExpr<'tcx>,
+) -> Option<ApiContract<'tcx>> {
+    let kind = c.kind.map_exprs_tys(
+        &mut |expr| subst_expr_local(tcx, expr, target, replacement),
+        &mut |ty| ty,
+    )?;
+    Some(ApiContract {
+        kind,
+        origin: c.origin.clone(),
+        provenance: c.provenance.clone(),
+    })
+}
+
+fn subst_expr_local<'tcx>(
     tcx: TyCtxt<'tcx>,
     expr: &CNumExpr<'tcx>,
     target: Local,
@@ -656,9 +754,8 @@ fn subst_expr<'tcx>(
                     if src.projection.len() + p.projection.len() > MAX_PROJ_LEN {
                         return None;
                     }
-                    let projection = tcx.mk_place_elems(
-                        src.projection.iter().chain(p.projection.iter()),
-                    );
+                    let projection =
+                        tcx.mk_place_elems(src.projection.iter().chain(p.projection.iter()));
                     CNumExpr::Place(Place {
                         local: src.local,
                         projection,
@@ -676,106 +773,88 @@ fn subst_expr<'tcx>(
         CNumExpr::Const(n) => CNumExpr::Const(*n),
         CNumExpr::SizeOf(t) => CNumExpr::SizeOf(*t),
         CNumExpr::AlignOf(t) => CNumExpr::AlignOf(*t),
-        CNumExpr::Len(inner) => CNumExpr::Len(Box::new(subst_expr(tcx, inner, target, replacement)?)),
+        CNumExpr::Len(inner) => {
+            CNumExpr::Len(Box::new(subst_expr_local(tcx, inner, target, replacement)?))
+        }
         CNumExpr::Binary { op, lhs, rhs } => CNumExpr::Binary {
             op: *op,
-            lhs: Box::new(subst_expr(tcx, lhs, target, replacement)?),
-            rhs: Box::new(subst_expr(tcx, rhs, target, replacement)?),
+            lhs: Box::new(subst_expr_local(tcx, lhs, target, replacement)?),
+            rhs: Box::new(subst_expr_local(tcx, rhs, target, replacement)?),
         },
     })
 }
 
-fn subst_arg<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    arg: &CArg<'tcx>,
-    target: Local,
-    replacement: &CNumExpr<'tcx>,
-) -> Option<CArg<'tcx>> {
-    Some(match arg {
-        CArg::Ty(t) => CArg::Ty(*t),
-        CArg::Expr(e) => CArg::Expr(subst_expr(tcx, e, target, replacement)?),
-        CArg::Predicates(preds) => CArg::Predicates(
-            preds
-                .iter()
-                .map(|p| {
-                    Some(CNumericPredicate {
-                        lhs: subst_expr(tcx, &p.lhs, target, replacement)?,
-                        op: p.op,
-                        rhs: subst_expr(tcx, &p.rhs, target, replacement)?,
-                    })
-                })
-                .collect::<Option<Vec<_>>>()?,
-        ),
-        CArg::Ident(s) => CArg::Ident(s.clone()),
-    })
-}
-
-/// Like `subst_arg`, but applies a per-local replacement table in ONE pass
-/// (simultaneous substitution — replacing arg0 before arg1 must not let the
-/// freshly written caller local be re-matched as arg1).
-fn subst_contract_multi<'tcx>(
+/// Replace callee parameter slots with call-site operands in ONE pass
+/// (simultaneous substitution — sequential per-arg passes would re-match
+/// freshly written caller locals). `operands[i]` is the replacement for
+/// `Local(i+1)`; None operand = unsupported actual: drop the contract.
+/// `Local(0)` (callee return value) in a precondition: drop the contract.
+fn instantiate_args<'tcx>(
     tcx: TyCtxt<'tcx>,
     c: &ApiContract<'tcx>,
-    table: &dyn Fn(Local) -> Option<Option<CNumExpr<'tcx>>>,
-    //            local -> Some(replacement) | None(drop contract); outer None = no rule
+    operands: &[Option<CNumExpr<'tcx>>],
 ) -> Option<ApiContract<'tcx>> {
-    fn map_expr<'tcx>(
-        tcx: TyCtxt<'tcx>,
-        e: &CNumExpr<'tcx>,
-        table: &dyn Fn(Local) -> Option<Option<CNumExpr<'tcx>>>,
-    ) -> Option<CNumExpr<'tcx>> {
-        match e {
-            CNumExpr::Place(p) => match table(p.local) {
-                Some(Some(repl)) => subst_expr(tcx, &CNumExpr::Place(*p), p.local, &repl),
-                Some(None) => None, // rule says: drop the whole contract
-                None => Some(CNumExpr::Place(*p)),
-            },
-            _ => {
-                // recurse without rewriting this node
-                Some(match e {
-                    CNumExpr::Const(n) => CNumExpr::Const(*n),
-                    CNumExpr::SizeOf(t) => CNumExpr::SizeOf(*t),
-                    CNumExpr::AlignOf(t) => CNumExpr::AlignOf(*t),
-                    CNumExpr::Len(inner) => CNumExpr::Len(Box::new(map_expr(tcx, inner, table)?)),
-                    CNumExpr::Binary { op, lhs, rhs } => CNumExpr::Binary {
-                        op: *op,
-                        lhs: Box::new(map_expr(tcx, lhs, table)?),
-                        rhs: Box::new(map_expr(tcx, rhs, table)?),
-                    },
-                    CNumExpr::Place(_) => unreachable!(),
-                })
-            }
-        }
-    }
-    let map_arg = |a: &CArg<'tcx>| -> Option<CArg<'tcx>> {
-        Some(match a {
-            CArg::Ty(t) => CArg::Ty(*t),
-            CArg::Expr(e) => CArg::Expr(map_expr(tcx, e, table)?),
-            CArg::Predicates(preds) => CArg::Predicates(
-                preds
-                    .iter()
-                    .map(|p| {
-                        Some(CNumericPredicate {
-                            lhs: map_expr(tcx, &p.lhs, table)?,
-                            op: p.op,
-                            rhs: map_expr(tcx, &p.rhs, table)?,
-                        })
-                    })
-                    .collect::<Option<Vec<_>>>()?,
-            ),
-            CArg::Ident(s) => CArg::Ident(s.clone()),
-        })
-    };
+    let kind = c.kind.map_exprs_tys(
+        &mut |expr| instantiate_expr_args(tcx, expr, operands),
+        &mut |ty| ty,
+    )?;
     Some(ApiContract {
-        kind: c.kind,
-        args: c.args.iter().map(map_arg).collect::<Option<Vec<_>>>()?,
+        kind,
         origin: c.origin.clone(),
         provenance: c.provenance.clone(),
     })
 }
-```
 
-注意：`subst_expr` 在 table 命中时要求 `target == p.local`，恒真，只是复用其实现。
+fn instantiate_expr_args<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    expr: &CNumExpr<'tcx>,
+    operands: &[Option<CNumExpr<'tcx>>],
+) -> Option<CNumExpr<'tcx>> {
+    Some(match expr {
+        CNumExpr::Place(p) => {
+            let i = p.local.as_usize();
+            if i == 0 {
+                return None; // callee return value
+            }
+            if i <= operands.len() {
+                match &operands[i - 1] {
+                    None => return None,
+                    Some(CNumExpr::Const(n)) => {
+                        if !p.projection.is_empty() {
+                            return None;
+                        }
+                        CNumExpr::Const(*n)
+                    }
+                    Some(CNumExpr::Place(src)) => {
+                        if src.projection.len() + p.projection.len() > MAX_PROJ_LEN {
+                            return None;
+                        }
+                        let projection = tcx
+                            .mk_place_elems(src.projection.iter().chain(p.projection.iter()));
+                        CNumExpr::Place(Place {
+                            local: src.local,
+                            projection,
+                        })
+                    }
+                    _ => unreachable!("operands are only Place/Const"),
+                }
+            } else {
+                // Not a parameter slot (already a caller local): untouched.
+                CNumExpr::Place(*p)
+            }
+        }
+        CNumExpr::Const(n) => CNumExpr::Const(*n),
+        CNumExpr::SizeOf(t) => CNumExpr::SizeOf(*t),
+        CNumExpr::AlignOf(t) => CNumExpr::AlignOf(*t),
+        CNumExpr::Len(inner) => CNumExpr::Len(Box::new(instantiate_expr_args(tcx, inner, operands)?)),
+        CNumExpr::Binary { op, lhs, rhs } => CNumExpr::Binary {
+            op: *op,
+            lhs: Box::new(instantiate_expr_args(tcx, lhs, operands)?),
+            rhs: Box::new(instantiate_expr_args(tcx, rhs, operands)?),
+        },
+    })
+}
+```
 
 - [ ] **Step 3: 写 `ContractDataflow` 的 `Analysis` 实现（`dataflow.rs` 下半）**
 
@@ -828,7 +907,7 @@ impl<'tcx> Analysis<'tcx> for ContractDataflow<'_, 'tcx> {
 }
 ```
 
-statement effect（WP 代入）：
+statement effect（WP 代入）与 terminator effect（Call 实例化）：
 
 ```rust
 impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
@@ -857,9 +936,7 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
                 let tcx = self.tcx;
                 let mut new_set = FxHashSet::default();
                 for c in state.set.drain() {
-                    match subst_contract_multi(tcx, &c, &|local| {
-                        (local == dst_local).then_some(Some(target_expr.clone()))
-                    }) {
+                    match subst_contract_local(tcx, &c, dst_local, &target_expr) {
                         Some(nc) => {
                             new_set.insert(nc);
                         }
@@ -873,7 +950,8 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
                 let before = state.set.len();
                 state.set.retain(|c| {
                     let mut mentions = false;
-                    visit_contract_places(c, &mut |p| mentions |= p.local == dst_local);
+                    c.kind
+                        .for_each_expr(&mut |e| mentions |= expr_mentions_local(e, dst_local));
                     !mentions
                 });
                 if state.set.len() != before {
@@ -882,11 +960,7 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
             }
         }
     }
-```
 
-terminator effect（Call 实例化；**单遍同时替换**）：
-
-```rust
     fn terminator_effect(
         &self,
         state: &mut ContractDomain<'tcx>,
@@ -918,82 +992,24 @@ terminator effect（Call 实例化；**单遍同时替换**）：
         state.flags.unresolved_local |= callee_contracts.flags.unresolved_local;
         state.flags.unsupported_assign |= callee_contracts.flags.unsupported_assign;
 
-        // Instantiation table for the callee's types (embedded Tys, incl.
-        // those inside place projections, fold via TypeFoldable).
-        let inst = |c: &ApiContract<'tcx>| -> ApiContract<'tcx> {
-            // ApiContract isn't TypeFoldable; instantiate field-wise.
-            let inst_ty = |t: ty::Ty<'tcx>| {
-                self.tcx.instantiate_and_normalize_erasing_regions(
-                    self.generic_args,
-                    self.typing_env,
-                    EarlyBinder::bind(t),
-                )
-            };
-            let inst_place = |p: Place<'tcx>| {
-                self.tcx.instantiate_and_normalize_erasing_regions(
-                    self.generic_args,
-                    self.typing_env,
-                    EarlyBinder::bind(p),
-                )
-            };
-            let inst_expr = |e: &CNumExpr<'tcx>| -> CNumExpr<'tcx> {
-                match e {
-                    CNumExpr::Place(p) => CNumExpr::Place(inst_place(*p)),
-                    CNumExpr::SizeOf(t) => CNumExpr::SizeOf(inst_ty(*t)),
-                    CNumExpr::AlignOf(t) => CNumExpr::AlignOf(inst_ty(*t)),
-                    other => other.clone(),
-                }
-            };
-            ApiContract {
-                kind: c.kind,
-                args: c
-                    .args
-                    .iter()
-                    .map(|a| match a {
-                        CArg::Ty(t) => CArg::Ty(inst_ty(*t)),
-                        CArg::Expr(e) => CArg::Expr(inst_expr(e)),
-                        CArg::Predicates(ps) => CArg::Predicates(
-                            ps.iter()
-                                .map(|p| CNumericPredicate {
-                                    lhs: inst_expr(&p.lhs),
-                                    op: p.op,
-                                    rhs: inst_expr(&p.rhs),
-                                })
-                                .collect(),
-                        ),
-                        CArg::Ident(s) => CArg::Ident(s.clone()),
-                    })
-                    .collect(),
-                origin: c.origin.clone(),
-                provenance: c.provenance.clone(),
-            }
-        };
-
-        // Simultaneous arg substitution table (see Global Constraints).
         let operands: Vec<Option<CNumExpr<'tcx>>> =
             args.iter().map(|a| operand_to_cexpr(&a.node)).collect();
-        let arg_table = |local: Local| -> Option<Option<CNumExpr<'tcx>>> {
-            let i = local.as_usize();
-            if i == 0 {
-                // Contract on the callee's return value is not a caller
-                // precondition: drop it.
-                return Some(None);
-            }
-            if i <= operands.len() {
-                match &operands[i - 1] {
-                    Some(expr) => Some(Some(expr.clone())),
-                    None => Some(None), // unsupported operand: drop contract
-                }
-            } else {
-                None // not a parameter slot: leave untouched
-            }
-        };
-
         for c in &callee_contracts.contracts {
-            let instantiated = inst(c);
-            let Some(mut substituted) =
-                subst_contract_multi(self.tcx, &instantiated, &arg_table)
-            else {
+            // Instantiate types (incl. Tys embedded in place projections)
+            // with this caller's generic args.
+            let Some(instantiated) = c.kind.map_exprs_tys(
+                &mut |e| Some(self.inst_expr(e)),
+                &mut |t| self.inst_ty(t),
+            ) else {
+                continue; // inst_expr never fails today
+            };
+            let c = ApiContract {
+                kind: instantiated,
+                origin: c.origin.clone(),
+                provenance: c.provenance.clone(),
+            };
+            // Simultaneous arg substitution (see Global Constraints).
+            let Some(mut substituted) = instantiate_args(self.tcx, &c, &operands) else {
                 state.flags.unresolved_local = true;
                 continue;
             };
@@ -1001,6 +1017,44 @@ terminator effect（Call 实例化；**单遍同时替换**）：
             substituted.provenance.path.insert(0, (self.def_id, location));
             state.set.insert(substituted);
         }
+    }
+
+    fn inst_ty(&self, t: ty::Ty<'tcx>) -> ty::Ty<'tcx> {
+        self.tcx.instantiate_and_normalize_erasing_regions(
+            self.generic_args,
+            self.typing_env,
+            EarlyBinder::bind(t),
+        )
+    }
+
+    fn inst_expr(&self, e: &CNumExpr<'tcx>) -> CNumExpr<'tcx> {
+        match e {
+            CNumExpr::Place(p) => CNumExpr::Place(self.tcx.instantiate_and_normalize_erasing_regions(
+                self.generic_args,
+                self.typing_env,
+                EarlyBinder::bind(*p),
+            )),
+            CNumExpr::SizeOf(t) => CNumExpr::SizeOf(self.inst_ty(*t)),
+            CNumExpr::AlignOf(t) => CNumExpr::AlignOf(self.inst_ty(*t)),
+            CNumExpr::Len(inner) => CNumExpr::Len(Box::new(self.inst_expr(inner))),
+            CNumExpr::Binary { op, lhs, rhs } => CNumExpr::Binary {
+                op: *op,
+                lhs: Box::new(self.inst_expr(lhs)),
+                rhs: Box::new(self.inst_expr(rhs)),
+            },
+            CNumExpr::Const(n) => CNumExpr::Const(*n),
+        }
+    }
+}
+
+fn expr_mentions_local(e: &CNumExpr<'_>, local: Local) -> bool {
+    match e {
+        CNumExpr::Place(p) => p.local == local,
+        CNumExpr::Len(inner) => expr_mentions_local(inner, local),
+        CNumExpr::Binary { lhs, rhs, .. } => {
+            expr_mentions_local(lhs, local) || expr_mentions_local(rhs, local)
+        }
+        _ => false,
     }
 }
 ```
@@ -1046,12 +1100,12 @@ pub fn run_body_dataflow<'tcx>(
     for c in domain.set {
         let mut has_place = false;
         let mut out_of_signature = false;
-        visit_contract_places(&c, &mut |p| {
+        c.kind.for_each_expr(&mut |e| visit_expr_places(e, &mut |p| {
             has_place = true;
             if p.local.as_usize() > arg_count {
                 out_of_signature = true;
             }
-        });
+        }));
         if out_of_signature || !has_place {
             flags.unresolved_local = true;
             continue;
@@ -1060,6 +1114,18 @@ pub fn run_body_dataflow<'tcx>(
     }
     contracts.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
     ApiContracts { contracts, flags }
+}
+
+fn visit_expr_places<'tcx>(e: &CNumExpr<'tcx>, f: &mut dyn FnMut(&Place<'tcx>)) {
+    match e {
+        CNumExpr::Place(p) => f(p),
+        CNumExpr::Len(inner) => visit_expr_places(inner, f),
+        CNumExpr::Binary { lhs, rhs, .. } => {
+            visit_expr_places(lhs, f);
+            visit_expr_places(rhs, f);
+        }
+        _ => {}
+    }
 }
 ```
 
@@ -1080,7 +1146,7 @@ pub fn run_body_dataflow<'tcx>(
 - [ ] **Step 5: 编译检查**
 
 Run: `cd /home/wizeaz/RAP/rapx && cargo check 2>&1 | tail -30`
-Expected: 通过。常见修补点：`iterate_to_fixpoint` 的参数（是否需要 `Option<&mut ...>`）、`Const::try_to_scalar_int` 名称、`BasicBlock::ZERO` 可用性、`instantiate_and_normalize_erasing_regions` 的 `TypingEnv`/`ParamEnv` 参数——按编译器提示修，参照 `rapx/src/analysis/alias/mfp/` 的现有用法。
+Expected: 通过。常见修补点：`iterate_to_fixpoint` 的参数、`Const::try_to_scalar_int` 名称、`BasicBlock::ZERO`、`instantiate_and_normalize_erasing_regions` 的 `TypingEnv` 参数——按编译器提示修，参照 `rapx/src/analysis/alias/mfp/` 的现有用法。
 
 - [ ] **Step 6: Commit**
 
@@ -1153,14 +1219,30 @@ pub fn render_expr(expr: &CNumExpr<'_>, param_names: &[String]) -> String {
 
 /// `Kind(arg0, arg1, ...)`; ValidNum renders its predicates.
 pub fn render_contract(c: &ApiContract<'_>, param_names: &[String]) -> String {
-    let kind = format!("{:?}", c.kind);
-    let args: Vec<String> = c
-        .args
-        .iter()
-        .map(|a| match a {
-            CArg::Ty(t) => format!("{t}"),
-            CArg::Expr(e) => render_expr(e, param_names),
-            CArg::Predicates(preds) => preds
+    use ApiContractKind as K;
+    match &c.kind {
+        K::NonNull { ptr } => format!("NonNull({})", render_expr(ptr, param_names)),
+        K::Allocated { ptr, ty, len } => format!(
+            "Allocated({}, {}, {})",
+            render_expr(ptr, param_names),
+            ty,
+            render_expr(len, param_names)
+        ),
+        K::InBound { ptr, ty, len } => format!(
+            "InBound({}, {}, {})",
+            render_expr(ptr, param_names),
+            ty,
+            render_expr(len, param_names)
+        ),
+        K::Init { ptr, ty, len } => format!(
+            "Init({}, {}, {})",
+            render_expr(ptr, param_names),
+            ty,
+            render_expr(len, param_names)
+        ),
+        K::Align { ptr, ty } => format!("Align({}, {})", render_expr(ptr, param_names), ty),
+        K::ValidNum { target, predicates } => {
+            let preds = predicates
                 .iter()
                 .map(|p| {
                     format!(
@@ -1171,11 +1253,13 @@ pub fn render_contract(c: &ApiContract<'_>, param_names: &[String]) -> String {
                     )
                 })
                 .collect::<Vec<_>>()
-                .join(" && "),
-            CArg::Ident(s) => s.clone(),
-        })
-        .collect();
-    format!("{kind}({})", args.join(", "))
+                .join(" && ");
+            match target {
+                Some(t) => format!("ValidNum({}, {})", render_expr(t, param_names), preds),
+                None => format!("ValidNum({preds})"),
+            }
+        }
+    }
 }
 
 pub fn render_provenance(tcx: TyCtxt<'_>, prov: &Provenance) -> String {
@@ -1529,6 +1613,6 @@ Co-Authored-By: Claude Code <noreply@anthropic.com>"
 
 ## Self-Review 记录
 
-- Spec 覆盖：核心 API + 记忆化（Task 2）、generic_args（Task 2/3）、6-kind + 转换 + ForEach 丢弃（Task 1）、backward dataflow + WP 代入 + 投影长度上限（Task 3）、单遍同时替换（Task 3 arg_table + Global Constraints）、Kleene 迭代 + 深度上限 32（Task 2）、JSON 优先/无标注深入 MIR（Task 2）、常量保留 + 存活规则（Task 3）、provenance（Task 1/3/4）、API 视角报告 + JSON dump + glob（Task 4）、删除 CallGraph 依赖（Task 4，新代码不再 import callgraph）、测试更新（Task 5）。
+- Spec 覆盖：核心 API + 记忆化（Task 2）、generic_args（Task 2/3）、6-kind variant 内联 + arity 校验 + ForEach 丢弃（Task 1）、backward dataflow + WP 代入 + 投影长度上限（Task 3）、单遍同时替换（Task 3 `instantiate_args` + Global Constraints）、Kleene 迭代 + 深度上限 32（Task 2）、JSON 优先/无标注深入 MIR（Task 2）、常量保留 + 存活规则（Task 3）、provenance（Task 1/3/4）、API 视角报告 + JSON dump + glob（Task 4）、删除 CallGraph 依赖（Task 4，新代码不再 import callgraph）、测试更新（Task 5）。
 - 已知偏差（相对 spec，有意为之）：代入深度上限以投影链长度 8 近似；`COrigin` 为自有类型以获得 Eq/Hash；provenance 渲染含 basic block 号而非源码行号。
-- 风险点（执行时注意）：`iterate_to_fixpoint`/`into_results_cursor` 在当前 nightly 的精确签名；`Const::try_to_scalar_int` 名称；`tcx.mk_place_elems` 签名；`GenericArgs::identity_for_item` 路径；`PlaceElem::Downcast` 字段。编译器报错时以 `rapx/src/analysis/alias/mfp/` 的现有用法为准修复。
+- 风险点（执行时注意）：`iterate_to_fixpoint`/`into_results_cursor` 在当前 nightly 的精确签名；`Const::try_to_scalar_int` 名称；`tcx.mk_place_elems` 签名；`GenericArgs::identity_for_item` 路径；`PlaceElem::Downcast` 字段；`AtomProperty`/`NumericPredicate` 的可见性路径。编译器报错时以 `rapx/src/analysis/alias/mfp/` 的现有用法为准修复。

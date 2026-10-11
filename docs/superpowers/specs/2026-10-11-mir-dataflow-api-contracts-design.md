@@ -2,7 +2,7 @@
 
 日期：2026-10-11
 分支：contract-fuzz
-状态：已批准（设计讨论于 2026-10-11 完成；同日修订 place 表示为复用 `mir::Place`）
+状态：已批准（设计讨论于 2026-10-11 完成；同日修订：place 复用 `mir::Place`、ForEach 丢弃、args 内联进 kind variant）
 
 ## 背景与目标
 
@@ -43,13 +43,13 @@ fn query_contracts(
 基元，"提取时 rebase"这一步消失——入口处的 contract 天然就是签名视角，只需按 local 编号
 过滤。
 
-```rust
-enum ApiContractKind { NonNull, Allocated, InBound, Init, Align, ValidNum }
+**每种 kind 的参数形状内联在 enum variant 里**（类型层面固定 arity，转换时形状不符即丢弃）：
 
+```rust
 /// 数值/值表达式。place 参数与数值表达式统一成一棵树，WP 代入只需一套递归遍历。
 enum CNumExpr<'tcx> {
     Place(Place<'tcx>),        // mir::Place；投影只允许 Deref/Field/Downcast
-    Const(u128),               // 常量实参原样保留，e.g. Allocated(ptr, 8)
+    Const(u128),               // 常量实参原样保留，e.g. Allocated(ptr, 8) 的 8
     SizeOf(Ty<'tcx>),
     AlignOf(Ty<'tcx>),
     Len(Box<CNumExpr<'tcx>>),
@@ -58,12 +58,16 @@ enum CNumExpr<'tcx> {
 
 struct CNumericPredicate<'tcx> { lhs: CNumExpr<'tcx>, op: RelOp, rhs: CNumExpr<'tcx> }
 
-/// contract 谓词的一个参数（对应 PropertyArg）。
-enum CArg<'tcx> {
-    Ty(Ty<'tcx>),
-    Expr(CNumExpr<'tcx>),
-    Predicates(Vec<CNumericPredicate<'tcx>>),
-    Ident(String),
+/// 首版支持的 6 种 safety property；参数形状照抄 JSON 标注库的实际条目。
+enum ApiContractKind<'tcx> {
+    NonNull  { ptr: CNumExpr<'tcx> },
+    Allocated { ptr: CNumExpr<'tcx>, ty: Ty<'tcx>, len: CNumExpr<'tcx> },
+    InBound  { ptr: CNumExpr<'tcx>, ty: Ty<'tcx>, len: CNumExpr<'tcx> },
+    Init     { ptr: CNumExpr<'tcx>, ty: Ty<'tcx>, len: CNumExpr<'tcx> },
+    Align    { ptr: CNumExpr<'tcx>, ty: Ty<'tcx> },
+    /// ValidNum(size_of(T)*len <= MAX) 为纯谓词（target=None）；
+    /// ValidNum(place, [lo, hi]) 为 目标+区间（target=Some）。
+    ValidNum { target: Option<CNumExpr<'tcx>>, predicates: Vec<CNumericPredicate<'tcx>> },
 }
 
 /// compound 展开的显示元数据（自有类型，以便 derive Eq/Hash）。
@@ -74,10 +78,23 @@ struct COrigin { name: String, args: Vec<String>, meaning: Option<String> }
 struct Provenance { source: DefId, path: Vec<(DefId, Location)> }
 
 struct ApiContract<'tcx> {
-    kind: ApiContractKind,
-    args: Vec<CArg<'tcx>>,
+    kind: ApiContractKind<'tcx>,
     origin: Option<COrigin>,
     provenance: Provenance,
+}
+```
+
+`ApiContractKind` 配统一的遍历/映射方法，数据流的代入与实例化都走这一个入口：
+
+```rust
+impl<'tcx> ApiContractKind<'tcx> {
+    fn for_each_expr(&self, f: &mut dyn FnMut(&CNumExpr<'tcx>));
+    /// fe 返回 None = 丢弃整个 contract；ft 用于 Ty 实例化（或恒等）。
+    fn map_exprs_tys(
+        &self,
+        fe: &mut dyn FnMut(&CNumExpr<'tcx>) -> Option<CNumExpr<'tcx>>,
+        ft: &mut dyn FnMut(Ty<'tcx>) -> Ty<'tcx>,
+    ) -> Option<ApiContractKind<'tcx>>;
 }
 ```
 
@@ -86,6 +103,9 @@ struct ApiContract<'tcx> {
 ### 转换规则（`Property` → `ApiContract`）
 
 - `And` 拍平递归；`Or` 静默丢弃；
+- **arity 校验**：`Atom` 的 `args` 必须严格匹配对应 variant 的形状
+  （如 `Allocated = [Expr(ptr), Ty(t), Expr(len)]`；`ValidNum = [Predicates(_)]` 或
+  `[Expr(target), Predicates(_)]`），不符 → 静默丢弃；
 - `ContractPlace` → `mir::Place`：base `Arg(n)→Local(n+1)`、`Return→Local(0)`、
   `Local(n)→Local(n)`；投影 `Field{index, ty: Some(ty)}→PlaceElem::Field`，
   `Downcast→PlaceElem::Downcast`；`Field` 的 `ty: None`（MIR 的 Field 投影必须有 Ty）
@@ -107,7 +127,7 @@ callee 的间接调用）、`unresolved_local`（place 归约不到参数/常量
 ### 常量实参
 
 call 点实参是常量时不丢弃：`Operand::Constant` 的标量读为 `CNumExpr::Const(u128)` 存入
-contract（如 `slice::from_raw_parts(p, 8)` → 长度位置为 `Const(8)`），供下游（fuzzer）
+contract（如 `slice::from_raw_parts(p, 8)` → len 位置为 `Const(8)`），供下游（fuzzer）
 使用。非标量常量 → 丢弃该 contract + `unresolved_local`。
 
 ## 过程内数据流分析（`dataflow.rs`）
@@ -122,7 +142,8 @@ contract（如 `slice::from_raw_parts(p, 8)` → 长度位置为 `Const(8)`）�
      → 跳过 + `indirect_call`；
   2. `query_contracts(callee_def_id, instantiated_substs)`；
   3. 对返回的每个 contract：
-     a. 用 callsite substs 实例化其中的 `Ty`（含 place 投影内的 Ty，`TypeFoldable`）；
+     a. 用 callsite substs 实例化其中的 `Ty`（含 place 投影内的 Ty 与 `SizeOf`/`AlignOf`
+        内的 Ty；`mir::Place` 走 `TypeFoldable`）；
      b. **单遍同时替换**：把 local 为 `1..=arg_count` 的 place 一次性替换为对应 call 点
         operand 的 expr（place → 投影前拼接入；常量 → `Const`）。必须单遍完成——逐参数
         顺序替换会把刚写入的 caller local 误当作下一个 callee 参数再次替换（捕获 bug）。
@@ -184,7 +205,7 @@ query_contracts(def_id, generic_args):
 
 | 文件 | 职责 |
 |---|---|
-| `contract.rs` | `ApiContract` / `ApiContracts` / `CNumExpr` / `CArg` / `Provenance` 类型 + `contracts_from_property` 转换 |
+| `contract.rs` | `ApiContract` / `ApiContractKind` / `CNumExpr` / `CNumericPredicate` / `Provenance` 类型 + `contracts_from_property` 转换 + `map_exprs_tys`/`for_each_expr` |
 | `dataflow.rs` | `rustc_mir_dataflow` 的 `Analysis` 实现（backward） |
 | `query.rs` | memoized `query_contracts`，环检测与迭代逼近 |
 | `mod.rs` | `ApiContractsAnalyzer`：入口、public API 枚举（沿用 glob 过滤）、报告渲染与 JSON dump |
