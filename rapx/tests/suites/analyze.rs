@@ -538,15 +538,16 @@ fn contract_dump_json() {
     assert_contain(&json, "from_raw_parts");
     assert_contain(&json, "ValidPtr");
     assert_contain(&json, "contract");
-    assert_contain(&json, "provenance");
-    // Compound-expanded properties must be deduplicated by their compound
-    // origin: exactly one rendered `ValidPtr(data, T, len)` per API record
-    // (four APIs reach from_raw_parts: make_slice, make_slice_via_helper,
-    // rec_slice, slice_const_len).
+    assert_contain(&json, "provenances");
+    // Compound-expanded properties are rendered as primitives with their
+    // compound origin annotated, never folded: `ValidPtr(data, T, len)`
+    // appears only as an origin annotation on the surviving `NonNull(data)`,
+    // exactly once per API record reaching from_raw_parts (make_slice,
+    // make_slice_via_helper, rec_slice, slice_const_len).
     let count = json.matches("ValidPtr(data, T, len)").count();
     assert_eq!(
         count, 4,
-        "expected one ValidPtr per API record reaching from_raw_parts, got {count}:\n{json}"
+        "expected one ValidPtr origin annotation per API record reaching from_raw_parts, got {count}:\n{json}"
     );
 }
 

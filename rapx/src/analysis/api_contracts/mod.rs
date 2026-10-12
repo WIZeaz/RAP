@@ -88,25 +88,36 @@ impl<'tcx> ApiContractsAnalyzer<'tcx> {
         crate::helpers::name::parse_signature(self.tcx, api).0
     }
 
-    /// Dedup contracts sharing one compound origin (render the origin once).
+    /// Render every distinct contract individually (no folding by compound
+    /// origin): each primitive renders in its own form, origin attached as an
+    /// annotation. Folding by origin would falsely imply the whole compound
+    /// holds when only part of its expansion survived.
+    ///
+    /// Contracts identical in (text, origin) but differing only in provenance
+    /// (e.g. Kleene-iteration variants on recursion) are merged, listing every
+    /// provenance chain — no semantic content is folded away.
     fn render_api_contracts(
         &self,
         api: DefId,
         contracts: &ApiContracts<'tcx>,
-    ) -> Vec<(String, String)> {
+    ) -> Vec<(String, Option<String>, Vec<String>)> {
         let names = self.param_names(api);
-        let mut seen_origins = std::collections::HashSet::new();
-        let mut out = Vec::new();
+        let mut out: Vec<(String, Option<String>, Vec<String>)> = Vec::new();
         for c in &contracts.contracts {
-            let text = if let Some(origin) = &c.origin {
-                if !seen_origins.insert(origin.name.clone()) {
-                    continue;
+            let text = render_contract(c, &names);
+            let origin = c
+                .origin
+                .as_ref()
+                .map(|o| format!("{}({})", o.name, o.args.join(", ")));
+            let prov = render_provenance(self.tcx, &c.provenance);
+            match out.iter_mut().find(|(t, o, _)| *t == text && *o == origin) {
+                Some((_, _, provs)) => {
+                    if !provs.contains(&prov) {
+                        provs.push(prov);
+                    }
                 }
-                format!("{}({})", origin.name, origin.args.join(", "))
-            } else {
-                render_contract(c, &names)
-            };
-            out.push((text, render_provenance(self.tcx, &c.provenance)));
+                None => out.push((text, origin, vec![prov])),
+            }
         }
         out
     }
@@ -119,9 +130,14 @@ impl<'tcx> ApiContractsAnalyzer<'tcx> {
             if flags != Default::default() {
                 out.push_str(&format!("  incomplete: {flags:?}\n"));
             }
-            for (text, prov) in self.render_api_contracts(*api, contracts) {
-                out.push_str(&format!("  contract: {text}\n"));
-                out.push_str(&format!("    from: {prov}\n"));
+            for (text, origin, provs) in self.render_api_contracts(*api, contracts) {
+                match origin {
+                    Some(o) => out.push_str(&format!("  contract: {text}  (from {o})\n")),
+                    None => out.push_str(&format!("  contract: {text}\n")),
+                }
+                for prov in provs {
+                    out.push_str(&format!("    from: {prov}\n"));
+                }
             }
         }
         rap_info!("{out}");
@@ -141,9 +157,10 @@ impl<'tcx> ApiContractsAnalyzer<'tcx> {
                     contracts: self
                         .render_api_contracts(*api, contracts)
                         .into_iter()
-                        .map(|(contract, provenance)| JsonContract {
+                        .map(|(contract, origin, provenances)| JsonContract {
                             contract,
-                            provenance,
+                            origin,
+                            provenances,
                         })
                         .collect(),
                 })
@@ -172,5 +189,10 @@ struct JsonApi {
 #[derive(Serialize)]
 struct JsonContract {
     contract: String,
-    provenance: String,
+    /// The compound property this contract was expanded from, if any
+    /// (display metadata; never used for folding).
+    origin: Option<String>,
+    /// Every call path through which this contract was witnessed
+    /// (recursion can produce several variants of one contract).
+    provenances: Vec<String>,
 }
