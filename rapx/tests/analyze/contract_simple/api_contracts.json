@@ -2,48 +2,143 @@
   "apis": [
     {
       "api": "make_slice",
-      "std_callees": [
+      "contracts": [
         {
-          "callee": "std::slice::from_raw_parts",
-          "call_paths": [
-            [
-              "make_slice",
-              "std::slice::from_raw_parts"
-            ]
-          ],
-          "contracts": [
-            "NonNull(data)",
-            "ValidPtr(data, T, len)",
-            "Init(data, T, len)",
-            "Alive(data, a)",
-            "Alias(data, ret)",
-            "Align(data, T)",
-            "ValidNum(size_of(T) * len <= 9223372036854775807)"
-          ]
+          "contract": "Align(data, u8)",
+          "provenance": "make_slice@bb0 -> std::slice::from_raw_parts"
+        },
+        {
+          "contract": "Init(data, u8, len)",
+          "provenance": "make_slice@bb0 -> std::slice::from_raw_parts"
+        },
+        {
+          "contract": "NonNull(data)",
+          "provenance": "make_slice@bb0 -> std::slice::from_raw_parts"
+        },
+        {
+          "contract": "ValidPtr(data, T, len)",
+          "provenance": "make_slice@bb0 -> std::slice::from_raw_parts"
+        },
+        {
+          "contract": "ValidNum(size_of(u8) Mul len Le 9223372036854775807)",
+          "provenance": "make_slice@bb0 -> std::slice::from_raw_parts"
         }
       ]
     },
     {
       "api": "make_slice_via_helper",
-      "std_callees": [
+      "contracts": [
         {
-          "callee": "std::slice::from_raw_parts",
-          "call_paths": [
-            [
-              "make_slice_via_helper",
-              "slice_helper",
-              "std::slice::from_raw_parts"
-            ]
-          ],
-          "contracts": [
-            "NonNull(data)",
-            "ValidPtr(data, T, len)",
-            "Init(data, T, len)",
-            "Alive(data, a)",
-            "Alias(data, ret)",
-            "Align(data, T)",
-            "ValidNum(size_of(T) * len <= 9223372036854775807)"
-          ]
+          "contract": "Align(data, u8)",
+          "provenance": "make_slice_via_helper@bb0 -> slice_helper@bb0 -> std::slice::from_raw_parts"
+        },
+        {
+          "contract": "Init(data, u8, len)",
+          "provenance": "make_slice_via_helper@bb0 -> slice_helper@bb0 -> std::slice::from_raw_parts"
+        },
+        {
+          "contract": "NonNull(data)",
+          "provenance": "make_slice_via_helper@bb0 -> slice_helper@bb0 -> std::slice::from_raw_parts"
+        },
+        {
+          "contract": "ValidPtr(data, T, len)",
+          "provenance": "make_slice_via_helper@bb0 -> slice_helper@bb0 -> std::slice::from_raw_parts"
+        },
+        {
+          "contract": "ValidNum(size_of(u8) Mul len Le 9223372036854775807)",
+          "provenance": "make_slice_via_helper@bb0 -> slice_helper@bb0 -> std::slice::from_raw_parts"
+        }
+      ]
+    },
+    {
+      "api": "read_generic",
+      "contracts": [
+        {
+          "contract": "Align(p, T)",
+          "provenance": "read_generic@bb0 -> std::ptr::read"
+        },
+        {
+          "contract": "Init(p, T, 1)",
+          "provenance": "read_generic@bb0 -> std::ptr::read"
+        },
+        {
+          "contract": "ValidPtr(src, T, 1)",
+          "provenance": "read_generic@bb0 -> std::ptr::read"
+        }
+      ]
+    },
+    {
+      "api": "rec_slice",
+      "contracts": [
+        {
+          "contract": "Align(data, u8)",
+          "provenance": "rec_slice@bb1 -> std::slice::from_raw_parts"
+        },
+        {
+          "contract": "Align(data, u8)",
+          "provenance": "rec_slice@bb4 -> rec_slice@bb1 -> std::slice::from_raw_parts"
+        },
+        {
+          "contract": "Align(data, u8)",
+          "provenance": "rec_slice@bb4 -> rec_slice@bb4 -> rec_slice@bb1 -> std::slice::from_raw_parts"
+        },
+        {
+          "contract": "Init(data, u8, len)",
+          "provenance": "rec_slice@bb1 -> std::slice::from_raw_parts"
+        },
+        {
+          "contract": "NonNull(data)",
+          "provenance": "rec_slice@bb1 -> std::slice::from_raw_parts"
+        },
+        {
+          "contract": "NonNull(data)",
+          "provenance": "rec_slice@bb4 -> rec_slice@bb1 -> std::slice::from_raw_parts"
+        },
+        {
+          "contract": "NonNull(data)",
+          "provenance": "rec_slice@bb4 -> rec_slice@bb4 -> rec_slice@bb1 -> std::slice::from_raw_parts"
+        },
+        {
+          "contract": "ValidPtr(data, T, len)",
+          "provenance": "rec_slice@bb1 -> std::slice::from_raw_parts"
+        },
+        {
+          "contract": "ValidNum(size_of(u8) Mul len Le 9223372036854775807)",
+          "provenance": "rec_slice@bb1 -> std::slice::from_raw_parts"
+        }
+      ]
+    },
+    {
+      "api": "slice_const_len",
+      "contracts": [
+        {
+          "contract": "Align(data, u8)",
+          "provenance": "slice_const_len@bb0 -> std::slice::from_raw_parts"
+        },
+        {
+          "contract": "Init(data, u8, 8)",
+          "provenance": "slice_const_len@bb0 -> std::slice::from_raw_parts"
+        },
+        {
+          "contract": "NonNull(data)",
+          "provenance": "slice_const_len@bb0 -> std::slice::from_raw_parts"
+        },
+        {
+          "contract": "ValidPtr(data, T, len)",
+          "provenance": "slice_const_len@bb0 -> std::slice::from_raw_parts"
+        }
+      ]
+    },
+    {
+      "api": "write_via_copy",
+      "contracts": [
+        {
+          "contract": "Align(p, u8)",
+          "provenance": "write_via_copy@bb0 -> std::ptr::write"
+        },
+        {
+          "contract": "ValidPtr(dst, T, 1)",
+          "provenance": "write_via_copy@bb0 -> std::ptr::write"
         }
       ]
     }

@@ -489,18 +489,31 @@ fn scan_static_mut() {
 }
 
 // ===============Contract Analysis Tests==============
+
+/// Extract the report block for one API: from its `API: <api>:` header to the
+/// next `API: ` header (or end of output). Empty string if the API is absent.
+fn contract_block<'a>(output: &'a str, api: &str) -> &'a str {
+    let marker = format!("API: {api}:");
+    let Some(pos) = output.find(&marker) else { return "" };
+    let rest = &output[pos + marker.len()..];
+    match rest.find("API: ") {
+        Some(end) => &rest[..end],
+        None => rest,
+    }
+}
+
 #[test]
 fn contract_simple() {
     let output = run_with_args("analyze/contract_simple", CMD_ANALYZE_CONTRACT);
-    // Both public APIs must be listed.
+    // Both public APIs must be listed, signature view.
+    // (def_path_str renders local-crate items without the crate prefix.)
     assert_contain(&output, "API: make_slice:");
     assert_contain(&output, "API: make_slice_via_helper:");
-    // The std leaf reachable from both APIs must appear with its contracts.
-    assert_contain(&output, "from_raw_parts");
-    assert_contain(&output, "ValidPtr");
-    assert_contain(&output, "NonNull");
-    // The intermediate private function must show up in a recorded call path.
+    assert_contain(&output, "NonNull(data)");
+    // The intermediate private function must show up in a provenance path.
     assert_contain(&output, "slice_helper");
+    let block = contract_block(&output, "make_slice_via_helper");
+    assert_contain(block, "from: make_slice_via_helper@bb0 -> slice_helper@bb0 -> std::slice::from_raw_parts");
 }
 
 #[test]
@@ -524,13 +537,56 @@ fn contract_dump_json() {
     assert_contain(&json, "make_slice");
     assert_contain(&json, "from_raw_parts");
     assert_contain(&json, "ValidPtr");
-    assert_contain(&json, "call_paths");
-    // Compound-expanded properties (e.g. ValidPtr expands to NonNull + Or(...))
-    // must be deduplicated by their compound origin: exactly one rendered
-    // `ValidPtr(data, T, len)` per API record (two APIs reach from_raw_parts).
+    assert_contain(&json, "contract");
+    assert_contain(&json, "provenance");
+    // Compound-expanded properties must be deduplicated by their compound
+    // origin: exactly one rendered `ValidPtr(data, T, len)` per API record
+    // (four APIs reach from_raw_parts: make_slice, make_slice_via_helper,
+    // rec_slice, slice_const_len).
     let count = json.matches("ValidPtr(data, T, len)").count();
     assert_eq!(
-        count, 2,
-        "expected one ValidPtr per API record, got {count}:\n{json}"
+        count, 4,
+        "expected one ValidPtr per API record reaching from_raw_parts, got {count}:\n{json}"
     );
+}
+
+#[test]
+fn contract_copy_chain_reduction() {
+    let output = run_with_args("analyze/contract_simple", CMD_ANALYZE_CONTRACT);
+    assert_contain(&output, "API: write_via_copy:");
+    let block = contract_block(&output, "write_via_copy");
+    // The contract must reduce through `let q = p` back to the parameter `p`,
+    // not a MIR temporary (out-of-signature locals render as `argN`).
+    assert_contain(block, "Align(p, u8)");
+    assert_not_contain(block, "(arg");
+}
+
+#[test]
+fn contract_const_argument() {
+    let output = run_with_args("analyze/contract_simple", CMD_ANALYZE_CONTRACT);
+    assert_contain(&output, "API: slice_const_len:");
+    let block = contract_block(&output, "slice_const_len");
+    // The constant length 8 must survive into the rendered contract.
+    assert_contain(block, "Init(data, u8, 8)");
+}
+
+#[test]
+fn contract_recursion_terminates() {
+    let output = run_with_args("analyze/contract_simple", CMD_ANALYZE_CONTRACT);
+    assert_contain(&output, "API: rec_slice:");
+    let block = contract_block(&output, "rec_slice");
+    assert_contain(block, "NonNull(data)");
+    // Kleene iteration over the recursive cycle must terminate and flag the
+    // result as obtained via recursion.
+    assert_contain(block, "recursion: true");
+}
+
+#[test]
+fn contract_generic_api() {
+    let output = run_with_args("analyze/contract_simple", CMD_ANALYZE_CONTRACT);
+    assert_contain(&output, "API: read_generic:");
+    let block = contract_block(&output, "read_generic");
+    // Type parameter appears generically (identity substs at the entry).
+    assert_contain(block, "Align(p, T)");
+    assert_contain(block, "Init(p, T, 1)");
 }
