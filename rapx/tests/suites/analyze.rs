@@ -590,3 +590,43 @@ fn contract_generic_api() {
     assert_contain(block, "Align(p, T)");
     assert_contain(block, "Init(p, T, 1)");
 }
+
+#[test]
+fn contract_call_destination_overwrite() {
+    let output = run_with_args("analyze/contract_simple", CMD_ANALYZE_CONTRACT);
+    // `p = identity_ptr(p)` overwrites the parameter: the ptr::write contracts
+    // constrain the post-call value and must be killed at the call edge, not
+    // flow onto the entry parameter.
+    assert_contain(&output, "API: overwrite_param:");
+    let block = contract_block(&output, "overwrite_param");
+    assert_not_contain(block, "NonNull(p)");
+    assert_not_contain(block, "contract:");
+    // The kill at the call-destination write must be flagged.
+    assert_contain(block, "unsupported_assign: true");
+}
+
+#[test]
+fn contract_partial_write() {
+    let output = run_with_args("analyze/contract_simple", CMD_ANALYZE_CONTRACT);
+    // `(*p).a = x` overwrites the field the ptr::write contract constrains:
+    // the contract must not survive backward past the partial write.
+    assert_contain(&output, "API: partial_write:");
+    let block = contract_block(&output, "partial_write");
+    assert_not_contain(block, "*(p).0");
+    assert_not_contain(block, "contract:");
+    assert_contain(block, "unsupported_assign: true");
+}
+
+#[test]
+fn contract_dump_json_flags() {
+    let _ = run_with_args("analyze/contract_simple", CMD_ANALYZE_CONTRACT_DUMP);
+    let json =
+        std::fs::read_to_string(project_path("analyze/contract_simple").join("api_contracts.json"))
+            .expect("read api_contracts.json fail");
+    // Every API record carries its incompleteness flags, including APIs whose
+    // contracts were all killed (they are reported for the flags alone).
+    assert_contain(&json, "\"flags\"");
+    assert_contain(&json, "\"api\": \"overwrite_param\"");
+    assert_contain(&json, "\"unsupported_assign\": true");
+    assert_contain(&json, "\"recursion\": true");
+}

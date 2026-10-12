@@ -248,14 +248,33 @@ impl<'tcx> Analysis<'tcx> for ContractDataflow<'_, 'tcx> {
 
     fn apply_call_return_effect(
         &self,
-        _state: &mut Self::Domain,
+        state: &mut Self::Domain,
         _block: BasicBlock,
-        _return_places: rustc_middle::mir::CallReturnPlaces<'_, 'tcx>,
+        return_places: rustc_middle::mir::CallReturnPlaces<'_, 'tcx>,
     ) {
+        // The call writes its destination: contracts mentioning it constrain
+        // the POST-call value and must not flow backward past the call.
+        return_places.for_each(|place| self.kill_overwritten(state, &place));
     }
 }
 
 impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
+    /// Kill every contract whose place overlaps the just-overwritten `dst`
+    /// (same local, projection-prefix-compatible); flag the kill. Shared by
+    /// the partial-write statement effect and the call-return effect.
+    fn kill_overwritten(&self, state: &mut ContractDomain<'tcx>, dst: &Place<'tcx>) {
+        let before = state.set.len();
+        state.set.retain(|c| {
+            let mut overlaps = false;
+            c.kind
+                .for_each_expr(&mut |e| overlaps |= expr_overlaps_place(e, dst));
+            !overlaps
+        });
+        if state.set.len() != before {
+            state.flags.unsupported_assign = true;
+        }
+    }
+
     /// WP-style substitution for Copy/Move/reborrow/const assignments:
     /// `IN = OUT[dst := src]`; any other rvalue kills contracts mentioning dst.
     fn statement_effect(&self, state: &mut ContractDomain<'tcx>, statement: &Statement<'tcx>) {
@@ -264,7 +283,11 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
         };
         let (dst, rvalue) = &**assign;
         if !dst.projection.is_empty() {
-            return; // partial writes: out of scope
+            // Partial write: kill contracts on places overlapping the
+            // overwritten projection (prefix-compatible); contracts on
+            // forked-off fields/variants survive.
+            self.kill_overwritten(state, dst);
+            return;
         }
         let replacement: Option<CNumExpr<'tcx>> = match rvalue {
             Rvalue::Use(op, ..) => operand_to_cexpr(op),
@@ -414,6 +437,39 @@ fn expr_mentions_local(e: &CNumExpr<'_>, local: Local) -> bool {
         }
         _ => false,
     }
+}
+
+/// Does the expression hold a place overlapping `dst` (same local and
+/// projection-prefix-compatible)?
+fn expr_overlaps_place(e: &CNumExpr<'_>, dst: &Place<'_>) -> bool {
+    match e {
+        CNumExpr::Place(p) => {
+            p.local == dst.local && projections_compatible(p.projection, dst.projection)
+        }
+        CNumExpr::Len(inner) => expr_overlaps_place(inner, dst),
+        CNumExpr::Binary { lhs, rhs, .. } => {
+            expr_overlaps_place(lhs, dst) || expr_overlaps_place(rhs, dst)
+        }
+        _ => false,
+    }
+}
+
+/// Prefix compatibility: one projection is a prefix of the other. `Field`
+/// compares by index, `Downcast` by variant; a `Deref` is conservatively
+/// compatible with anything (it may reach memory the other chain touches).
+fn projections_compatible(a: &[PlaceElem<'_>], b: &[PlaceElem<'_>]) -> bool {
+    for (ea, eb) in a.iter().zip(b.iter()) {
+        let compatible = match (ea, eb) {
+            (PlaceElem::Deref, _) | (_, PlaceElem::Deref) => true,
+            (PlaceElem::Field(i, _), PlaceElem::Field(j, _)) => i == j,
+            (PlaceElem::Downcast(_, v), PlaceElem::Downcast(_, w)) => v == w,
+            _ => false,
+        };
+        if !compatible {
+            return false;
+        }
+    }
+    true // one side ran out: it is a prefix of the other
 }
 
 /// Run the fixpoint over `def_id`'s optimized MIR and extract the

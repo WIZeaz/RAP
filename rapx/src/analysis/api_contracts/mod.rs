@@ -17,7 +17,7 @@ use serde::Serialize;
 use crate::analysis::Analysis;
 use crate::analysis::api_dependency::is_def_id_public;
 
-use contract::{ApiContracts, render_contract, render_provenance};
+use contract::{ApiContracts, Incompleteness, render_contract, render_provenance};
 use query::ContractQuery;
 
 pub struct ApiContractsAnalyzer<'tcx> {
@@ -33,7 +33,10 @@ impl<'tcx> Analysis for ApiContractsAnalyzer<'tcx> {
         for api in self.public_apis() {
             let args = rustc_middle::ty::GenericArgs::identity_for_item(self.tcx, api);
             let contracts = self.query.query_contracts(api, args);
-            if contracts.contracts.is_empty() {
+            // Skip only APIs carrying no information at all: an API with no
+            // contracts but incompleteness flags is still worth reporting
+            // ("we know nothing, and the analysis was incomplete").
+            if contracts.contracts.is_empty() && contracts.flags == Incompleteness::default() {
                 continue;
             }
             self.report.push((api, contracts));
@@ -134,6 +137,7 @@ impl<'tcx> ApiContractsAnalyzer<'tcx> {
                 .iter()
                 .map(|(api, contracts)| JsonApi {
                     api: self.tcx.def_path_str(*api),
+                    flags: contracts.flags,
                     contracts: self
                         .render_api_contracts(*api, contracts)
                         .into_iter()
@@ -161,6 +165,7 @@ struct JsonReport {
 #[derive(Serialize)]
 struct JsonApi {
     api: String,
+    flags: Incompleteness,
     contracts: Vec<JsonContract>,
 }
 

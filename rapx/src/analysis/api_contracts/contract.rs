@@ -170,7 +170,7 @@ pub(crate) struct ApiContract<'tcx> {
 }
 
 /// Why a result may be incomplete. Propagates up the call chain.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize)]
 pub(crate) struct Incompleteness {
     pub recursion: bool,
     pub indirect_call: bool,

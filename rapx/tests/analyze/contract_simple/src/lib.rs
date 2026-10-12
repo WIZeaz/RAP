@@ -46,3 +46,29 @@ pub unsafe fn rec_slice(data: *const u8, len: usize) -> &'static [u8] {
 pub unsafe fn read_generic<T: Copy>(p: *const T) -> T {
     unsafe { core::ptr::read(p) }
 }
+
+fn identity_ptr(x: *mut u8) -> *mut u8 {
+    x
+}
+
+/// Call-destination overwrite: `p` is overwritten by the call; the contract
+/// from `ptr::write(p, 0)` applies to the post-call value and must NOT flow
+/// onto the parameter.
+pub unsafe fn overwrite_param(mut p: *mut u8) {
+    p = identity_ptr(p);
+    unsafe { core::ptr::write(p, 0) };
+}
+
+pub struct Pair {
+    pub a: u8,
+    pub b: u8,
+}
+
+/// Partial write: the contract on `(*p).a` from ptr::write must not survive
+/// backward past `(*p).a = x` (it constrains the overwritten value).
+pub unsafe fn partial_write(p: *mut Pair, x: u8) {
+    unsafe {
+        (*p).a = x;
+        core::ptr::write(&raw mut (*p).a, 0);
+    }
+}

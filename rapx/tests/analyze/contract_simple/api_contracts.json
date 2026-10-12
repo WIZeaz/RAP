@@ -2,6 +2,12 @@
   "apis": [
     {
       "api": "make_slice",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unresolved_local": false,
+        "unsupported_assign": false
+      },
       "contracts": [
         {
           "contract": "Align(data, u8)",
@@ -27,6 +33,12 @@
     },
     {
       "api": "make_slice_via_helper",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unresolved_local": false,
+        "unsupported_assign": false
+      },
       "contracts": [
         {
           "contract": "Align(data, u8)",
@@ -51,7 +63,33 @@
       ]
     },
     {
+      "api": "overwrite_param",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unresolved_local": false,
+        "unsupported_assign": true
+      },
+      "contracts": []
+    },
+    {
+      "api": "partial_write",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unresolved_local": false,
+        "unsupported_assign": true
+      },
+      "contracts": []
+    },
+    {
       "api": "read_generic",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unresolved_local": false,
+        "unsupported_assign": false
+      },
       "contracts": [
         {
           "contract": "Align(p, T)",
@@ -69,6 +107,12 @@
     },
     {
       "api": "rec_slice",
+      "flags": {
+        "recursion": true,
+        "indirect_call": false,
+        "unresolved_local": false,
+        "unsupported_assign": true
+      },
       "contracts": [
         {
           "contract": "Align(data, u8)",
@@ -110,6 +154,12 @@
     },
     {
       "api": "slice_const_len",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unresolved_local": true,
+        "unsupported_assign": false
+      },
       "contracts": [
         {
           "contract": "Align(data, u8)",
@@ -131,6 +181,12 @@
     },
     {
       "api": "write_via_copy",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unresolved_local": false,
+        "unsupported_assign": false
+      },
       "contracts": [
         {
           "contract": "Align(p, u8)",
