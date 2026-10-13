@@ -88,11 +88,62 @@ impl<'tcx> MutationAnalyzer<'tcx> {
         crate::helpers::name::parse_signature(self.tcx, api).0
     }
 
-    /// Render one write place in parameter view, e.g. `self.a` / `*p`.
-    /// (Task 6 appends the type-level chain `(S::a)`.)
+    /// Render one write place in parameter view: root local -> parameter name
+    /// (`self` for receivers), leading Deref elided for Ref/Box params
+    /// (`self.a`), kept for raw pointers (`*p`).
     fn render_place(&self, api: DefId, place: &rustc_middle::mir::Place<'tcx>) -> String {
-        let _ = self.param_names(api);
-        format!("{place:?}") // Task 2 起替换为参数视角渲染
+        use rustc_middle::mir::PlaceElem;
+        let names = self.param_names(api);
+        let idx = place.local.as_usize();
+        let mut s = if idx == 0 {
+            "ret".to_string()
+        } else {
+            names
+                .get(idx - 1)
+                .cloned()
+                .unwrap_or_else(|| format!("arg{}", idx - 1))
+        };
+        let body = self.tcx.optimized_mir(api);
+        let mut ty = body.local_decls[place.local].ty;
+        for (i, e) in place.projection.iter().enumerate() {
+            match e {
+                PlaceElem::Deref => {
+                    // 仅当投影在首个 Deref 之后还有内容时才省略显式 *：
+                    // (*_1).0 显示 "self.a"，而 *_1 整体写仍显示 "*p"。
+                    let elide = i == 0
+                        && place.projection.len() > 1
+                        && (matches!(ty.kind(), rustc_middle::ty::TyKind::Ref(..))
+                            || ty.is_box());
+                    if !elide {
+                        s = format!("*{s}");
+                    }
+                    ty = match ty.kind() {
+                        rustc_middle::ty::TyKind::Ref(_, inner, _)
+                        | rustc_middle::ty::TyKind::RawPtr(inner, _) => *inner,
+                        _ if ty.is_box() => ty.boxed_ty().unwrap(),
+                        _ => return s, // 不应发生；保守返回已渲染前缀
+                    };
+                }
+                PlaceElem::Field(field, fty) => {
+                    // 字段名：非 enum 的 ADT 取字段名，其余取序号；std 透明包裹
+                    // （Cell/RefCell/UnsafeCell）的 hop 在 Task 6 折叠。
+                    let name = match ty.kind() {
+                        rustc_middle::ty::TyKind::Adt(adt, _) if !ty.is_box() && !adt.is_enum() => {
+                            let v = adt.non_enum_variant();
+                            v.fields.get(field).map(|f| f.name.to_string())
+                        }
+                        _ => None,
+                    };
+                    match name {
+                        Some(n) => s.push_str(&format!(".{n}")),
+                        None => s.push_str(&format!(".{}", field.index())),
+                    }
+                    ty = fty;
+                }
+                _ => {}
+            }
+        }
+        s
     }
 
     fn emit_text(&self) {

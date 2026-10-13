@@ -678,9 +678,42 @@ fn mutation_report_header_and_glob() {
     let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
     assert_contain(&output, "Mutation Report:");
     let globbed = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION_GLOB);
-    // Glob keeps only matching APIs; nothing matches yet (no writes, no flags),
-    // so the globbed report has no API blocks at all.
-    assert_not_contain(&globbed, "API: ");
+    // Glob keeps only APIs matching `*direct*`: the direct write is in, the
+    // raw-pointer write (which also has a write) is filtered out.
+    assert_contain(&globbed, "API: S::direct_field_write:");
+    assert_not_contain(&globbed, "API: raw_ptr_write:");
+}
+
+#[test]
+fn mutation_direct_field_write() {
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    let block = mutation_block(&output, "S::direct_field_write");
+    assert_contain(block, "mutates: self.a");
+}
+
+#[test]
+fn mutation_by_value_param_not_reported() {
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    // by_value_param 只写 by-value 参数：整块不应出现在报告中
+    // （无 writes 且无 flags 的 API 被跳过）。
+    assert_not_contain(&output, "API: S::by_value_param:");
+}
+
+#[test]
+fn mutation_constructor_ret_writes_not_reported() {
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    // S::new 写 _0（构造）：不得出现任何 mutates 行。
+    // 注：Task 5 起 S::new 会因 Rc::new → alloc 链上的 extern callee
+    // 带上 unknown_callee flag 而出现在报告中，因此按块断言而非按存在性断言。
+    let block = mutation_block(&output, "S::new");
+    assert_not_contain(block, "mutates:");
+}
+
+#[test]
+fn mutation_raw_ptr_whole_pointee() {
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    let block = mutation_block(&output, "raw_ptr_write");
+    assert_contain(block, "mutates: *p");
 }
 
 #[test]

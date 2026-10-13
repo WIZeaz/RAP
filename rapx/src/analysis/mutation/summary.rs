@@ -1,7 +1,7 @@
 //! Mutation summary types and place utilities (spec §"数据类型").
 
-use rustc_hash::FxHashSet;
-use rustc_middle::mir::{Place, PlaceElem};
+use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_middle::mir::{Local, Place, PlaceElem};
 use rustc_middle::ty::TyCtxt;
 use serde::Serialize;
 
@@ -96,4 +96,51 @@ pub(crate) fn append_projection<'tcx>(
         local: place.local,
         projection: tcx.mk_place_elems(&elems),
     })
+}
+
+/// Result of resolving a MIR place to signature-rooted places.
+pub(crate) enum ResolveOutcome<'tcx> {
+    /// The place's memory coincides with these signature places.
+    Places(FxHashSet<Place<'tcx>>),
+    /// The place is a container holding pointers into these signature places
+    /// (e.g. a RefMut guard local); used by the container rule.
+    ContainerOf(FxHashSet<Place<'tcx>>),
+    Unknown,
+}
+
+/// Resolve a place through the derivation map (spec 的三态解析).
+/// `arg_count` = body.arg_count；`derivation` 只含临时 local（参数不入表）。
+pub(crate) fn resolve_place<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    derivation: &FxHashMap<Local, FxHashSet<Place<'tcx>>>,
+    arg_count: usize,
+    place: &Place<'tcx>,
+) -> ResolveOutcome<'tcx> {
+    let idx = place.local.as_usize();
+    // case 1: signature-rooted（含参数与 _0），截断后原样返回
+    if idx <= arg_count {
+        return match append_projection(tcx, &Place::from(place.local), &place.projection) {
+            Some(p) => ResolveOutcome::Places(FxHashSet::from_iter([p])),
+            None => ResolveOutcome::Unknown,
+        };
+    }
+    let starts_deref = matches!(place.projection.first(), Some(PlaceElem::Deref));
+    if let Some(d) = derivation.get(&place.local) {
+        if starts_deref {
+            // case 2: 透过派生指针：pointee ++ 剩余投影（截断/投影帽）
+            let mut out = FxHashSet::default();
+            for q in d {
+                match append_projection(tcx, q, &place.projection[1..]) {
+                    Some(p) => {
+                        out.insert(p);
+                    }
+                    None => return ResolveOutcome::Unknown,
+                }
+            }
+            return ResolveOutcome::Places(out);
+        }
+        // case 3: 容器规则
+        return ResolveOutcome::ContainerOf(d.clone());
+    }
+    ResolveOutcome::Unknown
 }
