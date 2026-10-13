@@ -717,6 +717,35 @@ fn mutation_raw_ptr_whole_pointee() {
 }
 
 #[test]
+fn mutation_reborrow_chain() {
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    let block = mutation_block(&output, "S::reborrow_chain");
+    assert_contain(block, "mutates: self.a");
+}
+
+#[test]
+fn mutation_reassign_kills() {
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    let block = mutation_block(&output, "S::reassign_kills");
+    assert_contain(block, "mutates: self.b");
+    assert_not_contain(block, "mutates: self.a");
+}
+
+#[test]
+fn mutation_ptr_param_copy() {
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    let block = mutation_block(&output, "ptr_param_copy");
+    assert_contain(block, "mutates: *p");
+}
+
+#[test]
+fn mutation_index_write_array_truncates() {
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    let block = mutation_block(&output, "S::index_write_array");
+    assert_contain(block, "mutates: self.buf");
+}
+
+#[test]
 fn mutation_dump_json_creates_file() {
     // Drop any stale dump first (the fixture artifact is committed): the read
     // below must only succeed because the live run recreated the file.

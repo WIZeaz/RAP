@@ -3,7 +3,8 @@
 use rustc_hash::{FxHashMap, FxHashSet};
 use rustc_hir::def_id::DefId;
 use rustc_middle::mir::{
-    Body, Local, Location, Operand, Place, Statement, StatementKind, Terminator, TerminatorKind,
+    Body, Local, Location, Operand, Place, Rvalue, Statement, StatementKind, Terminator,
+    TerminatorKind,
 };
 use rustc_middle::ty::{GenericArgsRef, TyCtxt, TypingEnv};
 use rustc_mir_dataflow::fmt::DebugWithContext;
@@ -26,6 +27,10 @@ impl<'tcx> JoinSemiLattice for MutationDomain<'tcx> {
     fn join(&mut self, other: &Self) -> bool {
         let mut changed = false;
         for (local, set) in &other.derivation {
+            // 空集不物化条目：entry() 会插入一个空 set，而那不算“改变”。
+            if set.is_empty() {
+                continue;
+            }
             let entry = self.derivation.entry(*local).or_default();
             for p in set {
                 changed |= entry.insert(*p);
@@ -48,6 +53,8 @@ pub(crate) struct MutationDataflow<'a, 'tcx> {
     pub(crate) generic_args: GenericArgsRef<'tcx>,
     pub(crate) typing_env: TypingEnv<'tcx>,
     pub(crate) arg_count: usize,
+    /// 正在分析的 body（`derive_from_rvalue` 需要 `local_decls` 做类型判断）。
+    pub(crate) body: &'tcx Body<'tcx>,
     pub(crate) query: &'a MutationQuery<'tcx>,
 }
 
@@ -70,14 +77,19 @@ impl<'tcx> Analysis<'tcx> for MutationDataflow<'_, 'tcx> {
     ) {
         match &statement.kind {
             StatementKind::Assign(assign) => {
-                let (dst, _rvalue) = &**assign;
+                let (dst, rvalue) = &**assign;
                 let starts_deref =
                     matches!(dst.projection.first(), Some(rustc_middle::mir::PlaceElem::Deref));
                 if starts_deref {
                     self.record_write(state, dst);
                 } else if dst.projection.is_empty() {
-                    // 纯 local 写：kill 旧派生（传播规则在 Task 3 加入）。
+                    // 纯 local 写：先 kill 旧派生，再按 rvalue 重新播种。
                     state.derivation.remove(&dst.local);
+                    if let Some(d) = self.derive_from_rvalue(state, rvalue) {
+                        if !d.is_empty() {
+                            state.derivation.insert(dst.local, d);
+                        }
+                    }
                 }
                 // 投影非空且非 Deref 开头（local 的部分写）：不记录，也不动派生表
                 // （may 近似）。
@@ -122,6 +134,53 @@ impl<'a, 'tcx> MutationDataflow<'a, 'tcx> {
             _ => {}
         }
     }
+
+    /// 派生传播（spec §"派生传播"）。None = 不支持的 rvalue（kill 即可）。
+    fn derive_from_rvalue(
+        &self,
+        state: &MutationDomain<'tcx>,
+        rvalue: &Rvalue<'tcx>,
+    ) -> Option<FxHashSet<Place<'tcx>>> {
+        let body = self.body;
+        match rvalue {
+            Rvalue::Ref(_, _, src) | Rvalue::RawPtr(_, src) | Rvalue::CopyForDeref(src) => {
+                match resolve_place(self.tcx, &state.derivation, self.arg_count, src) {
+                    ResolveOutcome::Places(s) => Some(s),
+                    ResolveOutcome::ContainerOf(d) => Some(d),
+                    ResolveOutcome::Unknown => None,
+                }
+            }
+            Rvalue::Use(op, ..) | Rvalue::Cast(_, op, _) => {
+                let src = op.place()?;
+                let ty = src.ty(&body.local_decls, self.tcx).ty;
+                let ptr_like = matches!(
+                    ty.kind(),
+                    rustc_middle::ty::TyKind::Ref(..) | rustc_middle::ty::TyKind::RawPtr(..)
+                ) || ty.is_box();
+                if !ptr_like {
+                    return None;
+                }
+                match resolve_place(self.tcx, &state.derivation, self.arg_count, &src) {
+                    // 从签名 place load 出的指针：pointee = *Q
+                    ResolveOutcome::Places(s) => {
+                        let mut out = FxHashSet::default();
+                        for q in s {
+                            out.insert(super::summary::append_projection(
+                                self.tcx,
+                                &q,
+                                &[rustc_middle::mir::PlaceElem::Deref],
+                            )?);
+                        }
+                        Some(out)
+                    }
+                    // 容器字段 load（如从 RefMut move 出 &mut）：继承容器派生
+                    ResolveOutcome::ContainerOf(d) => Some(d),
+                    ResolveOutcome::Unknown => None,
+                }
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Forward 提取：writes 单调不减，取所有 block 出口状态的并集
@@ -140,6 +199,7 @@ pub(crate) fn run_body_dataflow<'tcx>(
         generic_args,
         typing_env,
         arg_count: body.arg_count,
+        body,
         query,
     };
     let mut cursor = analysis

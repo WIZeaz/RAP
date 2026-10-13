@@ -33,6 +33,38 @@
       ]
     },
     {
+      "api": "S::reassign_kills",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unknown_callee": false,
+        "unresolved_place": false,
+        "unsupported_rvalue": false
+      },
+      "mutations": [
+        {
+          "place": "self.b",
+          "fields": []
+        }
+      ]
+    },
+    {
+      "api": "S::reborrow_chain",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unknown_callee": false,
+        "unresolved_place": false,
+        "unsupported_rvalue": false
+      },
+      "mutations": [
+        {
+          "place": "self.a",
+          "fields": []
+        }
+      ]
+    },
+    {
       "api": "indirect_call_api",
       "flags": {
         "recursion": false,
@@ -42,6 +74,22 @@
         "unsupported_rvalue": false
       },
       "mutations": []
+    },
+    {
+      "api": "ptr_param_copy",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unknown_callee": false,
+        "unresolved_place": false,
+        "unsupported_rvalue": false
+      },
+      "mutations": [
+        {
+          "place": "*p",
+          "fields": []
+        }
+      ]
     },
     {
       "api": "raw_ptr_write",
