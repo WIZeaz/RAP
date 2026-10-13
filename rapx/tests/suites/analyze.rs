@@ -685,6 +685,11 @@ fn mutation_report_header_and_glob() {
 
 #[test]
 fn mutation_dump_json_creates_file() {
+    // Drop any stale dump first (the fixture artifact is committed): the read
+    // below must only succeed because the live run recreated the file.
+    let _ = std::fs::remove_file(
+        project_path("analyze/mutation_simple").join("api_mutations.json"),
+    );
     let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION_DUMP);
     assert_not_contain(&output, "Mutation Report:");
     let json =
