@@ -4,6 +4,7 @@
 pub mod contract;
 pub mod dataflow;
 pub mod query;
+pub mod ret_expr_table;
 
 use std::path::PathBuf;
 use std::rc::Rc;

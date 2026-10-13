@@ -1,9 +1,9 @@
 nodes:
-- type: Api
-  path: dummy
+- type: api
+  path: dummy::<>
   generic_args: []
-- type: Ty
-  path: A
+- type: ty
+  path: A::<>
 edges:
 - from: 1
   to: 0

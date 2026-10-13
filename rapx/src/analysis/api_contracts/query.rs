@@ -62,6 +62,15 @@ impl<'tcx> ContractQuery<'tcx> {
             });
         }
 
+        // Modeled getter: whitelisted in `ret_expr_table`. Its own
+        // preconditions are empty and its behavior is claimed known — do not
+        // dive into its MIR (internal calls would only pollute flags).
+        if super::ret_expr_table::return_expr_for(self.tcx, def_id).is_some() {
+            let result = Rc::new(ApiContracts::default());
+            self.cache.borrow_mut().insert(key, result.clone());
+            return result;
+        }
+
         // Leaf: std/core/alloc with JSON annotations takes priority.
         if is_std_crate_def_id(self.tcx, def_id) {
             let props = query_json_contracts(self.tcx, def_id);

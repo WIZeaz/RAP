@@ -1,6 +1,91 @@
 {
   "apis": [
     {
+      "api": "bar_nonnull",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unresolved_local": true,
+        "unsupported_assign": false
+      },
+      "contracts": [
+        {
+          "contract": "Align(ptr, i32)",
+          "origin": null,
+          "provenances": [
+            "bar_nonnull@bb1 -> std::slice::from_raw_parts"
+          ]
+        },
+        {
+          "contract": "Init(ptr, i32, 3)",
+          "origin": null,
+          "provenances": [
+            "bar_nonnull@bb1 -> std::slice::from_raw_parts"
+          ]
+        },
+        {
+          "contract": "NonNull(ptr)",
+          "origin": null,
+          "provenances": [
+            "bar_nonnull@bb1 -> std::slice::from_raw_parts"
+          ]
+        },
+        {
+          "contract": "NonNull(ptr)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "bar_nonnull@bb1 -> std::slice::from_raw_parts"
+          ]
+        }
+      ]
+    },
+    {
+      "api": "bar_vec",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unresolved_local": false,
+        "unsupported_assign": false
+      },
+      "contracts": [
+        {
+          "contract": "Align(*(v).0.0.0.0, i32)",
+          "origin": null,
+          "provenances": [
+            "bar_vec@bb2 -> std::slice::from_raw_parts"
+          ]
+        },
+        {
+          "contract": "Init(*(v).0.0.0.0, i32, *(v).1)",
+          "origin": null,
+          "provenances": [
+            "bar_vec@bb2 -> std::slice::from_raw_parts"
+          ]
+        },
+        {
+          "contract": "NonNull(*(v).0.0.0.0)",
+          "origin": null,
+          "provenances": [
+            "bar_vec@bb2 -> std::slice::from_raw_parts"
+          ]
+        },
+        {
+          "contract": "NonNull(*(v).0.0.0.0)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "bar_vec@bb2 -> std::slice::from_raw_parts"
+          ]
+        },
+        {
+          "contract": "ValidNum(size_of(i32) Mul *(v).1 Le 9223372036854775807)",
+          "origin": null,
+          "provenances": [
+            "bar_vec@bb2 -> std::slice::from_raw_parts"
+          ]
+        }
+      ]
+    },
+    {
       "api": "make_slice",
       "flags": {
         "recursion": false,

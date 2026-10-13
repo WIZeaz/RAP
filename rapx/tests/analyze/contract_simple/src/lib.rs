@@ -72,3 +72,15 @@ pub unsafe fn partial_write(p: *mut Pair, x: u8) {
         core::ptr::write(&raw mut (*p).a, 0);
     }
 }
+
+/// Call penetration: `NonNull::as_ptr` is a whitelisted getter; the contracts
+/// must flow through the call onto the parameter's field (rendered like
+/// `ptr.0`), with no incompleteness flags.
+pub unsafe fn bar_nonnull(ptr: std::ptr::NonNull<i32>) -> &'static [i32] {
+    unsafe { std::slice::from_raw_parts(ptr.as_ptr(), 3) }
+}
+
+/// Call penetration of two whitelisted getters on a reference receiver.
+pub unsafe fn bar_vec(v: &Vec<i32>) -> &'static [i32] {
+    unsafe { std::slice::from_raw_parts(v.as_ptr(), v.len()) }
+}

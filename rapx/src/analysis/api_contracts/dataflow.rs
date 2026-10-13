@@ -12,6 +12,7 @@ use rustc_mir_dataflow::{Analysis, Backward, JoinSemiLattice};
 
 use super::contract::{ApiContract, ApiContracts, CNumExpr, Incompleteness};
 use super::query::ContractQuery;
+use super::ret_expr_table;
 
 /// Cap on projection-chain length after substitution: bounds the contract
 /// universe so loop-carried substitution (`_3=_4; _4=_3`) cannot diverge.
@@ -42,7 +43,7 @@ impl<'tcx> JoinSemiLattice for ContractDomain<'tcx> {
 impl<'tcx> DebugWithContext<ContractDataflow<'_, 'tcx>> for ContractDomain<'tcx> {}
 
 /// Projection whitelist: only Deref/Field/Downcast can appear in contracts.
-fn projections_supported<'tcx>(place: &Place<'tcx>) -> bool {
+pub(crate) fn projections_supported<'tcx>(place: &Place<'tcx>) -> bool {
     place.projection.iter().all(|e| {
         matches!(
             e,
@@ -67,6 +68,19 @@ fn operand_to_cexpr<'tcx>(op: &Operand<'tcx>) -> Option<CNumExpr<'tcx>> {
     }
 }
 
+/// What a local stands for in a WP substitution.
+pub(crate) enum Replacement<'tcx> {
+    /// Plain value/place copy (`_3 = _1`, casts, penetration templates).
+    Place(Place<'tcx>),
+    /// A (re)borrow `_3 = &X` / `&raw X`: a contract on `_3` with a leading
+    /// `Deref` cancels the borrow (`*(&X) ≡ X`); without a leading `Deref`
+    /// the contract talks about the address value itself, so `_3 ≡ X` under
+    /// the address-of convention.
+    BorrowOf(Place<'tcx>),
+    /// A scalar constant.
+    Const(u128),
+}
+
 /// Substitute every place with local == `target` inside one contract.
 /// None = substitution impossible (const under projections / chain too
 /// long): the caller drops the contract.
@@ -74,7 +88,7 @@ fn subst_contract_local<'tcx>(
     tcx: TyCtxt<'tcx>,
     c: &ApiContract<'tcx>,
     target: Local,
-    replacement: &CNumExpr<'tcx>,
+    replacement: &Replacement<'tcx>,
 ) -> Option<ApiContract<'tcx>> {
     let kind = c.kind.map_exprs_tys(
         &mut |expr| subst_expr_local(tcx, expr, target, replacement),
@@ -91,34 +105,44 @@ fn subst_expr_local<'tcx>(
     tcx: TyCtxt<'tcx>,
     expr: &CNumExpr<'tcx>,
     target: Local,
-    replacement: &CNumExpr<'tcx>,
+    replacement: &Replacement<'tcx>,
 ) -> Option<CNumExpr<'tcx>> {
     Some(match expr {
         CNumExpr::Place(p) => {
             if p.local != target {
                 return Some(CNumExpr::Place(*p));
             }
-            match replacement {
-                CNumExpr::Place(src) => {
-                    if src.projection.len() + p.projection.len() > MAX_PROJ_LEN {
-                        return None;
-                    }
-                    let elems: Vec<PlaceElem<'tcx>> =
-                        src.projection.iter().chain(p.projection.iter()).collect();
-                    let projection = tcx.mk_place_elems(&elems);
-                    CNumExpr::Place(Place {
-                        local: src.local,
-                        projection,
-                    })
-                }
-                CNumExpr::Const(n) => {
+            let (src_proj, rest): (&[PlaceElem<'tcx>], &[PlaceElem<'tcx>]) = match replacement {
+                Replacement::Place(src) => (src.projection, p.projection),
+                Replacement::BorrowOf(src) => match p.projection.split_first() {
+                    // `*(&X).rest` ≡ `X.rest`: cancel one leading Deref.
+                    Some((PlaceElem::Deref, rest)) => (src.projection, rest),
+                    // Address-of convention: the borrow's address value is
+                    // the referent's address.
+                    None => (src.projection, &[]),
+                    // A field/variant of the reference value itself: not
+                    // expressible.
+                    Some(_) => return None,
+                },
+                Replacement::Const(n) => {
                     if !p.projection.is_empty() {
                         return None;
                     }
-                    CNumExpr::Const(*n)
+                    return Some(CNumExpr::Const(*n));
                 }
-                _ => unreachable!("replacements are only Place/Const"),
+            };
+            if src_proj.len() + rest.len() > MAX_PROJ_LEN {
+                return None;
             }
+            let elems: Vec<PlaceElem<'tcx>> = src_proj.iter().chain(rest.iter()).copied().collect();
+            let projection = tcx.mk_place_elems(&elems);
+            CNumExpr::Place(Place {
+                local: match replacement {
+                    Replacement::Place(src) | Replacement::BorrowOf(src) => src.local,
+                    Replacement::Const(_) => unreachable!(),
+                },
+                projection,
+            })
         }
         CNumExpr::Const(n) => CNumExpr::Const(*n),
         CNumExpr::SizeOf(t) => CNumExpr::SizeOf(*t),
@@ -213,6 +237,7 @@ pub(crate) struct ContractDataflow<'a, 'tcx> {
     pub(crate) def_id: DefId,
     pub(crate) generic_args: GenericArgsRef<'tcx>,
     pub(crate) typing_env: TypingEnv<'tcx>,
+    pub(crate) body: &'tcx Body<'tcx>,
     pub(crate) query: &'a ContractQuery<'tcx>,
 }
 
@@ -249,16 +274,108 @@ impl<'tcx> Analysis<'tcx> for ContractDataflow<'_, 'tcx> {
     fn apply_call_return_effect(
         &self,
         state: &mut Self::Domain,
-        _block: BasicBlock,
+        block: BasicBlock,
         return_places: rustc_middle::mir::CallReturnPlaces<'_, 'tcx>,
     ) {
-        // The call writes its destination: contracts mentioning it constrain
-        // the POST-call value and must not flow backward past the call.
-        return_places.for_each(|place| self.kill_overwritten(state, &place));
+        // `block` is the block holding the Call terminator (backward
+        // direction passes the predecessor; see framework/direction.rs).
+        let penetrated = self.try_penetration(state, block);
+        if !penetrated {
+            // The call writes its destination: contracts mentioning it
+            // constrain the POST-call value and must not flow backward
+            // past the call.
+            return_places.for_each(|place| self.kill_overwritten(state, &place));
+        }
     }
 }
 
 impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
+    /// Resolve a call's func operand to `(callee_def_id, callee_args)` with
+    /// the callee's generic args already instantiated into this caller's
+    /// generic context.
+    fn resolve_callee(&self, func: &Operand<'tcx>) -> Option<(DefId, GenericArgsRef<'tcx>)> {
+        let (def_id, raw_args) = match func {
+            Operand::Constant(c) => match c.ty().kind() {
+                ty::FnDef(def_id, args) => (*def_id, *args),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        // rustc >= 1.99 wraps FnDef generic args in a Binder (see compat::args_get).
+        #[cfg(rapx_ge_99)]
+        let raw_args = raw_args.skip_binder();
+        let callee_args = self.tcx.instantiate_and_normalize_erasing_regions(
+            self.generic_args,
+            self.typing_env,
+            EarlyBinder::bind(self.tcx, raw_args),
+        );
+        Some((def_id, callee_args))
+    }
+
+    /// Penetration through whitelisted std getters (see `ret_expr_table`):
+    /// substitute the call destination with the callee's return expression
+    /// (instantiated at the call site) instead of killing. Returns true iff
+    /// penetration happened.
+    fn try_penetration(&self, state: &mut ContractDomain<'tcx>, block: BasicBlock) -> bool {
+        let TerminatorKind::Call {
+            func,
+            args,
+            destination,
+            ..
+        } = &self.body[block].terminator().kind
+        else {
+            return false;
+        };
+        let Some((callee, callee_args)) = self.resolve_callee(func) else {
+            return false;
+        };
+        let Some(template) = ret_expr_table::return_expr_for(self.tcx, callee) else {
+            return false;
+        };
+        // Instantiate types embedded in the template (e.g. Field projection
+        // types mention the callee's generic params).
+        let template = self.inst_expr(callee_args, &template);
+        let operands: Vec<Option<CNumExpr<'tcx>>> =
+            args.iter().map(|a| operand_to_cexpr(&a.node)).collect();
+        let Some(expr) = instantiate_expr_args(self.tcx, &template, &operands) else {
+            return false;
+        };
+        if destination.projection.is_empty() {
+            let replacement = match expr {
+                CNumExpr::Place(p) => Replacement::Place(p),
+                CNumExpr::Const(n) => Replacement::Const(n),
+                _ => return false,
+            };
+            self.subst_or_drop(state, destination.local, &replacement);
+        } else {
+            // Projected destination: the write is partial; penetrating a
+            // whole-value expression into it is wrong, so keep the kill.
+            self.kill_overwritten(state, destination);
+        }
+        true
+    }
+
+    /// Substitute every contract place rooted at `dst_local` with `expr`;
+    /// contracts where substitution is impossible are dropped + flagged.
+    fn subst_or_drop(
+        &self,
+        state: &mut ContractDomain<'tcx>,
+        dst_local: Local,
+        replacement: &Replacement<'tcx>,
+    ) {
+        let tcx = self.tcx;
+        let mut new_set = FxHashSet::default();
+        for c in state.set.drain() {
+            match subst_contract_local(tcx, &c, dst_local, replacement) {
+                Some(nc) => {
+                    new_set.insert(nc);
+                }
+                None => state.flags.unresolved_local = true,
+            }
+        }
+        state.set = new_set;
+    }
+
     /// Kill every contract whose place overlaps the just-overwritten `dst`
     /// (same local, projection-prefix-compatible); flag the kill. Shared by
     /// the partial-write statement effect and the call-return effect.
@@ -289,29 +406,36 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
             self.kill_overwritten(state, dst);
             return;
         }
-        let replacement: Option<CNumExpr<'tcx>> = match rvalue {
-            Rvalue::Use(op, ..) => operand_to_cexpr(op),
+        let replacement: Option<Replacement<'tcx>> = match rvalue {
+            Rvalue::Use(op, ..) => match operand_to_cexpr(op) {
+                Some(CNumExpr::Place(p)) => Some(Replacement::Place(p)),
+                Some(CNumExpr::Const(n)) => Some(Replacement::Const(n)),
+                _ => None,
+            },
+            // Pointer/reference casts preserve the address; integer casts
+            // change the value and are not substituted through.
+            Rvalue::Cast(_, op, cast_ty) => match op {
+                Operand::Copy(p) | Operand::Move(p) if projections_supported(p) => {
+                    let op_ty = p.ty(&self.body.local_decls, self.tcx).ty;
+                    if cast_ty.is_raw_ptr() || op_ty.is_raw_ptr() || op_ty.is_ref() {
+                        Some(Replacement::Place(*p))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            },
             Rvalue::Ref(_, _, p) | Rvalue::RawPtr(_, p) | Rvalue::CopyForDeref(p)
                 if projections_supported(p) =>
             {
-                Some(CNumExpr::Place(*p))
+                Some(Replacement::BorrowOf(*p))
             }
             _ => None,
         };
         let dst_local = dst.local;
         match replacement {
             Some(target_expr) => {
-                let tcx = self.tcx;
-                let mut new_set = FxHashSet::default();
-                for c in state.set.drain() {
-                    match subst_contract_local(tcx, &c, dst_local, &target_expr) {
-                        Some(nc) => {
-                            new_set.insert(nc);
-                        }
-                        None => state.flags.unresolved_local = true,
-                    }
-                }
-                state.set = new_set;
+                self.subst_or_drop(state, dst_local, &target_expr);
             }
             None => {
                 // Unsupported rvalue: kill contracts mentioning dst.
@@ -338,24 +462,10 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
         let TerminatorKind::Call { func, args, .. } = &terminator.kind else {
             return;
         };
-        let Some((callee, raw_callee_args)) = (match func {
-            Operand::Constant(c) => match c.ty().kind() {
-                ty::FnDef(def_id, args) => Some((*def_id, *args)),
-                _ => None,
-            },
-            _ => None,
-        }) else {
+        let Some((callee, callee_args)) = self.resolve_callee(func) else {
             state.flags.indirect_call = true;
             return;
         };
-        // rustc >= 1.99 wraps FnDef generic args in a Binder (see compat::args_get).
-        #[cfg(rapx_ge_99)]
-        let raw_callee_args = raw_callee_args.skip_binder();
-        let callee_args = self.tcx.instantiate_and_normalize_erasing_regions(
-            self.generic_args,
-            self.typing_env,
-            EarlyBinder::bind(self.tcx, raw_callee_args),
-        );
         let callee_contracts = self.query.query_contracts(callee, callee_args);
         // Propagate flags upward.
         state.flags.recursion |= callee_contracts.flags.recursion;
@@ -492,6 +602,7 @@ pub(crate) fn run_body_dataflow<'tcx>(
         def_id,
         generic_args,
         typing_env,
+        body,
         query,
     };
     let mut cursor = analysis

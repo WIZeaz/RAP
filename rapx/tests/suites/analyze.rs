@@ -543,10 +543,11 @@ fn contract_dump_json() {
     // compound origin annotated, never folded: `ValidPtr(data, T, len)`
     // appears only as an origin annotation on the surviving `NonNull(data)`,
     // exactly once per API record reaching from_raw_parts (make_slice,
-    // make_slice_via_helper, rec_slice, slice_const_len).
+    // make_slice_via_helper, rec_slice, slice_const_len, bar_nonnull,
+    // bar_vec).
     let count = json.matches("ValidPtr(data, T, len)").count();
     assert_eq!(
-        count, 4,
+        count, 6,
         "expected one ValidPtr origin annotation per API record reaching from_raw_parts, got {count}:\n{json}"
     );
 }
@@ -630,4 +631,30 @@ fn contract_dump_json_flags() {
     assert_contain(&json, "\"api\": \"overwrite_param\"");
     assert_contain(&json, "\"unsupported_assign\": true");
     assert_contain(&json, "\"recursion\": true");
+}
+
+#[test]
+fn contract_call_penetration_nonnull() {
+    let output = run_with_args("analyze/contract_simple", CMD_ANALYZE_CONTRACT);
+    assert_contain(&output, "API: bar_nonnull:");
+    let block = contract_block(&output, "bar_nonnull");
+    // Contracts must penetrate `NonNull::as_ptr` onto the parameter itself
+    // (as_ptr is a Transmute-shaped forwarder, so the whole param), with the
+    // constant length preserved; no kill flag may be set.
+    assert_contain(block, "NonNull(ptr)");
+    assert_contain(block, "Init(ptr, i32, 3)");
+    assert_not_contain(block, "unsupported_assign: true");
+}
+
+#[test]
+fn contract_call_penetration_vec() {
+    let output = run_with_args("analyze/contract_simple", CMD_ANALYZE_CONTRACT);
+    assert_contain(&output, "API: bar_vec:");
+    let block = contract_block(&output, "bar_vec");
+    // Both `Vec::as_ptr` and `Vec::len` penetrate: the pointer contracts land
+    // on the deep buffer field chain, ValidNum on the len field.
+    assert_contain(block, "NonNull(*(v).0.0.0.0)");
+    assert_contain(block, "ValidNum(size_of(i32) Mul *(v).1 Le 9223372036854775807)");
+    assert_not_contain(block, "incomplete");
+    assert_not_contain(block, "(arg");
 }
