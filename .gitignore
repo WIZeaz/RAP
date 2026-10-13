@@ -9,3 +9,4 @@ UPG/
 **/*.png
 .rapx-test.lock
 es_*
+/.worktree/
