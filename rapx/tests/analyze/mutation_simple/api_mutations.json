@@ -81,6 +81,17 @@
       ]
     },
     {
+      "api": "S::new",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unknown_callee": true,
+        "unresolved_place": false,
+        "unsupported_rvalue": false
+      },
+      "mutations": []
+    },
+    {
       "api": "S::rc_make_mut",
       "flags": {
         "recursion": false,
@@ -233,7 +244,7 @@
     {
       "api": "recursive",
       "flags": {
-        "recursion": false,
+        "recursion": true,
         "indirect_call": false,
         "unknown_callee": false,
         "unresolved_place": false,
@@ -245,6 +256,17 @@
           "fields": []
         }
       ]
+    },
+    {
+      "api": "unknown_callee_api",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unknown_callee": true,
+        "unresolved_place": false,
+        "unsupported_rvalue": false
+      },
+      "mutations": []
     }
   ]
 }

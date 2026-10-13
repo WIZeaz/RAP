@@ -818,3 +818,41 @@ fn mutation_refcell_value_chain_targets_inner() {
     assert_contain(block, ".x");
     assert_not_contain(block, "borrow");
 }
+
+#[test]
+fn mutation_via_helper_summary() {
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    let block = mutation_block(&output, "S::via_helper");
+    assert_contain(block, "mutates: self.a");
+}
+
+#[test]
+fn mutation_recursion_terminates() {
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    let block = mutation_block(&output, "recursive");
+    assert_contain(block, "mutates: *n");
+    assert_contain(block, "recursion: true");
+}
+
+#[test]
+fn mutation_divergent_recursion_depth_cap() {
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    let block = mutation_block(&output, "divergent");
+    assert_contain(block, "recursion: true");
+    assert_not_contain(block, "mutates:");
+}
+
+#[test]
+fn mutation_indirect_call_flagged() {
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    let block = mutation_block(&output, "indirect_call_api");
+    assert_contain(block, "indirect_call: true");
+}
+
+#[test]
+fn mutation_unknown_callee_flagged() {
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    let block = mutation_block(&output, "unknown_callee_api");
+    assert_contain(block, "unknown_callee: true");
+    assert_not_contain(block, "mutates:");
+}
