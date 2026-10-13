@@ -1820,14 +1820,17 @@ Co-Authored-By: Claude Code <noreply@anthropic.com>"
 ### Task 6: 类型层级渲染（`arg0.a` → `S::a`）+ JSON fields
 
 **Files:**
-- Modify: `rapx/src/analysis/mutation/mod.rs`（field 链 walker + 渲染/JSON 填充）
+- Modify: `rapx/src/analysis/mutation/mod.rs`（field 链 walker + 渲染/JSON 填充 + 显示层吸收）
+- Modify: `rapx/tests/analyze/mutation_simple/src/lib.rs`（新增 `whole_and_field` API）
 - Test: `rapx/tests/suites/analyze.rs`
 
 **Interfaces:**
-- Produces: `MutationAnalyzer::field_chain(api, place) -> Vec<(String, String, usize)>`（`(ty_def_path, field_name, field_index)`）；文本渲染 `mutates: self.a  (S::a)`。
+- Produces: `MutationAnalyzer::field_chain(api, place) -> Vec<(String, String, usize)>`（`(ty_def_path, field_name, field_index)`）；`absorbed_writes(api, summary) -> Vec<Place>`；文本渲染 `mutates: self.a  (S::a)`。
 - Consumes: `crate::helpers::name::get_cleaned_def_path_name`；`crate::analysis::alias::adt_from_ty`；`summary::peel_ptr`（Task 4 定义为 `pub(crate)`）。
 
 walker 规则（spec §"两级渲染"）：从根 local 类型出发，遇 Ref/RawPtr/Box 剥层；Field 投影在 ADT 上记录 `(def_path, name, idx)` 并进入字段类型；**`core::cell::{Cell, RefCell, UnsafeCell}` 视为透明包裹——下降但不记录**；其他情况（tuple/非 ADT/Downcast）停止。文本 place 渲染同步跳过透明包裹 hop（`self.cell` 而非 `self.cell.value`）。
+
+**显示层吸收**（spec §"可观察性过滤与输出渲染"：`*_1` 与 `(*_1).0` 同时存在时整体写吸收字段写）：渲染与 JSON 使用 `absorbed_writes`，丢弃那些存在同根严格前缀 place 的写；内部 typed 结果（`MutationSummary.writes`）保留完整集合，仅输出层吸收。
 
 - [ ] **Step 1: 写失败测试**
 
@@ -1852,6 +1855,16 @@ fn mutation_json_fields() {
     assert_contain(&json, "\"place\": \"self.a\"");
     assert_contain(&json, "\"field\": \"a\"");
     assert_contain(&json, "\"index\": 0");
+}
+
+#[test]
+fn mutation_whole_write_absorbs_field_write() {
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    // `(*p).x = 1; *p = Inner{..}` 同时写 (*_1) 与 (*_1).0：
+    // 显示层吸收后只出现整体写 *p，不出现 *p.x。
+    let block = mutation_block(&output, "whole_and_field");
+    assert_contain(block, "mutates: *p");
+    assert_not_contain(block, "mutates: *p.x");
 }
 ```
 
@@ -1914,6 +1927,46 @@ Expected: FAIL（当前无 `(S::a)` 后缀，fields 为空数组）
     }
 ```
 
+显示层吸收辅助（`emit_text`/`emit_json` 改用它的结果，替代直接遍历 `summary.writes`）：
+
+```rust
+    /// 显示层吸收：丢弃存在同根严格前缀 place 的写（整体写吸收字段写）。
+    /// typed 结果保留完整集合，仅输出层吸收。
+    fn absorbed_writes(
+        &self,
+        summary: &MutationSummary<'tcx>,
+    ) -> Vec<rustc_middle::mir::Place<'tcx>> {
+        let mut out: Vec<rustc_middle::mir::Place<'tcx>> = Vec::new();
+        for w in &summary.writes {
+            let absorbed = summary.writes.iter().any(|p| {
+                p.local == w.local
+                    && p.projection.len() < w.projection.len()
+                    && p.projection
+                        .iter()
+                        .zip(w.projection.iter())
+                        .all(|(a, b)| a == b)
+            });
+            if !absorbed {
+                out.push(*w);
+            }
+        }
+        out.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+        out
+    }
+```
+
+fixture 新增 API（加入 `rapx/tests/analyze/mutation_simple/src/lib.rs`，放在 `raw_ptr_write` 附近）：
+
+```rust
+/// Task 6: whole-pointee write absorbs the field write in display (`*p`, not `*p.x`).
+pub unsafe fn whole_and_field(p: *mut Inner) {
+    unsafe {
+        (*p).x = 1;
+        *p = Inner { x: 0 };
+    }
+}
+```
+
 `render_place` 的 Field 分支加透明包裹折叠（与 walker 同一判定）：
 
 ```rust
@@ -1947,7 +2000,7 @@ Expected: FAIL（当前无 `(S::a)` 后缀，fields 为空数组）
             }
 ```
 
-（保持排序去重逻辑；`emit_json` 的 `fields` 改为 `self.field_chain(*api, p)` 映射为 `JsonField { ty, field, index }`。）
+（`emit_text`/`emit_json` 均改为遍历 `self.absorbed_writes(summary)` 而非直接遍历 `summary.writes`；`emit_json` 的 `fields` 改为 `self.field_chain(*api, p)` 映射为 `JsonField { ty, field, index }`。）
 
 - [ ] **Step 4: 运行测试确认通过**
 
