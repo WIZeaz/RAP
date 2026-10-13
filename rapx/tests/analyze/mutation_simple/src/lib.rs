@@ -15,6 +15,7 @@ pub struct S {
     buf: [i32; 4],
     vec: Vec<i32>,
     rc: Rc<i32>,
+    refcell_inner: RefCell<Inner>,
 }
 
 impl S {
@@ -39,6 +40,7 @@ impl S {
             buf: [0; 4],
             vec: Vec::new(),
             rc: Rc::new(0),
+            refcell_inner: RefCell::new(Inner { x: 0 }),
         }
     }
 
@@ -83,6 +85,12 @@ impl S {
     /// Task 4: Vec index via IndexMut trait fallback + write through result.
     pub fn index_write_vec(&mut self, i: usize) {
         self.vec[i] = 1;
+    }
+
+    /// Task 4 (fix round): value-chain must land on the wrapped Inner, so the
+    /// field write names `self.refcell_inner.x` (not RefCell's `borrow` field).
+    pub fn refcell_partial(&self) {
+        self.refcell_inner.borrow_mut().x = 1;
     }
 
     /// Task 5: callee summary propagation through MIR analysis.

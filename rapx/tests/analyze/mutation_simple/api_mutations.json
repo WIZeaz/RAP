@@ -11,7 +11,7 @@
       },
       "mutations": [
         {
-          "place": "self.cell.value",
+          "place": "self.cell.value.value",
           "fields": []
         }
       ]
@@ -27,7 +27,7 @@
       },
       "mutations": [
         {
-          "place": "self.cell.value",
+          "place": "self.cell.value.value",
           "fields": []
         }
       ]
@@ -129,6 +129,22 @@
       ]
     },
     {
+      "api": "S::refcell_partial",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unknown_callee": false,
+        "unresolved_place": false,
+        "unsupported_rvalue": false
+      },
+      "mutations": [
+        {
+          "place": "self.refcell_inner.value.value.x",
+          "fields": []
+        }
+      ]
+    },
+    {
       "api": "S::refcell_write",
       "flags": {
         "recursion": false,
@@ -139,7 +155,7 @@
       },
       "mutations": [
         {
-          "place": "self.refcell.borrow",
+          "place": "self.refcell.value.value",
           "fields": []
         }
       ]

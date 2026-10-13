@@ -115,6 +115,33 @@ pub(crate) fn peel_ptr<'tcx>(ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
     }
 }
 
+/// 透明包装（`Cell` / `RefCell` / `UnsafeCell`）的 `value` 字段跳：返回
+/// (FieldIdx, 字段类型)。字段名解析而非硬编码下标（`RefCell::value` 是字段 1）。
+fn transparent_value_field<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    ty: Ty<'tcx>,
+) -> Option<(FieldIdx, Ty<'tcx>)> {
+    let (adt_did, args) = adt_from_ty(ty)?;
+    let adt = tcx.adt_def(adt_did);
+    // `FieldDef` 无稳定 index 字段，用枚举位置作 FieldIdx（单 variant struct
+    // 的 all_fields 顺序即字段下标）。
+    let (idx, field) = adt
+        .all_fields()
+        .enumerate()
+        .find(|(_, f)| f.name.as_str() == "value")?;
+    // 复用仓库既有 helper（alias 模块同款），避免 FieldDef::ty 的版本差异。
+    let fty = crate::helpers::mir_utils::field_ty(tcx, field, args);
+    Some((FieldIdx::from_usize(idx), fty))
+}
+
+/// 该 ADT 是否为内部可变性透明包装（值链 fold 的目标）。
+fn is_transparent_wrapper(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
+    matches!(
+        crate::helpers::name::get_cleaned_def_path_name(tcx, def_id).as_str(),
+        "core::cell::Cell" | "core::cell::RefCell" | "core::cell::UnsafeCell"
+    )
+}
+
 /// 把模板实例化为 callee frame 的 Place（Field 投影需要真实 Ty）。
 fn instantiate_template<'tcx>(
     tcx: TyCtxt<'tcx>,
@@ -133,14 +160,17 @@ fn instantiate_template<'tcx>(
         ty = peel_ptr(ty)?;
         elems.push(PlaceElem::Deref);
     }
-    for &f in t.fields {
-        let (adt_did, args) = adt_from_ty(ty)?;
-        let adt = tcx.adt_def(adt_did);
-        let field = adt.all_fields().nth(f as usize)?;
-        // 复用仓库既有 helper（alias 模块同款），避免 FieldDef::ty 的版本差异。
-        let fty = crate::helpers::mir_utils::field_ty(tcx, field, args);
-        elems.push(PlaceElem::Field(FieldIdx::from_usize(f as usize), fty));
-        ty = fty;
+    if t.value_chain {
+        // 沿透明包装的 `value` 字段逐层下降，落到内部 T；非包装类型正常止步；
+        // 包装上缺 `value` 字段则模板实例化失败（unresolved_place）。
+        while let Some((adt_did, _)) = adt_from_ty(ty) {
+            if !is_transparent_wrapper(tcx, adt_did) {
+                break;
+            }
+            let (idx, fty) = transparent_value_field(tcx, ty)?;
+            elems.push(PlaceElem::Field(idx, fty));
+            ty = fty;
+        }
     }
     Some(Place {
         local: Local::from_usize(t.base + 1),

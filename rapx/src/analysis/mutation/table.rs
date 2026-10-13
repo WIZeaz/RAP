@@ -8,12 +8,18 @@ use rustc_middle::ty::TyCtxt;
 use crate::helpers::name::get_cleaned_def_path_name;
 
 /// A template place: start from parameter `base` (0-indexed), optionally
-/// deref once, then follow `fields`.
+/// deref once, then optionally descend the transparent-wrapper `value` chain.
+///
+/// `value_chain` targets the *wrapped value* (`T`), not a fixed field index:
+/// from the current ADT it repeatedly follows the `value` field through
+/// `Cell` / `RefCell` / `UnsafeCell` until the type is no longer a wrapper.
+/// This keeps the target on the innermost `T` regardless of the wrappers'
+/// internal field layout (e.g. `RefCell`'s `value` is field 1, not 0).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PlaceTemplate {
     pub base: usize,
     pub deref: bool,
-    pub fields: &'static [u32],
+    pub value_chain: bool,
 }
 
 /// Hand-written summary template for one known function.
@@ -23,22 +29,26 @@ pub(crate) struct TableEntry {
     pub ret_derives: Vec<PlaceTemplate>,
 }
 
-const fn t(base: usize, deref: bool, fields: &'static [u32]) -> PlaceTemplate {
-    PlaceTemplate { base, deref, fields }
+const fn t(base: usize, deref: bool, value_chain: bool) -> PlaceTemplate {
+    PlaceTemplate {
+        base,
+        deref,
+        value_chain,
+    }
 }
 
-/// (*arg0) —— 整体 pointee
-const W_POINTEE0: &[PlaceTemplate] = &[t(0, true, &[])];
-/// (*arg0).0 —— 内部可变性类型的值字段（Cell/RefCell 的 UnsafeCell 字段）
-const W_FIELD0: &[PlaceTemplate] = &[t(0, true, &[0])];
-const R_POINTEE0: &[PlaceTemplate] = &[t(0, true, &[])];
-const R_FIELD0: &[PlaceTemplate] = &[t(0, true, &[0])];
+/// (*arg0) —— 整体 pointee（容器粒度）
+const W_POINTEE0: &[PlaceTemplate] = &[t(0, true, false)];
+/// (*arg0) 后沿透明包装的 value 链落到内部 T
+const W_VALUE0: &[PlaceTemplate] = &[t(0, true, true)];
+const R_POINTEE0: &[PlaceTemplate] = &[t(0, true, false)];
+const R_VALUE0: &[PlaceTemplate] = &[t(0, true, true)];
 /// 两个 pointee 参数（swap 族）：(*arg0) 与 (*arg1)
-const W_POINTEE01: &[PlaceTemplate] = &[t(0, true, &[]), t(1, true, &[])];
-/// 两个参数的值字段（Cell/RefCell::swap）：(*arg0).0 与 (*arg1).0
-const W_FIELD0_SWAP: &[PlaceTemplate] = &[t(0, true, &[0]), t(1, true, &[0])];
+const W_POINTEE01: &[PlaceTemplate] = &[t(0, true, false), t(1, true, false)];
+/// 两个参数的值链（Cell/RefCell::swap）
+const W_VALUE01: &[PlaceTemplate] = &[t(0, true, true), t(1, true, true)];
 /// 仅第二个 pointee 参数（copy 族）：(*arg1)
-const W_POINTEE1: &[PlaceTemplate] = &[t(1, true, &[])];
+const W_POINTEE1: &[PlaceTemplate] = &[t(1, true, false)];
 
 fn entry(writes: &'static [PlaceTemplate], ret_derives: &'static [PlaceTemplate]) -> TableEntry {
     TableEntry {
@@ -73,14 +83,14 @@ fn path_candidates(path: &str) -> Vec<String> {
 fn exact_entry(path: &str) -> Option<TableEntry> {
     Some(match path {
         // 内部可变性写（Cell::replace 与 RefCell::replace 模板相同）
-        "core::cell::set" | "core::cell::replace" => entry(W_FIELD0, &[]),
+        "core::cell::set" | "core::cell::replace" => entry(W_VALUE0, &[]),
         // Cell::swap 与 RefCell::swap 模板相同：两个 cell 的值互换
-        "core::cell::swap" => entry(W_FIELD0_SWAP, &[]),
-        // 内部可变性访问器
-        "core::cell::get" => entry(&[], R_POINTEE0),      // UnsafeCell::get
-        "core::cell::as_ptr" => entry(&[], R_FIELD0),     // Cell::as_ptr
-        "core::cell::get_mut" => entry(&[], R_POINTEE0),  // Cell::get_mut / RefCell::get_mut
-        "core::cell::borrow" | "core::cell::borrow_mut" => entry(&[], R_FIELD0),
+        "core::cell::swap" => entry(W_VALUE01, &[]),
+        // 内部可变性访问器（返回指向被包裹值 T 的指针）
+        "core::cell::get" => entry(&[], R_VALUE0),        // UnsafeCell::get
+        "core::cell::as_ptr" => entry(&[], R_VALUE0),     // Cell::as_ptr
+        "core::cell::get_mut" => entry(&[], R_VALUE0),    // Cell::get_mut / RefCell::get_mut
+        "core::cell::borrow" | "core::cell::borrow_mut" => entry(&[], R_VALUE0),
         "alloc::rc::make_mut" | "alloc::rc::get_mut" => entry(&[], R_POINTEE0),
         "alloc::sync::make_mut" | "alloc::sync::get_mut" => entry(&[], R_POINTEE0),
         // 裸写/交换原语

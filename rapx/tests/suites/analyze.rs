@@ -794,3 +794,16 @@ fn mutation_index_write_vec() {
     let block = mutation_block(&output, "S::index_write_vec");
     assert_contain(block, "mutates: self.vec");
 }
+
+#[test]
+fn mutation_refcell_value_chain_targets_inner() {
+    // The value chain must descend RefCell -> UnsafeCell to the wrapped `Inner`
+    // (by field name `value`), so the field write names `self.refcell_inner.x`.
+    // Asserting prefix + `.x` + absence of the borrow-flag field keeps this
+    // valid after Task 6 folds the transparent wrapper hops.
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    let block = mutation_block(&output, "S::refcell_partial");
+    assert_contain(block, "mutates: self.refcell_inner");
+    assert_contain(block, ".x");
+    assert_not_contain(block, "borrow");
+}
