@@ -93,6 +93,14 @@ impl S {
         self.refcell_inner.borrow_mut().x = 1;
     }
 
+    /// Fix round 2: `Cell::get` returns a by-value copy, not a pointer alias.
+    /// The copy's storage must not be misattributed to `self.cell` (which would
+    /// happen if `Cell::get` were given `UnsafeCell::get`'s ret-derive).
+    pub fn cell_get_copy(&self) {
+        let mut c = self.cell.get();
+        bump(&mut c);
+    }
+
     /// Task 5: callee summary propagation through MIR analysis.
     pub fn via_helper(&mut self) {
         write_field(&mut self.a);
@@ -100,6 +108,11 @@ impl S {
 }
 
 fn write_field(p: &mut i32) {
+    *p = 1;
+}
+
+/// Writes through a `&mut i32` local (used to probe false aliasing).
+fn bump(p: &mut i32) {
     *p = 1;
 }
 

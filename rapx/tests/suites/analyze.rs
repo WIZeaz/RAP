@@ -796,6 +796,17 @@ fn mutation_index_write_vec() {
 }
 
 #[test]
+fn mutation_cell_get_copy_not_aliased() {
+    // `Cell::get` returns a by-value copy, so writing through `&mut copy` must
+    // not be attributed to `self.cell`. The API has no writes; if it is absent
+    // from the report the block is empty (which also satisfies the assertions).
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    let block = mutation_block(&output, "S::cell_get_copy");
+    assert_not_contain(block, "mutates: self.cell");
+    assert_not_contain(block, "self.cell");
+}
+
+#[test]
 fn mutation_refcell_value_chain_targets_inner() {
     // The value chain must descend RefCell -> UnsafeCell to the wrapped `Inner`
     // (by field name `value`), so the field write names `self.refcell_inner.x`.

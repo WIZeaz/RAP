@@ -5,6 +5,7 @@
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::TyCtxt;
 
+use crate::analysis::alias::adt_from_ty;
 use crate::helpers::name::get_cleaned_def_path_name;
 
 /// A template place: start from parameter `base` (0-indexed), optionally
@@ -78,8 +79,8 @@ fn path_candidates(path: &str) -> Vec<String> {
 }
 
 /// 精确条目（键为 module::name 形式）。
-/// 注：`core::cell::get` 目前唯一对应 UnsafeCell::get；若未来加入 Cell::get
-///（纯读，无派生语义）需换用更精确的匹配。
+/// 注：`core::cell::get` 会同时命中 UnsafeCell::get 与 Cell::get（c3 归一化
+/// 抹掉类型段），两者的语义不同，故不在此处理，见 `lookup` 的按 self 类型区分。
 fn exact_entry(path: &str) -> Option<TableEntry> {
     Some(match path {
         // 内部可变性写（Cell::replace 与 RefCell::replace 模板相同）
@@ -87,7 +88,6 @@ fn exact_entry(path: &str) -> Option<TableEntry> {
         // Cell::swap 与 RefCell::swap 模板相同：两个 cell 的值互换
         "core::cell::swap" => entry(W_VALUE01, &[]),
         // 内部可变性访问器（返回指向被包裹值 T 的指针）
-        "core::cell::get" => entry(&[], R_VALUE0),        // UnsafeCell::get
         "core::cell::as_ptr" => entry(&[], R_VALUE0),     // Cell::as_ptr
         "core::cell::get_mut" => entry(&[], R_VALUE0),    // Cell::get_mut / RefCell::get_mut
         "core::cell::borrow" | "core::cell::borrow_mut" => entry(&[], R_VALUE0),
@@ -111,11 +111,37 @@ fn exact_entry(path: &str) -> Option<TableEntry> {
 pub(crate) fn lookup(tcx: TyCtxt<'_>, def_id: DefId) -> Option<TableEntry> {
     let path = get_cleaned_def_path_name(tcx, def_id);
     for cand in path_candidates(&path) {
+        // `core::cell::get` 归一化后同时命中 `UnsafeCell::get`（返回 `*mut T`，
+        // 指向被包裹值，有指针语义）与 `Cell::get`（`T: Copy` 时按值返回 copy，
+        // 无可别名目标）。仅前者有表条目：按 impl 自身类型区分；`Cell::get`
+        // 落到 MIR（纯读，不产生 writes），避免把 copy 的写入误判为 self.cell。
+        if cand == "core::cell::get" {
+            if impl_self_is(tcx, def_id, "core::cell::UnsafeCell") {
+                return Some(entry(&[], R_VALUE0));
+            }
+            continue;
+        }
         if let Some(e) = exact_entry(&cand) {
             return Some(e);
         }
     }
     trait_fallback(tcx, def_id)
+}
+
+/// `def_id` 是否为定义在 `self_path`（如 `core::cell::UnsafeCell`）的 impl
+/// 上的关联项。用于按键冲突时按接收者类型消歧。
+fn impl_self_is(tcx: TyCtxt<'_>, def_id: DefId, self_path: &str) -> bool {
+    let Some(item) = tcx.opt_associated_item(def_id) else {
+        return false;
+    };
+    let Some(impl_did) = item.impl_container(tcx) else {
+        return false; // trait 方法 / 无 impl
+    };
+    let self_ty = tcx.type_of(impl_did).skip_binder();
+    match adt_from_ty(self_ty) {
+        Some((adt_did, _)) => get_cleaned_def_path_name(tcx, adt_did) == self_path,
+        None => false,
+    }
 }
 
 /// Index/IndexMut/Deref/DerefMut 的 impl 方法：返回值指向 *self（trait 语义
