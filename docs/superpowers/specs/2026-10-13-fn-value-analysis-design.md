@@ -183,8 +183,13 @@ expr 被新写串改"的问题——这是整个 transfer 正确性的核心不�
 - **整体写**（`dst` 无投影）：删除 local == dst.local 的所有其他 key（子字段
   读时可从新值前缀推导，见读规则 2），插入 `dst → E`。
 - **部分写**（`dst` 有投影，如 `_2.1 = e`）：
-  - 同 local 且为 `dst` **前缀**的 key（如 `_2` 整体）→ 置 unknown（整体值已
-    过时；sticky，不删除——删除会导致读 `_2.0` 落到 identity 产生**错误候选**）；
+  - 同 local 且为 `dst` **前缀**的 key `k`（如 `_2` 整体）：设剩余投影
+    `suffix = dst.projection[k.len..]`——
+    - `suffix` **不含 Deref**（写在同一块聚合内存内，如 `_2.1 = e` 使 `_2`
+      整体过时）→ `k` 置 unknown（sticky，不删除——删除会导致读 `_2.0`
+      落到 identity 产生**错误候选**）；
+    - `suffix` **含 Deref**（写穿过 `k` 的值进入其指向的内存，如
+      `(*_1).0 = 1`）→ `k` 自身的值（指针/引用）**不变，`k` 保持不动**；
   - 同 local 且**扩展** `dst` 的 key（如 `_2.1.x`）→ 删除（被新值涵盖）；
   - 插入 `dst → E`。
 - **透过解引用写**（`dst` 投影含 Deref，如 `(*_2).0 = e`）：先对 base 前缀
@@ -372,6 +377,8 @@ FnValue {
 7. **参数写**：`f(a: &mut S) { a.f = 1 }` → `a.f = 1`；
 8. **参数读改写**：`inc(p: &mut u32) { *p = *p + 1 }` → `*p = Add(*p, 1)`；
 9. **参数写跨过程传播**：`f(p) { g(p) }`、`g(p) { *p = 1 }` → f 报告 `*p = 1`；
+10. **写字段后指针不变**：`f(a: &mut S) -> &mut S { a.f = 1; a }` →
+    `ret = a` 且 `a.f = 1`（部分写的 Deref 规则：base 指针值不被误杀）；
 10. 递归：`f(x) = if x==0 {0} else {f(x-1)+1}` → unknown + `recursion`/`widened`；
 11. 循环累加器 → unknown + `widened`；
 12. 不支持的 op（`<<`）→ unknown + `unsupported_assign`；
