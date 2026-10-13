@@ -125,8 +125,15 @@ impl<'tcx> MutationAnalyzer<'tcx> {
                     };
                 }
                 PlaceElem::Field(field, fty) => {
-                    // 字段名：非 enum 的 ADT 取字段名，其余取序号；std 透明包裹
-                    // （Cell/RefCell/UnsafeCell）的 hop 在 Task 6 折叠。
+                    // std 透明包裹（Cell/RefCell/UnsafeCell）的 hop 折叠：不渲染
+                    // `.value`，直接下降（与 field_chain 同一判定）。
+                    if let rustc_middle::ty::TyKind::Adt(adt, _) = ty.kind() {
+                        if Self::is_transparent_wrapper(self.tcx, adt.did()) {
+                            ty = fty;
+                            continue;
+                        }
+                    }
+                    // 字段名：非 enum 的 ADT 取字段名，其余取序号。
                     let name = match ty.kind() {
                         rustc_middle::ty::TyKind::Adt(adt, _) if !ty.is_box() && !adt.is_enum() => {
                             let v = adt.non_enum_variant();
@@ -146,6 +153,97 @@ impl<'tcx> MutationAnalyzer<'tcx> {
         s
     }
 
+    /// std 透明包裹（其内部 field hop 在显示与类型链中都折叠）。
+    fn is_transparent_wrapper(tcx: TyCtxt<'tcx>, adt_did: DefId) -> bool {
+        matches!(
+            crate::helpers::name::get_cleaned_def_path_name(tcx, adt_did).as_str(),
+            "core::cell::Cell" | "core::cell::RefCell" | "core::cell::UnsafeCell"
+        )
+    }
+
+    /// 走 field 链：返回 (ty_def_path, field_name, field_index) 序列。
+    /// 遇 Ref/RawPtr/Box 剥层；透明包裹下降不记录；其余停止。
+    fn field_chain(
+        &self,
+        api: DefId,
+        place: &rustc_middle::mir::Place<'tcx>,
+    ) -> Vec<(String, String, usize)> {
+        use rustc_middle::mir::PlaceElem;
+        let body = self.tcx.optimized_mir(api);
+        let mut ty = body.local_decls[place.local].ty;
+        let mut out = Vec::new();
+        for e in place.projection.iter() {
+            match e {
+                PlaceElem::Deref => match summary::peel_ptr(ty) {
+                    Some(inner) => ty = inner,
+                    None => break,
+                },
+                PlaceElem::Field(field, fty) => {
+                    let Some((adt_did, _)) = crate::analysis::alias::adt_from_ty(ty) else {
+                        break;
+                    };
+                    if Self::is_transparent_wrapper(self.tcx, adt_did) {
+                        ty = fty;
+                        continue;
+                    }
+                    let adt = self.tcx.adt_def(adt_did);
+                    let Some(fdef) = adt.all_fields().nth(field.index()) else {
+                        break;
+                    };
+                    out.push((
+                        self.tcx.def_path_str(adt_did),
+                        fdef.name.to_string(),
+                        field.index(),
+                    ));
+                    ty = fty;
+                }
+                _ => break,
+            }
+        }
+        out
+    }
+
+    /// 显示层吸收：丢弃存在同根严格前缀 place 的写（整体写吸收字段写）。
+    /// typed 结果保留完整集合，仅输出层吸收。
+    fn absorbed_writes(
+        &self,
+        summary: &MutationSummary<'tcx>,
+    ) -> Vec<rustc_middle::mir::Place<'tcx>> {
+        let mut out: Vec<rustc_middle::mir::Place<'tcx>> = Vec::new();
+        for w in &summary.writes {
+            let absorbed = summary.writes.iter().any(|p| {
+                p.local == w.local
+                    && p.projection.len() < w.projection.len()
+                    && p.projection
+                        .iter()
+                        .zip(w.projection.iter())
+                        .all(|(a, b)| a == b)
+            });
+            if !absorbed {
+                out.push(*w);
+            }
+        }
+        out.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+        out
+    }
+
+    /// One rendered write line: `mutates: <place><suffix>` where suffix is the
+    /// type-level field chain, e.g. `  (S::a)` or `  (A::x -> B::y)`.
+    fn write_line(&self, api: DefId, place: &rustc_middle::mir::Place<'tcx>) -> String {
+        let place_text = self.render_place(api, place);
+        let chain = self.field_chain(api, place);
+        let suffix = if chain.is_empty() {
+            String::new()
+        } else {
+            let parts: Vec<String> = chain
+                .iter()
+                .map(|(ty, field, _)| format!("{ty}::{field}"))
+                .collect();
+            format!("  ({})", parts.join(" -> "))
+        };
+        format!("mutates: {place_text}{suffix}")
+    }
+
     fn emit_text(&self) {
         let mut out = String::from("Mutation Report:\n");
         for (api, summary) in &self.report {
@@ -154,15 +252,15 @@ impl<'tcx> MutationAnalyzer<'tcx> {
             if flags != Incompleteness::default() {
                 out.push_str(&format!("  incomplete: {flags:?}\n"));
             }
-            let mut writes: Vec<String> = summary
-                .writes
+            let mut writes: Vec<String> = self
+                .absorbed_writes(summary)
                 .iter()
-                .map(|p| self.render_place(*api, p))
+                .map(|p| self.write_line(*api, p))
                 .collect();
             writes.sort();
             writes.dedup();
             for w in writes {
-                out.push_str(&format!("  mutates: {w}\n"));
+                out.push_str(&format!("  {w}\n"));
             }
         }
         rap_info!("{out}");
@@ -178,12 +276,16 @@ impl<'tcx> MutationAnalyzer<'tcx> {
                     api: self.tcx.def_path_str(*api),
                     flags: summary.flags,
                     mutations: {
-                        let mut v: Vec<JsonMutation> = summary
-                            .writes
+                        let mut v: Vec<JsonMutation> = self
+                            .absorbed_writes(summary)
                             .iter()
                             .map(|p| JsonMutation {
                                 place: self.render_place(*api, p),
-                                fields: Vec::new(), // Task 6 填充
+                                fields: self
+                                    .field_chain(*api, p)
+                                    .into_iter()
+                                    .map(|(ty, field, index)| JsonField { ty, field, index })
+                                    .collect(),
                             })
                             .collect();
                         v.sort_by(|a, b| a.place.cmp(&b.place));

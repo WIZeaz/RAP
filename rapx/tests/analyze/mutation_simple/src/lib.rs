@@ -121,6 +121,14 @@ pub unsafe fn raw_ptr_write(p: *mut i32) {
     unsafe { *p = 1 };
 }
 
+/// Task 6: whole-pointee write absorbs the field write in display (`*p`, not `*p.x`).
+pub unsafe fn whole_and_field(p: *mut Inner) {
+    unsafe {
+        (*p).x = 1;
+        *p = Inner { x: 0 };
+    }
+}
+
 /// Task 3: copy of a raw-pointer param.
 pub unsafe fn ptr_param_copy(p: *mut i32) {
     let q = p;

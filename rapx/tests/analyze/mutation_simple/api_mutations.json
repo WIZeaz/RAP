@@ -11,8 +11,14 @@
       },
       "mutations": [
         {
-          "place": "self.cell.value.value",
-          "fields": []
+          "place": "self.cell",
+          "fields": [
+            {
+              "ty": "S",
+              "field": "cell",
+              "index": 2
+            }
+          ]
         }
       ]
     },
@@ -27,8 +33,14 @@
       },
       "mutations": [
         {
-          "place": "self.cell.value.value",
-          "fields": []
+          "place": "self.cell",
+          "fields": [
+            {
+              "ty": "S",
+              "field": "cell",
+              "index": 2
+            }
+          ]
         }
       ]
     },
@@ -44,7 +56,13 @@
       "mutations": [
         {
           "place": "self.a",
-          "fields": []
+          "fields": [
+            {
+              "ty": "S",
+              "field": "a",
+              "index": 0
+            }
+          ]
         }
       ]
     },
@@ -60,7 +78,13 @@
       "mutations": [
         {
           "place": "self.buf",
-          "fields": []
+          "fields": [
+            {
+              "ty": "S",
+              "field": "buf",
+              "index": 4
+            }
+          ]
         }
       ]
     },
@@ -76,7 +100,13 @@
       "mutations": [
         {
           "place": "self.vec",
-          "fields": []
+          "fields": [
+            {
+              "ty": "S",
+              "field": "vec",
+              "index": 5
+            }
+          ]
         }
       ]
     },
@@ -103,7 +133,13 @@
       "mutations": [
         {
           "place": "self.rc",
-          "fields": []
+          "fields": [
+            {
+              "ty": "S",
+              "field": "rc",
+              "index": 6
+            }
+          ]
         }
       ]
     },
@@ -119,7 +155,13 @@
       "mutations": [
         {
           "place": "self.b",
-          "fields": []
+          "fields": [
+            {
+              "ty": "S",
+              "field": "b",
+              "index": 1
+            }
+          ]
         }
       ]
     },
@@ -135,7 +177,13 @@
       "mutations": [
         {
           "place": "self.a",
-          "fields": []
+          "fields": [
+            {
+              "ty": "S",
+              "field": "a",
+              "index": 0
+            }
+          ]
         }
       ]
     },
@@ -150,8 +198,19 @@
       },
       "mutations": [
         {
-          "place": "self.refcell_inner.value.value.x",
-          "fields": []
+          "place": "self.refcell_inner.x",
+          "fields": [
+            {
+              "ty": "S",
+              "field": "refcell_inner",
+              "index": 7
+            },
+            {
+              "ty": "Inner",
+              "field": "x",
+              "index": 0
+            }
+          ]
         }
       ]
     },
@@ -166,8 +225,14 @@
       },
       "mutations": [
         {
-          "place": "self.refcell.value.value",
-          "fields": []
+          "place": "self.refcell",
+          "fields": [
+            {
+              "ty": "S",
+              "field": "refcell",
+              "index": 3
+            }
+          ]
         }
       ]
     },
@@ -183,7 +248,13 @@
       "mutations": [
         {
           "place": "self.a",
-          "fields": []
+          "fields": [
+            {
+              "ty": "S",
+              "field": "a",
+              "index": 0
+            }
+          ]
         }
       ]
     },
@@ -299,6 +370,22 @@
         "unsupported_rvalue": false
       },
       "mutations": []
+    },
+    {
+      "api": "whole_and_field",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unknown_callee": false,
+        "unresolved_place": false,
+        "unsupported_rvalue": false
+      },
+      "mutations": [
+        {
+          "place": "*p",
+          "fields": []
+        }
+      ]
     }
   ]
 }

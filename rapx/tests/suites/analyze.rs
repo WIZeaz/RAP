@@ -820,6 +820,38 @@ fn mutation_refcell_value_chain_targets_inner() {
 }
 
 #[test]
+fn mutation_type_level_chain_text() {
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    let block = mutation_block(&output, "S::direct_field_write");
+    assert_contain(block, "mutates: self.a  (S::a)");
+    // Cell 字段的 UnsafeCell 尾跳被折叠：不出现 self.cell.value
+    let cell_block = mutation_block(&output, "S::cell_set");
+    assert_contain(cell_block, "mutates: self.cell  (S::cell)");
+    assert_not_contain(cell_block, ".value");
+}
+
+#[test]
+fn mutation_json_fields() {
+    let _ = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION_DUMP);
+    let json =
+        std::fs::read_to_string(project_path("analyze/mutation_simple").join("api_mutations.json"))
+            .expect("read api_mutations.json fail");
+    assert_contain(&json, "\"place\": \"self.a\"");
+    assert_contain(&json, "\"field\": \"a\"");
+    assert_contain(&json, "\"index\": 0");
+}
+
+#[test]
+fn mutation_whole_write_absorbs_field_write() {
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    // `(*p).x = 1; *p = Inner{..}` 同时写 (*_1) 与 (*_1).0：
+    // 显示层吸收后只出现整体写 *p，不出现 *p.x。
+    let block = mutation_block(&output, "whole_and_field");
+    assert_contain(block, "mutates: *p");
+    assert_not_contain(block, "mutates: *p.x");
+}
+
+#[test]
 fn mutation_via_helper_summary() {
     let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
     let block = mutation_block(&output, "S::via_helper");
