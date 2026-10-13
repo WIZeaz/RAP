@@ -157,3 +157,14 @@ extern "C" {
 pub unsafe fn unknown_callee_api(p: *mut i32) {
     unsafe { ffi_write(p) };
 }
+
+/// Fix round 1: mutual recursion (2-cycle) must terminate under Kleene
+/// iteration; both functions report the write and the recursion flag.
+pub fn m_a(x: &mut i32) {
+    m_b(x)
+}
+
+pub fn m_b(x: &mut i32) {
+    m_a(x);
+    *x = 1;
+}

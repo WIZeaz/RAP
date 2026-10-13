@@ -88,17 +88,19 @@ impl<'tcx> MutationQuery<'tcx> {
         self.depth.set(self.depth.get() + 1);
         let result = loop {
             let outer_hit = self.hit_in_progress.replace(false);
-            let new = Rc::new(super::dataflow::run_body_dataflow(self, def_id, generic_args));
+            let mut new = super::dataflow::run_body_dataflow(self, def_id, generic_args);
             let hit = self.hit_in_progress.get();
             self.hit_in_progress.set(outer_hit);
+            // Augment BEFORE the convergence comparison: the compared value must
+            // go through the same recursion-flag augmentation as the cached one.
+            // Otherwise a mutual cycle never converges — the nested callee reads
+            // this function's ∅ placeholder (always `recursion: false`) while
+            // the cache holds `recursion: true`, so `changed` stays true forever.
+            if hit {
+                new.flags.recursion = true;
+            }
+            let new = Rc::new(new);
             let changed = self.cache.borrow().get(&key).unwrap() != &new;
-            let new = if hit {
-                let mut n = (*new).clone();
-                n.flags.recursion = true;
-                Rc::new(n)
-            } else {
-                new
-            };
             self.cache.borrow_mut().insert(key, new.clone());
             if !changed || !hit {
                 break new;

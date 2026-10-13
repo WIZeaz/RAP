@@ -856,3 +856,17 @@ fn mutation_unknown_callee_flagged() {
     assert_contain(block, "unknown_callee: true");
     assert_not_contain(block, "mutates:");
 }
+
+#[test]
+fn mutation_mutual_recursion_terminates() {
+    // 2-cycle: m_a -> m_b -> m_a. The Kleene convergence check must compare
+    // like-for-like (recursion flag applied to BOTH the fresh value and the
+    // cached one), otherwise this never converges and the analyzer hangs.
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    let block_a = mutation_block(&output, "m_a");
+    assert_contain(block_a, "mutates: *x");
+    assert_contain(block_a, "recursion: true");
+    let block_b = mutation_block(&output, "m_b");
+    assert_contain(block_b, "mutates: *x");
+    assert_contain(block_b, "recursion: true");
+}

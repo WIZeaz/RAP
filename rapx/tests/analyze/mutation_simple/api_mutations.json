@@ -210,6 +210,38 @@
       "mutations": []
     },
     {
+      "api": "m_a",
+      "flags": {
+        "recursion": true,
+        "indirect_call": false,
+        "unknown_callee": false,
+        "unresolved_place": false,
+        "unsupported_rvalue": false
+      },
+      "mutations": [
+        {
+          "place": "*x",
+          "fields": []
+        }
+      ]
+    },
+    {
+      "api": "m_b",
+      "flags": {
+        "recursion": true,
+        "indirect_call": false,
+        "unknown_callee": false,
+        "unresolved_place": false,
+        "unsupported_rvalue": false
+      },
+      "mutations": [
+        {
+          "place": "*x",
+          "fields": []
+        }
+      ]
+    },
+    {
       "api": "ptr_param_copy",
       "flags": {
         "recursion": false,
