@@ -658,3 +658,37 @@ fn contract_call_penetration_vec() {
     assert_not_contain(block, "incomplete");
     assert_not_contain(block, "(arg");
 }
+
+// ===============Mutation Analysis Tests==============
+
+/// Extract the report block for one API: from its `API: <api>:` header to the
+/// next `API: ` header (or end of output). Empty string if the API is absent.
+fn mutation_block<'a>(output: &'a str, api: &str) -> &'a str {
+    let marker = format!("API: {api}:");
+    let Some(pos) = output.find(&marker) else { return "" };
+    let rest = &output[pos + marker.len()..];
+    match rest.find("API: ") {
+        Some(end) => &rest[..end],
+        None => rest,
+    }
+}
+
+#[test]
+fn mutation_report_header_and_glob() {
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    assert_contain(&output, "Mutation Report:");
+    let globbed = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION_GLOB);
+    // Glob keeps only matching APIs; nothing matches yet (no writes, no flags),
+    // so the globbed report has no API blocks at all.
+    assert_not_contain(&globbed, "API: ");
+}
+
+#[test]
+fn mutation_dump_json_creates_file() {
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION_DUMP);
+    assert_not_contain(&output, "Mutation Report:");
+    let json =
+        std::fs::read_to_string(project_path("analyze/mutation_simple").join("api_mutations.json"))
+            .expect("read api_mutations.json fail");
+    assert_contain(&json, "\"apis\"");
+}

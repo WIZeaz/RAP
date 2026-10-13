@@ -72,6 +72,20 @@ pub enum AnalysisKind {
         )]
         dump: Option<PathBuf>,
     },
+    /// field-sensitive mutation analysis: which argument fields each public API may write
+    Mutation {
+        /// glob pattern to filter API function names (e.g. "my_crate::*")
+        #[arg(long)]
+        glob: Option<String>,
+        /// dump the report as JSON.
+        /// default PATH = `./api_mutations.json`.
+        #[arg(
+            long,
+            default_missing_value = "./api_mutations.json",
+            value_name = "PATH"
+        )]
+        dump: Option<PathBuf>,
+    },
     /// generate dataflow graphs
     Dataflow {
         /// print debug information during dataflow analysis

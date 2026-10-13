@@ -5,6 +5,7 @@ pub mod callgraph;
 pub mod dataflow;
 pub mod extract;
 pub mod heap_ownership;
+pub mod mutation;
 pub mod naive_check;
 pub mod path;
 pub mod points_to;
