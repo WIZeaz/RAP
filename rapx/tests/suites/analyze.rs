@@ -759,3 +759,38 @@ fn mutation_dump_json_creates_file() {
             .expect("read api_mutations.json fail");
     assert_contain(&json, "\"apis\"");
 }
+
+#[test]
+fn mutation_cell_set_via_table() {
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    let block = mutation_block(&output, "S::cell_set");
+    assert_contain(block, "mutates: self.cell");
+}
+
+#[test]
+fn mutation_refcell_write_via_table() {
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    let block = mutation_block(&output, "S::refcell_write");
+    assert_contain(block, "mutates: self.refcell");
+}
+
+#[test]
+fn mutation_cell_as_ptr_write() {
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    let block = mutation_block(&output, "S::cell_as_ptr_write");
+    assert_contain(block, "mutates: self.cell");
+}
+
+#[test]
+fn mutation_rc_make_mut() {
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    let block = mutation_block(&output, "S::rc_make_mut");
+    assert_contain(block, "mutates: self.rc");
+}
+
+#[test]
+fn mutation_index_write_vec() {
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    let block = mutation_block(&output, "S::index_write_vec");
+    assert_contain(block, "mutates: self.vec");
+}

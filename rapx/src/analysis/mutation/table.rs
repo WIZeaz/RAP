@@ -5,6 +5,8 @@
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::TyCtxt;
 
+use crate::helpers::name::get_cleaned_def_path_name;
+
 /// A template place: start from parameter `base` (0-indexed), optionally
 /// deref once, then follow `fields`.
 #[derive(Clone, Copy, Debug)]
@@ -21,8 +23,122 @@ pub(crate) struct TableEntry {
     pub ret_derives: Vec<PlaceTemplate>,
 }
 
+const fn t(base: usize, deref: bool, fields: &'static [u32]) -> PlaceTemplate {
+    PlaceTemplate { base, deref, fields }
+}
+
+/// (*arg0) —— 整体 pointee
+const W_POINTEE0: &[PlaceTemplate] = &[t(0, true, &[])];
+/// (*arg0).0 —— 内部可变性类型的值字段（Cell/RefCell 的 UnsafeCell 字段）
+const W_FIELD0: &[PlaceTemplate] = &[t(0, true, &[0])];
+const R_POINTEE0: &[PlaceTemplate] = &[t(0, true, &[])];
+const R_FIELD0: &[PlaceTemplate] = &[t(0, true, &[0])];
+/// 两个 pointee 参数（swap 族）：(*arg0) 与 (*arg1)
+const W_POINTEE01: &[PlaceTemplate] = &[t(0, true, &[]), t(1, true, &[])];
+/// 两个参数的值字段（Cell/RefCell::swap）：(*arg0).0 与 (*arg1).0
+const W_FIELD0_SWAP: &[PlaceTemplate] = &[t(0, true, &[0]), t(1, true, &[0])];
+/// 仅第二个 pointee 参数（copy 族）：(*arg1)
+const W_POINTEE1: &[PlaceTemplate] = &[t(1, true, &[])];
+
+fn entry(writes: &'static [PlaceTemplate], ret_derives: &'static [PlaceTemplate]) -> TableEntry {
+    TableEntry {
+        writes: writes.to_vec(),
+        ret_derives: ret_derives.to_vec(),
+    }
+}
+
+/// cleaned path 的候选归一化（impl 段/类型段随 rustc 版本形态不一）：
+///   c1: 原样；c2: 去掉以 '<'/'{'/'[' 开头的段；c3: c2 再去掉类型段（首字母大写）。
+fn path_candidates(path: &str) -> Vec<String> {
+    let c1 = path.to_string();
+    let segs: Vec<&str> = path.split("::").collect();
+    let c2: Vec<&str> = segs
+        .iter()
+        .copied()
+        .filter(|s| !s.starts_with('<') && !s.starts_with('{') && !s.starts_with('['))
+        .collect();
+    let c3: Vec<&str> = c2
+        .iter()
+        .copied()
+        .filter(|s| !s.chars().next().is_some_and(char::is_uppercase))
+        .collect();
+    let mut out = vec![c1, c2.join("::"), c3.join("::")];
+    out.dedup();
+    out
+}
+
+/// 精确条目（键为 module::name 形式）。
+/// 注：`core::cell::get` 目前唯一对应 UnsafeCell::get；若未来加入 Cell::get
+///（纯读，无派生语义）需换用更精确的匹配。
+fn exact_entry(path: &str) -> Option<TableEntry> {
+    Some(match path {
+        // 内部可变性写（Cell::replace 与 RefCell::replace 模板相同）
+        "core::cell::set" | "core::cell::replace" => entry(W_FIELD0, &[]),
+        // Cell::swap 与 RefCell::swap 模板相同：两个 cell 的值互换
+        "core::cell::swap" => entry(W_FIELD0_SWAP, &[]),
+        // 内部可变性访问器
+        "core::cell::get" => entry(&[], R_POINTEE0),      // UnsafeCell::get
+        "core::cell::as_ptr" => entry(&[], R_FIELD0),     // Cell::as_ptr
+        "core::cell::get_mut" => entry(&[], R_POINTEE0),  // Cell::get_mut / RefCell::get_mut
+        "core::cell::borrow" | "core::cell::borrow_mut" => entry(&[], R_FIELD0),
+        "alloc::rc::make_mut" | "alloc::rc::get_mut" => entry(&[], R_POINTEE0),
+        "alloc::sync::make_mut" | "alloc::sync::get_mut" => entry(&[], R_POINTEE0),
+        // 裸写/交换原语
+        "core::ptr::write" | "core::ptr::mut_ptr::write" => entry(W_POINTEE0, &[]),
+        "core::ptr::write_volatile" | "core::ptr::mut_ptr::write_volatile" => {
+            entry(W_POINTEE0, &[])
+        }
+        "core::ptr::swap" | "core::ptr::mut_ptr::swap" | "core::mem::swap" => {
+            entry(W_POINTEE01, &[])
+        }
+        "core::ptr::copy" | "core::ptr::copy_nonoverlapping" => entry(W_POINTEE1, &[]),
+        "core::mem::replace" => entry(W_POINTEE0, &[]),
+        _ => return None,
+    })
+}
+
 /// Look up a callee in the table. None = analyze its MIR instead.
 pub(crate) fn lookup(tcx: TyCtxt<'_>, def_id: DefId) -> Option<TableEntry> {
-    let _ = (tcx, def_id);
-    None
+    let path = get_cleaned_def_path_name(tcx, def_id);
+    for cand in path_candidates(&path) {
+        if let Some(e) = exact_entry(&cand) {
+            return Some(e);
+        }
+    }
+    trait_fallback(tcx, def_id)
+}
+
+/// Index/IndexMut/Deref/DerefMut 的 impl 方法：返回值指向 *self（trait 语义
+/// 保证），对一切实现统一适用（RefMut/Box/Vec 索引/用户 Deref 类型全覆盖）。
+fn trait_fallback(tcx: TyCtxt<'_>, def_id: DefId) -> Option<TableEntry> {
+    use rustc_middle::ty::AssocContainer;
+    let item = tcx.opt_associated_item(def_id)?;
+    // 目标 trait 的 DefId：MIR 可能直接引用 trait 方法的 DefId（container ==
+    // Trait），也可能引用 impl 方法的 DefId（container == TraitImpl）。
+    // inherent impl（如 `impl S`）无 trait 语义；且在其上调用 `impl_trait_ref`
+    // 会触发 `impl_trait_header` 查询并 ICE，故直接排除。
+    let trait_did = match item.container {
+        AssocContainer::Trait => tcx.parent(def_id),
+        AssocContainer::TraitImpl(_) => {
+            let impl_did = tcx.parent(def_id);
+            tcx.impl_trait_ref(impl_did).skip_binder().def_id
+        }
+        AssocContainer::InherentImpl => return None,
+    };
+    let trait_path = get_cleaned_def_path_name(tcx, trait_did);
+    if !matches!(
+        trait_path.as_str(),
+        "core::ops::index::Index"
+            | "core::ops::index::IndexMut"
+            | "core::ops::deref::Deref"
+            | "core::ops::deref::DerefMut"
+    ) {
+        return None;
+    }
+    let name = tcx.item_name(def_id);
+    if matches!(name.as_str(), "index" | "index_mut" | "deref" | "deref_mut") {
+        Some(entry(&[], R_POINTEE0))
+    } else {
+        None
+    }
 }

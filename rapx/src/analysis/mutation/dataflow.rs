@@ -107,12 +107,104 @@ impl<'tcx> Analysis<'tcx> for MutationDataflow<'_, 'tcx> {
         terminator: &'mir Terminator<'tcx>,
         _location: Location,
     ) {
-        // Task 4/5 填充 call 处理；本 task 仅标记。
-        if let TerminatorKind::Call { func, destination, .. } = &terminator.kind {
-            state.derivation.remove(&destination.local);
-            if !matches!(func, Operand::Constant(c) if matches!(c.ty().kind(), rustc_middle::ty::TyKind::FnDef(..)))
-            {
-                state.flags.indirect_call = true;
+        let TerminatorKind::Call {
+            func,
+            args,
+            destination,
+            ..
+        } = &terminator.kind
+        else {
+            return;
+        };
+        state.derivation.remove(&destination.local);
+
+        use rustc_middle::ty::{self, EarlyBinder};
+        let Some((callee, raw_callee_args)) = (match func {
+            Operand::Constant(c) => match c.ty().kind() {
+                ty::FnDef(def_id, args) => Some((*def_id, *args)),
+                _ => None,
+            },
+            _ => None,
+        }) else {
+            state.flags.indirect_call = true;
+            return;
+        };
+        #[cfg(rapx_ge_99)]
+        let raw_callee_args = raw_callee_args.skip_binder();
+        let callee_args = self.tcx.instantiate_and_normalize_erasing_regions(
+            self.generic_args,
+            self.typing_env,
+            EarlyBinder::bind(self.tcx, raw_callee_args),
+        );
+        let summary = self.query.query_mutations(callee, callee_args);
+        state.flags.or_assign(&summary.flags);
+
+        // 预先解析每个实际参数的 pointee（callee 的 *arg_k 对应内存）。
+        let actuals: Vec<Option<FxHashSet<Place<'tcx>>>> = args
+            .iter()
+            .map(|a| {
+                let p = a.node.place()?;
+                let pointee = super::summary::append_projection(
+                    self.tcx,
+                    &p,
+                    &[rustc_middle::mir::PlaceElem::Deref],
+                )?;
+                match resolve_place(self.tcx, &state.derivation, self.arg_count, &pointee) {
+                    ResolveOutcome::Places(s) => Some(s),
+                    _ => None, // 常量实参/容器/未知：无法代入
+                }
+            })
+            .collect();
+
+        // 写入代入（单遍）：callee write 剥掉首个 Deref，拼到实际参数 pointee 上。
+        for w in &summary.writes {
+            let k = w.local.as_usize();
+            if k == 0 || k > actuals.len() {
+                continue;
+            }
+            if !matches!(
+                w.projection.first(),
+                Some(rustc_middle::mir::PlaceElem::Deref)
+            ) {
+                continue; // callee 局部写，不可观察
+            }
+            let Some(targets) = &actuals[k - 1] else { continue };
+            for a in targets {
+                match super::summary::append_projection(self.tcx, a, &w.projection[1..]) {
+                    Some(p) if is_observable(&p, self.arg_count) => {
+                        state.writes.insert(p);
+                    }
+                    Some(_) => {}
+                    None => state.flags.unresolved_place = true,
+                }
+            }
+        }
+
+        // 返回派生（仅表条目非空）：destination 派生自代入后的来源 place。
+        if !summary.ret_derives.is_empty() {
+            let mut d = FxHashSet::default();
+            for r in &summary.ret_derives {
+                let k = r.local.as_usize();
+                if k == 0 || k > args.len() {
+                    continue;
+                }
+                let Some(ap) = args[k - 1].node.place() else {
+                    continue;
+                };
+                let Some(combined) =
+                    super::summary::append_projection(self.tcx, &ap, &r.projection)
+                else {
+                    state.flags.unresolved_place = true;
+                    continue;
+                };
+                match resolve_place(self.tcx, &state.derivation, self.arg_count, &combined) {
+                    ResolveOutcome::Places(s) => d.extend(s),
+                    ResolveOutcome::ContainerOf(cd) => d.extend(cd),
+                    ResolveOutcome::Unknown => state.flags.unresolved_place = true,
+                }
+            }
+            if !d.is_empty() {
+                state.derivation.insert(destination.local, d);
             }
         }
     }
@@ -121,6 +213,19 @@ impl<'tcx> Analysis<'tcx> for MutationDataflow<'_, 'tcx> {
 impl<'a, 'tcx> MutationDataflow<'a, 'tcx> {
     /// 写入目标解析：deref 开头的 LHS → 签名 place，可观察才记录。
     fn record_write(&self, state: &mut MutationDomain<'tcx>, dst: &Place<'tcx>) {
+        use rustc_middle::mir::PlaceElem;
+        // spec 的 unsupported-projection 规则：投影出现 {Deref, Field, Downcast,
+        // Index 族} 以外的元素（如 OpaqueCast）时无法安全解析，标记后放弃。
+        let supported = dst.projection.iter().all(|e| {
+            matches!(
+                e,
+                PlaceElem::Deref | PlaceElem::Field(..) | PlaceElem::Downcast(..)
+            ) || super::summary::is_index_elem(&e)
+        });
+        if !supported {
+            state.flags.unresolved_place = true;
+            return;
+        }
         match resolve_place(self.tcx, &state.derivation, self.arg_count, dst) {
             ResolveOutcome::Places(ps) => {
                 for p in ps {
@@ -129,8 +234,8 @@ impl<'a, 'tcx> MutationDataflow<'a, 'tcx> {
                     }
                 }
             }
-            // 透过未派生指针的写入（目标与签名无关，如纯局部堆内存）：静默；
-            // 只有本应可解析却失败时才值得 flag——由 Task 3/4 的传播路径补充。
+            // 透过未派生指针的写入（目标与签名无关，如纯局部堆内存）：静默
+            // （缺派生的 Unknown 不是解析失败）。
             _ => {}
         }
     }

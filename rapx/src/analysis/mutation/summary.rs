@@ -1,9 +1,17 @@
 //! Mutation summary types and place utilities (spec §"数据类型").
 
+use rustc_abi::FieldIdx;
 use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hir::def_id::DefId;
 use rustc_middle::mir::{Local, Place, PlaceElem};
-use rustc_middle::ty::TyCtxt;
+use rustc_middle::ty::{GenericArgsRef, Ty, TyCtxt, TyKind};
 use serde::Serialize;
+
+use super::table::{PlaceTemplate, TableEntry};
+use crate::analysis::alias::adt_from_ty;
+
+#[cfg(not(rapx_has_skip_norm_wip))]
+use crate::compat::SkipNormWip;
 
 /// Cap on projection-chain length after substitution: bounds the place
 /// universe so loop-carried derivation cannot diverge.
@@ -96,6 +104,75 @@ pub(crate) fn append_projection<'tcx>(
         local: place.local,
         projection: tcx.mk_place_elems(&elems),
     })
+}
+
+/// 剥一层 Ref/RawPtr/Box，返回内部类型。pub(crate)：Task 6 的类型链 walker 复用。
+pub(crate) fn peel_ptr<'tcx>(ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+    match ty.kind() {
+        TyKind::Ref(_, inner, _) | TyKind::RawPtr(inner, _) => Some(*inner),
+        _ if ty.is_box() => ty.boxed_ty(),
+        _ => None,
+    }
+}
+
+/// 把模板实例化为 callee frame 的 Place（Field 投影需要真实 Ty）。
+fn instantiate_template<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    callee: DefId,
+    callee_args: GenericArgsRef<'tcx>,
+    t: &PlaceTemplate,
+) -> Option<Place<'tcx>> {
+    // `instantiate` 返回 `Unnormalized<..>`（rustc ≥ 1.99 的 lazy-normalization
+    // 包装），需 `skip_norm_wip` 解包为 Binder<FnSig>；inputs 走 Binder 辅助
+    // 方法（与 helpers/name.rs parse_outside_signature 同型）。
+    let sig = tcx.fn_sig(callee).instantiate(tcx, callee_args).skip_norm_wip();
+    let inputs = sig.inputs().skip_binder();
+    let mut ty = *inputs.get(t.base)?;
+    let mut elems: Vec<PlaceElem<'tcx>> = Vec::new();
+    if t.deref {
+        ty = peel_ptr(ty)?;
+        elems.push(PlaceElem::Deref);
+    }
+    for &f in t.fields {
+        let (adt_did, args) = adt_from_ty(ty)?;
+        let adt = tcx.adt_def(adt_did);
+        let field = adt.all_fields().nth(f as usize)?;
+        // 复用仓库既有 helper（alias 模块同款），避免 FieldDef::ty 的版本差异。
+        let fty = crate::helpers::mir_utils::field_ty(tcx, field, args);
+        elems.push(PlaceElem::Field(FieldIdx::from_usize(f as usize), fty));
+        ty = fty;
+    }
+    Some(Place {
+        local: Local::from_usize(t.base + 1),
+        projection: tcx.mk_place_elems(&elems),
+    })
+}
+
+/// 表条目 → callee frame 的 MutationSummary。
+pub(crate) fn instantiate_templates<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    callee: DefId,
+    callee_args: GenericArgsRef<'tcx>,
+    entry: &TableEntry,
+) -> MutationSummary<'tcx> {
+    let mut out = MutationSummary::default();
+    for t in &entry.writes {
+        match instantiate_template(tcx, callee, callee_args, t) {
+            Some(p) => {
+                out.writes.insert(p);
+            }
+            None => out.flags.unresolved_place = true,
+        }
+    }
+    for t in &entry.ret_derives {
+        match instantiate_template(tcx, callee, callee_args, t) {
+            Some(p) => {
+                out.ret_derives.insert(p);
+            }
+            None => out.flags.unresolved_place = true,
+        }
+    }
+    out
 }
 
 /// Result of resolving a MIR place to signature-rooted places.
