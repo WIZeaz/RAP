@@ -17,6 +17,11 @@ use crate::compat::SkipNormWip;
 /// universe so loop-carried derivation cannot diverge.
 pub(crate) const MAX_PROJ_LEN: usize = 8;
 
+/// Cap on how many single-field ADT hops a pointer-wrapper chain may take.
+/// Bounds the walk (`Box -> Unique -> NonNull -> *const`) on pathological
+/// self-referential definitions.
+pub(crate) const MAX_PTR_WRAPPER_DEPTH: usize = 4;
+
 /// Coverage annotations (NOT an error type): `writes` always holds; flags only
 /// record known gaps. Kept as a struct (not Result) because the dataflow join
 /// and call-chain propagation are component-wise unions.
@@ -113,6 +118,66 @@ pub(crate) fn peel_ptr<'tcx>(ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
         _ if ty.is_box() => ty.boxed_ty(),
         _ => None,
     }
+}
+
+/// 指针包裹链判定（C1）：`Ref`/`RawPtr` 之外，"单字段（非 enum/union）ADT 逐层
+/// 下降到 `RawPtr`"的结构也算指针，如 std 的 `Unique -> NonNull -> *const`。
+/// `Box` 解引用在这些工具链上降级为 `load (box.0: Unique<T>)` +
+/// `BoxDerefTransmute` cast，只认 `Box` 本身会断链。`Box` 自身也计入
+/// （`Box -> Unique -> NonNull -> *const`）。
+///
+/// 同时供三处共用：Use/Cast 派生 gate、表外 callee 的逃逸标记（I2）、显示层
+/// 的内部字段 hop 折叠（避免输出 `*b.0` / `boxed::Box::0`）。
+pub(crate) fn is_ptr_wrapper_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
+    let peel_pat = |ty: Ty<'tcx>| match ty.kind() {
+        TyKind::Pat(inner, _) => *inner,
+        _ => ty,
+    };
+    let mut ty = peel_pat(ty);
+    if ty.is_box() {
+        return true;
+    }
+    for _ in 0..MAX_PTR_WRAPPER_DEPTH {
+        // 只看顶层 ADT：`adt_from_ty` 会剥 Ref/RawPtr，但“指向包裹的引用”
+        // 不是包裹本身。
+        let TyKind::Adt(adt, args) = ty.kind() else {
+            return false;
+        };
+        let (adt, args) = (*adt, *args);
+        if adt.is_enum() || adt.is_union() {
+            return false;
+        }
+        // PhantomData 标记字段不算数据字段（`Unique<T>` = pointer + PhantomData）。
+        let variant = adt.non_enum_variant();
+        let mut data_fields = variant.fields.iter().filter(|f| {
+            !matches!(
+                crate::helpers::mir_utils::field_ty(tcx, f, args).kind(),
+                TyKind::Adt(inner, _)
+                    if crate::helpers::name::get_cleaned_def_path_name(tcx, inner.did())
+                        == "core::marker::PhantomData"
+            )
+        });
+        let Some(field) = data_fields.next() else {
+            return false;
+        };
+        if data_fields.next().is_some() {
+            return false;
+        }
+        let fty = peel_pat(crate::helpers::mir_utils::field_ty(tcx, field, args));
+        match fty.kind() {
+            // `NonNull<T>` 的字段是 `*const T`（或 `pattern_type!(*const T is !null)`）；
+            // 在较新 nightly 上该字段类型也可能被规范化成基础类型。
+            TyKind::RawPtr(..) => return true,
+            TyKind::Adt(..) => ty = fty,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// 指针型判定：`Ref`/`RawPtr`/`Box` 或指针包裹链（见 `is_ptr_wrapper_ty`）。
+pub(crate) fn is_ptr_like_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
+    matches!(ty.kind(), TyKind::Ref(..) | TyKind::RawPtr(..)) || is_ptr_wrapper_ty(tcx, ty)
 }
 
 /// 透明包装（`Cell` / `RefCell` / `UnsafeCell`）的 `value` 字段跳：返回

@@ -12,8 +12,12 @@ use rustc_mir_dataflow::{Analysis, Forward, JoinSemiLattice};
 
 use super::query::MutationQuery;
 use super::summary::{
-    Incompleteness, MutationSummary, ResolveOutcome, is_observable, resolve_place,
+    Incompleteness, MutationSummary, ResolveOutcome, is_observable, is_ptr_like_ty,
+    is_ptr_wrapper_ty, resolve_place,
 };
+
+#[cfg(not(rapx_has_skip_norm_wip))]
+use crate::compat::SkipNormWip;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct MutationDomain<'tcx> {
@@ -27,8 +31,14 @@ impl<'tcx> JoinSemiLattice for MutationDomain<'tcx> {
     fn join(&mut self, other: &Self) -> bool {
         let mut changed = false;
         for (local, set) in &other.derivation {
-            // 空集不物化条目：entry() 会插入一个空 set，而那不算“改变”。
             if set.is_empty() {
+                // 空派生条目是 Call transfer 种下的“逃逸指针” marker（I2）。
+                // 必须与普通派生一样跨 block 传播，否则写穿逃逸指针的语句
+                // 会静默漏 flag；首次物化按 lattice 增长计入 changed。
+                if !self.derivation.contains_key(local) {
+                    self.derivation.insert(*local, FxHashSet::default());
+                    changed = true;
+                }
                 continue;
             }
             let entry = self.derivation.entry(*local).or_default();
@@ -49,7 +59,6 @@ impl<'tcx> DebugWithContext<MutationDataflow<'_, 'tcx>> for MutationDomain<'tcx>
 
 pub(crate) struct MutationDataflow<'a, 'tcx> {
     pub(crate) tcx: TyCtxt<'tcx>,
-    pub(crate) def_id: DefId,
     pub(crate) generic_args: GenericArgsRef<'tcx>,
     pub(crate) typing_env: TypingEnv<'tcx>,
     pub(crate) arg_count: usize,
@@ -84,11 +93,11 @@ impl<'tcx> Analysis<'tcx> for MutationDataflow<'_, 'tcx> {
                     self.record_write(state, dst);
                 } else if dst.projection.is_empty() {
                     // 纯 local 写：先 kill 旧派生，再按 rvalue 重新播种。
+                    // 空集合也写入：它是 Call transfer 种下的“逃逸指针” marker，
+                    // 随指针 copy/reborrow 继续传播（I2），由 record_write 消费。
                     state.derivation.remove(&dst.local);
                     if let Some(d) = self.derive_from_rvalue(state, rvalue) {
-                        if !d.is_empty() {
-                            state.derivation.insert(dst.local, d);
-                        }
+                        state.derivation.insert(dst.local, d);
                     }
                 }
                 // 投影非空且非 Deref 开头（local 的部分写）：不记录，也不动派生表
@@ -139,6 +148,14 @@ impl<'tcx> Analysis<'tcx> for MutationDataflow<'_, 'tcx> {
         let summary = self.query.query_mutations(callee, callee_args);
         state.flags.or_assign(&summary.flags);
 
+        // I2：callee 返回指针型值但无表内 ret 派生（表外访问器）→ destination
+        // 指向未知内存。种一个空派生条目作为“逃逸指针” marker：写穿它的语句
+        // 在 record_write 里置 unresolved_place（spec 的 漏报+flag），并随指针
+        // copy/reborrow 继续传播。
+        if summary.ret_derives.is_empty() && self.callee_returns_ptr(callee, callee_args) {
+            state.derivation.insert(destination.local, FxHashSet::default());
+        }
+
         // 预先解析每个实际参数的 pointee（callee 的 *arg_k 对应内存）。
         let actuals: Vec<Option<FxHashSet<Place<'tcx>>>> = args
             .iter()
@@ -169,6 +186,12 @@ impl<'tcx> Analysis<'tcx> for MutationDataflow<'_, 'tcx> {
                 continue; // callee 局部写，不可观察
             }
             let Some(targets) = &actuals[k - 1] else { continue };
+            if targets.is_empty() {
+                // 空目标集合仅来自逃逸指针 marker（实参指向未知）：
+                // callee 的写无法代入签名 place → 已知缺口。
+                state.flags.unresolved_place = true;
+                continue;
+            }
             for a in targets {
                 match super::summary::append_projection(self.tcx, a, &w.projection[1..]) {
                     Some(p) if is_observable(&p, self.arg_count) => {
@@ -183,6 +206,8 @@ impl<'tcx> Analysis<'tcx> for MutationDataflow<'_, 'tcx> {
         // 返回派生（仅表条目非空）：destination 派生自代入后的来源 place。
         if !summary.ret_derives.is_empty() {
             let mut d = FxHashSet::default();
+            // 来源实参指向未知（逃逸 marker）时返回指针同样逃逸。
+            let mut escaped = false;
             for r in &summary.ret_derives {
                 let k = r.local.as_usize();
                 if k == 0 || k > args.len() {
@@ -198,13 +223,21 @@ impl<'tcx> Analysis<'tcx> for MutationDataflow<'_, 'tcx> {
                     continue;
                 };
                 match resolve_place(self.tcx, &state.derivation, self.arg_count, &combined) {
-                    ResolveOutcome::Places(s) => d.extend(s),
-                    ResolveOutcome::ContainerOf(cd) => d.extend(cd),
+                    ResolveOutcome::Places(s) => {
+                        escaped |= s.is_empty();
+                        d.extend(s);
+                    }
+                    ResolveOutcome::ContainerOf(cd) => {
+                        escaped |= cd.is_empty();
+                        d.extend(cd);
+                    }
                     ResolveOutcome::Unknown => state.flags.unresolved_place = true,
                 }
             }
             if !d.is_empty() {
                 state.derivation.insert(destination.local, d);
+            } else if escaped {
+                state.derivation.insert(destination.local, FxHashSet::default());
             }
         }
     }
@@ -228,6 +261,12 @@ impl<'a, 'tcx> MutationDataflow<'a, 'tcx> {
         }
         match resolve_place(self.tcx, &state.derivation, self.arg_count, dst) {
             ResolveOutcome::Places(ps) => {
+                if ps.is_empty() {
+                    // 空派生集合只来自 Call transfer 的逃逸指针 marker（表外
+                    // 返回指针的 callee）：写穿它解析不到签名 place → 已知缺口。
+                    state.flags.unresolved_place = true;
+                    return;
+                }
                 for p in ps {
                     if is_observable(&p, self.arg_count) {
                         state.writes.insert(p);
@@ -258,13 +297,15 @@ impl<'a, 'tcx> MutationDataflow<'a, 'tcx> {
             Rvalue::Use(op, ..) | Rvalue::Cast(_, op, _) => {
                 let src = op.place()?;
                 let ty = src.ty(&body.local_decls, self.tcx).ty;
-                let ptr_like = matches!(
-                    ty.kind(),
-                    rustc_middle::ty::TyKind::Ref(..) | rustc_middle::ty::TyKind::RawPtr(..)
-                ) || ty.is_box();
-                if !ptr_like {
+                // C1：指针包裹链（Box/Unique/NonNull）也按指针派生 —— Box 解引用
+                // 降级为 `load (box.0: Unique<T>)` + `BoxDerefTransmute` cast。
+                if !is_ptr_like_ty(self.tcx, ty) {
                     return None;
                 }
+                // 指针包裹字段 load 规范化：加载出的指针与其包裹者指向同一内存，
+                // 剥掉尾部包裹字段 hop（`(*_1).0` → `(*_1)`）再解析，使
+                // `++ [Deref]` 落到包裹者 pointee（盒内容），而非 `*b.0`。
+                let src = strip_ptr_wrapper_hops(self.tcx, body, src);
                 match resolve_place(self.tcx, &state.derivation, self.arg_count, &src) {
                     // 从签名 place load 出的指针：pointee = *Q
                     ResolveOutcome::Places(s) => {
@@ -286,6 +327,41 @@ impl<'a, 'tcx> MutationDataflow<'a, 'tcx> {
             _ => None,
         }
     }
+
+    /// callee 的返回类型是否为指针型（Ref/RawPtr/Box/指针包裹链）——
+    /// I2 逃逸标记的 gate：只有返回指针的表外 callee 才种 marker。
+    fn callee_returns_ptr(&self, callee: DefId, callee_args: GenericArgsRef<'tcx>) -> bool {
+        let sig = self
+            .tcx
+            .fn_sig(callee)
+            .instantiate(self.tcx, callee_args)
+            .skip_norm_wip();
+        is_ptr_like_ty(self.tcx, sig.output().skip_binder())
+    }
+}
+
+/// 指针包裹的字段 load 规范化：`P = Q.f` 中若 `Q` 本身是指针（Box 或单字段
+/// 包裹链），则 `P` 与 `Q` 指向同一内存。剥掉尾部这类字段 hop 后再走常规
+/// load 解析（`(*_1).0` 解析 `(*_1)` 再 `++ [Deref]` → `*(*_1)` 盒内容），
+/// 避免生成 `*b.0` 这类畸形 place。仅当父 place 类型是指针时剥离，普通结构体
+/// 的字段（如 `self.boxed`）不受影响。
+fn strip_ptr_wrapper_hops<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    mut place: Place<'tcx>,
+) -> Place<'tcx> {
+    use rustc_middle::mir::PlaceElem;
+    while let Some(PlaceElem::Field(..)) = place.projection.last() {
+        let parent = Place {
+            local: place.local,
+            projection: tcx.mk_place_elems(&place.projection[..place.projection.len() - 1]),
+        };
+        if !is_ptr_wrapper_ty(tcx, parent.ty(&body.local_decls, tcx).ty) {
+            break;
+        }
+        place = parent;
+    }
+    place
 }
 
 /// Forward 提取：writes 单调不减，取所有 block 出口状态的并集
@@ -300,7 +376,6 @@ pub(crate) fn run_body_dataflow<'tcx>(
     let typing_env = TypingEnv::post_analysis(tcx, def_id);
     let analysis = MutationDataflow {
         tcx,
-        def_id,
         generic_args,
         typing_env,
         arg_count: body.arg_count,

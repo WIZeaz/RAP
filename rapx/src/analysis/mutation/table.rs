@@ -103,6 +103,29 @@ fn exact_entry(path: &str) -> Option<TableEntry> {
         }
         "core::ptr::copy" | "core::ptr::copy_nonoverlapping" => entry(W_POINTEE1, &[]),
         "core::mem::replace" => entry(W_POINTEE0, &[]),
+        // 索引访问器（配合截断近似）：返回指向 *arg0（切片/容器）元素的指针。
+        // `[T]::get_mut`/`get_unchecked_mut`/`first_mut`/`last_mut` 的 impl 段在
+        // cleaned path 里被 c2/c3 归一化抹掉；`Vec::get_unchecked_mut` 同理。
+        "core::slice::get_mut"
+        | "core::slice::get_unchecked_mut"
+        | "core::slice::first_mut"
+        | "core::slice::last_mut"
+        | "alloc::vec::get_unchecked_mut" => entry(&[], R_POINTEE0),
+        // 原子操作（C2(b)）：Atomic*::{store, swap, fetch_*, compare_exchange*}。
+        // 全部只写 `*arg0`（自身内存）；c3 归一化抹掉类型段，所有 Atomic*
+        // 类型折叠为同一键（与 core::cell::* 行同理）。free fn
+        // `atomic_store`/`atomic_swap`（core 私有原语）同模板。
+        "core::sync::atomic::store"
+        | "core::sync::atomic::swap"
+        | "core::sync::atomic::fetch_add"
+        | "core::sync::atomic::fetch_sub"
+        | "core::sync::atomic::fetch_and"
+        | "core::sync::atomic::fetch_or"
+        | "core::sync::atomic::fetch_xor"
+        | "core::sync::atomic::compare_exchange"
+        | "core::sync::atomic::compare_exchange_weak"
+        | "core::sync::atomic::atomic_store"
+        | "core::sync::atomic::atomic_swap" => entry(W_POINTEE0, &[]),
         _ => return None,
     })
 }

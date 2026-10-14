@@ -125,6 +125,13 @@ impl<'tcx> MutationAnalyzer<'tcx> {
                     };
                 }
                 PlaceElem::Field(field, fty) => {
+                    // 指针包裹（Box / Unique / NonNull 等）的内部字段 hop 折叠：
+                    // 不渲染 `.0`，避免输出 `*b.0` / `boxed::Box::0`
+                    // （与 field_chain 同一判定）。
+                    if summary::is_ptr_wrapper_ty(self.tcx, ty) {
+                        ty = fty;
+                        continue;
+                    }
                     // std 透明包裹（Cell/RefCell/UnsafeCell）的 hop 折叠：不渲染
                     // `.value`，直接下降（与 field_chain 同一判定）。
                     if let rustc_middle::ty::TyKind::Adt(adt, _) = ty.kind() {
@@ -171,6 +178,12 @@ impl<'tcx> MutationAnalyzer<'tcx> {
                     None => break,
                 },
                 PlaceElem::Field(field, fty) => {
+                    // 指针包裹（Box / Unique / NonNull）内部字段 hop 折叠：不记录
+                    // 类型层字段（避免 `boxed::Box::0`）。
+                    if summary::is_ptr_wrapper_ty(self.tcx, ty) {
+                        ty = fty;
+                        continue;
+                    }
                     let Some((adt_did, _)) = crate::analysis::alias::adt_from_ty(ty) else {
                         break;
                     };

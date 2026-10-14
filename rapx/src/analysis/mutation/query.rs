@@ -68,6 +68,23 @@ impl<'tcx> MutationQuery<'tcx> {
             return result;
         }
 
+        // C2(a)：编译器 intrinsic（如 std::intrinsics::atomic_store /
+        // volatile_store）。它们的 MIR 只是效果为空的内建桩（真实效果在
+        // codegen 后端），照常分析会得到“无写”的假摘要且不带任何 flag ——
+        // 违反“未标注即完整”契约。表未收录时一律按无 MIR callee 处理：
+        // 空 writes + unknown_callee。
+        if self.tcx.intrinsic(def_id).is_some() {
+            let result = Rc::new(MutationSummary {
+                flags: Incompleteness {
+                    unknown_callee: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            self.cache.borrow_mut().insert(key, result.clone());
+            return result;
+        }
+
         if !self.tcx.is_mir_available(def_id) {
             let result = Rc::new(MutationSummary {
                 flags: Incompleteness {
