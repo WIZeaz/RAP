@@ -103,9 +103,10 @@ impl<'tcx> ApiContractsAnalyzer<'tcx> {
         contracts: &ApiContracts<'tcx>,
     ) -> Vec<(String, Option<String>, Vec<String>)> {
         let names = self.param_names(api);
+        let body = self.tcx.optimized_mir(api);
         let mut out: Vec<(String, Option<String>, Vec<String>)> = Vec::new();
         for c in &contracts.contracts {
-            let text = render_contract(c, &names);
+            let text = render_contract(self.tcx, body, c, &names);
             let origin = c
                 .origin
                 .as_ref()

@@ -338,7 +338,17 @@ pub(crate) fn contracts_from_property<'tcx>(
     out
 }
 
-fn render_place(place: &Place<'_>, param_names: &[String]) -> String {
+/// Render a place, resolving field projections to field *names* by walking
+/// the base type along the projection chain (params/locals types come from
+/// `body.local_decls`). Falls back to the numeric index for tuples, enums
+/// without a preceding `Downcast`, or any type we cannot resolve.
+fn render_place<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &rustc_middle::mir::Body<'tcx>,
+    place: &Place<'tcx>,
+    param_names: &[String],
+) -> String {
+    use rustc_middle::ty::TyKind;
     let idx = place.local.as_usize();
     let mut s = if idx == 0 {
         "ret".to_string()
@@ -348,72 +358,123 @@ fn render_place(place: &Place<'_>, param_names: &[String]) -> String {
             .cloned()
             .unwrap_or_else(|| format!("arg{}", idx - 1))
     };
+    let mut ty = body.local_decls[place.local].ty;
+    // Variant selected by a preceding Downcast (for enum field lookup).
+    let mut variant: Option<rustc_abi::VariantIdx> = None;
     for elem in place.projection.iter() {
         match elem {
-            PlaceElem::Field(i, _) => s.push_str(&format!(".{}", i.as_usize())),
-            PlaceElem::Deref => s = format!("*({s})"),
-            PlaceElem::Downcast(_, v) => s.push_str(&format!(" as variant#{}", v.as_usize())),
+            PlaceElem::Field(i, field_ty) => {
+                let base = ty.peel_refs();
+                let name = if let TyKind::Adt(adt, _) = base.kind() {
+                    let v = match (variant, adt.is_enum()) {
+                        (Some(v), _) => Some(v),
+                        (None, false) => Some(rustc_abi::VariantIdx::ZERO),
+                        (None, true) => None,
+                    };
+                    v.and_then(|v| {
+                        adt.variant(v)
+                            .fields
+                            .get(rustc_abi::FieldIdx::from_usize(i.as_usize()))
+                    })
+                    .map(|f| f.name.to_string())
+                } else {
+                    None
+                };
+                match name {
+                    Some(n) => s.push_str(&format!(".{n}")),
+                    None => s.push_str(&format!(".{}", i.as_usize())),
+                }
+                variant = None;
+                ty = field_ty;
+            }
+            PlaceElem::Deref => {
+                s = format!("*({s})");
+                ty = ty.builtin_deref(true).unwrap_or(ty);
+            }
+            PlaceElem::Downcast(_, v) => {
+                variant = Some(v);
+                s.push_str(&format!(" as variant#{}", v.as_usize()));
+            }
             _ => s.push_str(".?"),
         }
     }
+    let _ = tcx;
     s
 }
 
-pub(crate) fn render_expr(expr: &CNumExpr<'_>, param_names: &[String]) -> String {
+pub(crate) fn render_expr<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &rustc_middle::mir::Body<'tcx>,
+    expr: &CNumExpr<'tcx>,
+    param_names: &[String],
+) -> String {
     match expr {
-        CNumExpr::Place(p) => render_place(p, param_names),
+        CNumExpr::Place(p) => render_place(tcx, body, p, param_names),
         CNumExpr::Const(n) => n.to_string(),
         CNumExpr::SizeOf(t) => format!("size_of({t})"),
         CNumExpr::AlignOf(t) => format!("align_of({t})"),
-        CNumExpr::Len(inner) => format!("len({})", render_expr(inner, param_names)),
+        CNumExpr::Len(inner) => format!("len({})", render_expr(tcx, body, inner, param_names)),
         CNumExpr::Binary { op, lhs, rhs } => format!(
             "{} {:?} {}",
-            render_expr(lhs, param_names),
+            render_expr(tcx, body, lhs, param_names),
             op,
-            render_expr(rhs, param_names)
+            render_expr(tcx, body, rhs, param_names)
         ),
     }
 }
 
 /// `Kind(arg0, arg1, ...)`; ValidNum renders its predicates.
-pub(crate) fn render_contract(c: &ApiContract<'_>, param_names: &[String]) -> String {
+pub(crate) fn render_contract<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &rustc_middle::mir::Body<'tcx>,
+    c: &ApiContract<'tcx>,
+    param_names: &[String],
+) -> String {
     use ApiContractKind as K;
     match &c.kind {
-        K::NonNull { ptr } => format!("NonNull({})", render_expr(ptr, param_names)),
+        K::NonNull { ptr } => format!("NonNull({})", render_expr(tcx, body, ptr, param_names)),
         K::Allocated { ptr, ty, len } => format!(
             "Allocated({}, {}, {})",
-            render_expr(ptr, param_names),
+            render_expr(tcx, body, ptr, param_names),
             ty,
-            render_expr(len, param_names)
+            render_expr(tcx, body, len, param_names)
         ),
         K::InBound { ptr, ty, len } => format!(
             "InBound({}, {}, {})",
-            render_expr(ptr, param_names),
+            render_expr(tcx, body, ptr, param_names),
             ty,
-            render_expr(len, param_names)
+            render_expr(tcx, body, len, param_names)
         ),
         K::Init { ptr, ty, len } => format!(
             "Init({}, {}, {})",
-            render_expr(ptr, param_names),
+            render_expr(tcx, body, ptr, param_names),
             ty,
-            render_expr(len, param_names)
+            render_expr(tcx, body, len, param_names)
         ),
-        K::Align { ptr, ty } => format!("Align({}, {})", render_expr(ptr, param_names), ty),
+        K::Align { ptr, ty } => format!(
+            "Align({}, {})",
+            render_expr(tcx, body, ptr, param_names),
+            ty
+        ),
         K::ValidNum { target, predicates } => {
             let preds = predicates
                 .iter()
                 .map(|p| {
                     format!(
                         "{} {:?} {}",
-                        render_expr(&p.lhs, param_names),
+                        render_expr(tcx, body, &p.lhs, param_names),
                         p.op,
-                        render_expr(&p.rhs, param_names)
+                        render_expr(tcx, body, &p.rhs, param_names)
                     )
                 })
                 .collect::<Vec<_>>()
                 .join(" && ");
             match target {
-                Some(t) => format!("ValidNum({}, {})", render_expr(t, param_names), preds),
+                Some(t) => format!(
+                    "ValidNum({}, {})",
+                    render_expr(tcx, body, t, param_names),
+                    preds
+                ),
                 None => format!("ValidNum({preds})"),
             }
         }
