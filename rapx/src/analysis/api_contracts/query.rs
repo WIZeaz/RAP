@@ -9,7 +9,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use rustc_hir::def_id::DefId;
-use rustc_middle::ty::{GenericArgsRef, TyCtxt};
+use rustc_middle::ty::{GenericArgsRef, TyCtxt, TypingEnv};
 
 use super::contract::{ApiContracts, Incompleteness, contracts_from_property};
 use crate::compat::{FxHashMap, FxHashSet};
@@ -40,10 +40,34 @@ impl<'tcx> ContractQuery<'tcx> {
         }
     }
 
+    /// Entry point for fresh (non-recursive) queries. The typing env is
+    /// derived from `def_id` itself; this is only correct when
+    /// `generic_args` are well-formed in `def_id`'s own env (e.g. identity
+    /// args for the API under analysis).
     pub(crate) fn query_contracts(
         &self,
         def_id: DefId,
         generic_args: GenericArgsRef<'tcx>,
+    ) -> Rc<ApiContracts<'tcx>> {
+        let typing_env = TypingEnv::post_analysis(self.tcx, def_id);
+        self.query_contracts_in(def_id, generic_args, typing_env)
+    }
+
+    /// Recursive query with an explicit typing env.
+    ///
+    /// `typing_env` must be the env in which `generic_args` are well-formed —
+    /// for interprocedural recursion that is the ROOT caller's env, NOT
+    /// `def_id`'s own env: the args were instantiated into the caller's
+    /// context and may mention the root function's type parameters behind
+    /// projections (e.g. `Self := <T as IntoIterator>::IntoIter` when the
+    /// root calls `Iterator::for_each`). Normalizing such types in the
+    /// nested function's own env ICEs ("Failed to normalize"), because the
+    /// bounds that make those projections well-formed live in the root env.
+    pub(crate) fn query_contracts_in(
+        &self,
+        def_id: DefId,
+        generic_args: GenericArgsRef<'tcx>,
+        typing_env: TypingEnv<'tcx>,
     ) -> Rc<ApiContracts<'tcx>> {
         let key = (def_id, generic_args);
         if let Some(hit) = self.cache.borrow().get(&key) {
@@ -104,7 +128,7 @@ impl<'tcx> ContractQuery<'tcx> {
         self.depth.set(self.depth.get() + 1);
         let result = loop {
             let outer_hit = self.hit_in_progress.replace(false);
-            let new = Rc::new(self.analyze_body(def_id, generic_args));
+            let new = Rc::new(self.analyze_body(def_id, generic_args, typing_env));
             let hit = self.hit_in_progress.get();
             self.hit_in_progress.set(outer_hit);
             let changed = !semantically_same(self.cache.borrow().get(&key).unwrap(), &new);
@@ -128,12 +152,17 @@ impl<'tcx> ContractQuery<'tcx> {
 
     /// Intraprocedural backward dataflow over `def_id`'s optimized MIR,
     /// extracting signature-view contracts at IN[START_BLOCK].
+    ///
+    /// `typing_env` is the env `generic_args` are well-formed in (see
+    /// [`Self::query_contracts_in`]); it — not `def_id`'s own env — is used
+    /// for every instantiation/normalization inside the dataflow.
     fn analyze_body(
         &self,
         def_id: DefId,
         generic_args: GenericArgsRef<'tcx>,
+        typing_env: TypingEnv<'tcx>,
     ) -> ApiContracts<'tcx> {
-        super::dataflow::run_body_dataflow(self, def_id, generic_args)
+        super::dataflow::run_body_dataflow(self, def_id, generic_args, typing_env)
     }
 }
 

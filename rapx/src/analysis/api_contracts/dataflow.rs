@@ -466,7 +466,9 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
             state.flags.indirect_call = true;
             return;
         };
-        let callee_contracts = self.query.query_contracts(callee, callee_args);
+        let callee_contracts = self
+            .query
+            .query_contracts_in(callee, callee_args, self.typing_env);
         // Propagate flags upward.
         state.flags.recursion |= callee_contracts.flags.recursion;
         state.flags.indirect_call |= callee_contracts.flags.indirect_call;
@@ -585,6 +587,11 @@ fn projections_compatible(a: &[PlaceElem<'_>], b: &[PlaceElem<'_>]) -> bool {
 /// Run the fixpoint over `def_id`'s optimized MIR and extract the
 /// signature-view contracts from IN[START_BLOCK].
 ///
+/// `typing_env` is the env `generic_args` are well-formed in (the ROOT
+/// caller's env for nested queries — see `query_contracts_in`), NOT
+/// necessarily `def_id`'s own env; every instantiation/normalization below
+/// happens in it.
+///
 /// Survival rule: every place in the contract must have `local <= arg_count`
 /// (Local(0)=return, Local(1..=arg_count)=parameters) and at least one place
 /// must exist; otherwise the contract constrains nothing at the API boundary
@@ -593,10 +600,10 @@ pub(crate) fn run_body_dataflow<'tcx>(
     query: &ContractQuery<'tcx>,
     def_id: DefId,
     generic_args: GenericArgsRef<'tcx>,
+    typing_env: TypingEnv<'tcx>,
 ) -> ApiContracts<'tcx> {
     let tcx = query.tcx;
     let body = tcx.optimized_mir(def_id);
-    let typing_env = TypingEnv::post_analysis(tcx, def_id);
     let analysis = ContractDataflow {
         tcx,
         def_id,

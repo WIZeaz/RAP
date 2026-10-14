@@ -658,3 +658,16 @@ fn contract_call_penetration_vec() {
     assert_not_contain(block, "incomplete");
     assert_not_contain(block, "(arg");
 }
+
+#[test]
+fn contract_nested_generic_env() {
+    // Recursing into `Iterator::for_each` instantiates its `Self` with
+    // `<T as IntoIterator>::IntoIter` — an alias over the ROOT function's
+    // type parameter. Normalizing it in the nested callee's own param env
+    // (where `T` is unbound) used to ICE with "Failed to normalize".
+    let output = run_with_args("analyze/contract_nested_env", CMD_ANALYZE_CONTRACT);
+    assert_contain(&output, "API: consume_and_write:");
+    let block = contract_block(&output, "consume_and_write");
+    assert_contain(block, "Align(p, u8)");
+    assert_contain(block, "NonNull(p)");
+}
