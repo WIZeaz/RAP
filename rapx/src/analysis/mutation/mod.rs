@@ -128,7 +128,7 @@ impl<'tcx> MutationAnalyzer<'tcx> {
                     // std 透明包裹（Cell/RefCell/UnsafeCell）的 hop 折叠：不渲染
                     // `.value`，直接下降（与 field_chain 同一判定）。
                     if let rustc_middle::ty::TyKind::Adt(adt, _) = ty.kind() {
-                        if Self::is_transparent_wrapper(self.tcx, adt.did()) {
+                        if summary::is_transparent_wrapper(self.tcx, adt.did()) {
                             ty = fty;
                             continue;
                         }
@@ -153,14 +153,6 @@ impl<'tcx> MutationAnalyzer<'tcx> {
         s
     }
 
-    /// std 透明包裹（其内部 field hop 在显示与类型链中都折叠）。
-    fn is_transparent_wrapper(tcx: TyCtxt<'tcx>, adt_did: DefId) -> bool {
-        matches!(
-            crate::helpers::name::get_cleaned_def_path_name(tcx, adt_did).as_str(),
-            "core::cell::Cell" | "core::cell::RefCell" | "core::cell::UnsafeCell"
-        )
-    }
-
     /// 走 field 链：返回 (ty_def_path, field_name, field_index) 序列。
     /// 遇 Ref/RawPtr/Box 剥层；透明包裹下降不记录；其余停止。
     fn field_chain(
@@ -182,7 +174,7 @@ impl<'tcx> MutationAnalyzer<'tcx> {
                     let Some((adt_did, _)) = crate::analysis::alias::adt_from_ty(ty) else {
                         break;
                     };
-                    if Self::is_transparent_wrapper(self.tcx, adt_did) {
+                    if summary::is_transparent_wrapper(self.tcx, adt_did) {
                         ty = fty;
                         continue;
                     }

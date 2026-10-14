@@ -134,8 +134,9 @@ fn transparent_value_field<'tcx>(
     Some((FieldIdx::from_usize(idx), fty))
 }
 
-/// 该 ADT 是否为内部可变性透明包装（值链 fold 的目标）。
-fn is_transparent_wrapper(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
+/// 该 ADT 是否为内部可变性透明包装（值链 fold 的目标）：模板实例化、文本渲染
+/// 的类型链 walker（`mod.rs`）共用同一判定，避免新增包装类型时两处失同步。
+pub(crate) fn is_transparent_wrapper(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
     matches!(
         crate::helpers::name::get_cleaned_def_path_name(tcx, def_id).as_str(),
         "core::cell::Cell" | "core::cell::RefCell" | "core::cell::UnsafeCell"
