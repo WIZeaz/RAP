@@ -1,7 +1,13 @@
 //! Fixture for `cargo rapx analyze mutation`.
+//!
+//! `core_intrinsics` is needed by `intrinsic_atomic_store_api` (direct intrinsic
+//! call coverage); the crate is always driven by the nightly toolchain.
+#![feature(core_intrinsics)]
+#![allow(internal_features)]
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, RefCell, UnsafeCell};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub struct Inner {
     pub x: i32,
@@ -16,6 +22,8 @@ pub struct S {
     vec: Vec<i32>,
     rc: Rc<i32>,
     refcell_inner: RefCell<Inner>,
+    boxed: Box<i32>,
+    u: UnsafeCell<i32>,
 }
 
 impl S {
@@ -41,6 +49,8 @@ impl S {
             vec: Vec::new(),
             rc: Rc::new(0),
             refcell_inner: RefCell::new(Inner { x: 0 }),
+            boxed: Box::new(0),
+            u: UnsafeCell::new(0),
         }
     }
 
@@ -51,6 +61,10 @@ impl S {
     }
 
     /// Task 3: reassignment kills the old derivation; only b reported.
+    ///
+    /// The first assignment is dead by construction (that is the point of the
+    /// test), so silence the otherwise-noisy `unused_assignments` warning.
+    #[allow(unused_assignments)]
     pub fn reassign_kills(&mut self) {
         let mut q = &mut self.a;
         q = &mut self.b;
@@ -104,6 +118,46 @@ impl S {
     /// Task 5: callee summary propagation through MIR analysis.
     pub fn via_helper(&mut self) {
         write_field(&mut self.a);
+    }
+
+    /// C1: write through `Box` content of a field. MIR lowers the deref to
+    /// `load (box.0: Unique<i32>)` + `BoxDerefTransmute` cast.
+    pub fn boxed_field_write(&mut self) {
+        *self.boxed = 1;
+    }
+
+    /// I1: write through `[T]::get_unchecked_mut` (table ret-derive), the
+    /// returned pointer targets `*self.buf`.
+    pub fn slice_get_unchecked_mut_write(&mut self, i: usize) {
+        *unsafe { self.buf.get_unchecked_mut(i) } = 1;
+    }
+
+    /// I1: if-let payload write through `[T]::get_mut` (Option container rule).
+    pub fn vec_get_mut_iflet(&mut self, i: usize) {
+        if let Some(r) = self.vec.get_mut(i) {
+            *r = 1;
+        }
+    }
+
+    /// I1: `Vec::get_unchecked_mut` ret-derives `*arg0` (the Vec itself).
+    pub fn vec_get_unchecked_mut_write(&mut self, i: usize) {
+        *unsafe { self.vec.get_unchecked_mut(i) } = 1;
+    }
+
+    /// I2: private accessor returning `&mut i32` (out of the hand-written
+    /// table) — writing through the result must be a flagged miss.
+    fn field_ref(&mut self) -> &mut i32 {
+        &mut self.b
+    }
+
+    /// I2: write through an out-of-table pointer-returning callee.
+    pub fn write_via_accessor(&mut self) {
+        *self.field_ref() = 1;
+    }
+
+    /// Regression: gated `UnsafeCell::get` table branch (ret-derive R_VALUE0).
+    pub fn unsafecell_get_write(&self) {
+        unsafe { *self.u.get() = 1 };
     }
 }
 
@@ -175,4 +229,29 @@ pub fn m_a(x: &mut i32) {
 pub fn m_b(x: &mut i32) {
     m_a(x);
     *x = 1;
+}
+
+/// C1: write through `Box` content of a `&mut Box<i32>` param (`**b = 1`).
+pub fn box_content_write(b: &mut Box<i32>) {
+    **b = 1;
+}
+
+/// C2: `AtomicUsize::store` via the hand-written table (writes `*a`).
+pub fn atomic_store_api(a: &AtomicUsize) {
+    a.store(1, Ordering::Relaxed);
+}
+
+/// C2: `AtomicUsize::swap` via the hand-written table (writes `*a`).
+pub fn atomic_swap_api(a: &AtomicUsize) {
+    a.swap(2, Ordering::Relaxed);
+}
+
+/// C2: direct intrinsic call (not covered by the table, intrinsics' MIR is an
+/// effect-free stub) — must be reported with `unknown_callee`, no writes.
+pub fn intrinsic_atomic_store_api(p: *mut i32) {
+    unsafe {
+        std::intrinsics::atomic_store::<i32, { std::intrinsics::AtomicOrdering::Relaxed }, false>(
+            p, 1,
+        )
+    };
 }

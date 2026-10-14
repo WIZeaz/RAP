@@ -902,3 +902,98 @@ fn mutation_mutual_recursion_terminates() {
     assert_contain(block_b, "mutates: *x");
     assert_contain(block_b, "recursion: true");
 }
+
+#[test]
+fn mutation_box_content_write() {
+    // C1: `**b = 1` through `&mut Box<i32>`. MIR degrades the deref to
+    // `load (box.0: Unique<i32>)` + BoxDerefTransmute cast; the write must be
+    // attributed to the box content (`*b`), not silently dropped.
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    let block = mutation_block(&output, "box_content_write");
+    assert_contain(block, "mutates: *b");
+}
+
+#[test]
+fn mutation_boxed_field_write() {
+    // C1: `*self.boxed = 1` — the write lands on the box content and must not
+    // render any Box-internal field hop (`.0`) nor the Box type in the chain.
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    let block = mutation_block(&output, "S::boxed_field_write");
+    assert_contain(block, "mutates: *self.boxed");
+    assert_not_contain(block, ".0");
+    assert_not_contain(block, "Box::");
+}
+
+#[test]
+fn mutation_atomic_store_via_table() {
+    // C2(b): `AtomicUsize::store` must hit the hand-written atomic row and
+    // report a write to `*a` (not silently no-op).
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    let block = mutation_block(&output, "atomic_store_api");
+    assert_contain(block, "mutates: *a");
+}
+
+#[test]
+fn mutation_atomic_swap_via_table() {
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    let block = mutation_block(&output, "atomic_swap_api");
+    assert_contain(block, "mutates: *a");
+}
+
+#[test]
+fn mutation_direct_intrinsic_flagged() {
+    // C2(a): a direct `std::intrinsics::atomic_store` call is not covered by
+    // the table; intrinsics' MIR is an effect-free stub, so the callee must be
+    // treated as unknown (empty writes + unknown_callee) instead of silently
+    // producing an empty, unflagged summary.
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    let block = mutation_block(&output, "intrinsic_atomic_store_api");
+    assert_contain(block, "unknown_callee: true");
+    assert_not_contain(block, "mutates:");
+}
+
+#[test]
+fn mutation_slice_get_unchecked_mut_write() {
+    // I1: `[T]::get_unchecked_mut` ret-derives `*arg0` (the slice), so the
+    // element write truncates to the container field `self.buf`.
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    let block = mutation_block(&output, "S::slice_get_unchecked_mut_write");
+    assert_contain(block, "mutates: self.buf");
+}
+
+#[test]
+fn mutation_vec_get_mut_iflet() {
+    // I1: `[T]::get_mut` (reached via Vec deref) + if-let payload read through
+    // the container rule.
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    let block = mutation_block(&output, "S::vec_get_mut_iflet");
+    assert_contain(block, "mutates: self.vec");
+}
+
+#[test]
+fn mutation_vec_get_unchecked_mut_write() {
+    // I1: `Vec::get_unchecked_mut` ret-derives `*arg0` (the Vec).
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    let block = mutation_block(&output, "S::vec_get_unchecked_mut_write");
+    assert_contain(block, "mutates: self.vec");
+}
+
+#[test]
+fn mutation_write_via_accessor_flagged() {
+    // I2: out-of-table pointer-returning callee. Writing through the returned
+    // `&mut i32` cannot be resolved to a signature place; per spec this is a
+    // "miss + flag" case: no `mutates:` line, `unresolved_place: true`.
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    let block = mutation_block(&output, "S::write_via_accessor");
+    assert_contain(block, "unresolved_place: true");
+    assert_not_contain(block, "mutates:");
+}
+
+#[test]
+fn mutation_unsafecell_get_write() {
+    // Regression for the gated `core::cell::get` branch: `UnsafeCell::get`
+    // ret-derives `(*arg0).value`, so the pointee write names `self.u`.
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    let block = mutation_block(&output, "S::unsafecell_get_write");
+    assert_contain(block, "mutates: self.u");
+}

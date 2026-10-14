@@ -1,6 +1,28 @@
 {
   "apis": [
     {
+      "api": "S::boxed_field_write",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unknown_callee": false,
+        "unresolved_place": false,
+        "unsupported_rvalue": false
+      },
+      "mutations": [
+        {
+          "place": "*self.boxed",
+          "fields": [
+            {
+              "ty": "S",
+              "field": "boxed",
+              "index": 8
+            }
+          ]
+        }
+      ]
+    },
+    {
       "api": "S::cell_as_ptr_write",
       "flags": {
         "recursion": false,
@@ -116,7 +138,7 @@
         "recursion": false,
         "indirect_call": false,
         "unknown_callee": true,
-        "unresolved_place": false,
+        "unresolved_place": true,
         "unsupported_rvalue": false
       },
       "mutations": []
@@ -237,6 +259,94 @@
       ]
     },
     {
+      "api": "S::slice_get_unchecked_mut_write",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unknown_callee": false,
+        "unresolved_place": false,
+        "unsupported_rvalue": false
+      },
+      "mutations": [
+        {
+          "place": "self.buf",
+          "fields": [
+            {
+              "ty": "S",
+              "field": "buf",
+              "index": 4
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "api": "S::unsafecell_get_write",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unknown_callee": false,
+        "unresolved_place": false,
+        "unsupported_rvalue": false
+      },
+      "mutations": [
+        {
+          "place": "self.u",
+          "fields": [
+            {
+              "ty": "S",
+              "field": "u",
+              "index": 9
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "api": "S::vec_get_mut_iflet",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unknown_callee": false,
+        "unresolved_place": false,
+        "unsupported_rvalue": false
+      },
+      "mutations": [
+        {
+          "place": "self.vec",
+          "fields": [
+            {
+              "ty": "S",
+              "field": "vec",
+              "index": 5
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "api": "S::vec_get_unchecked_mut_write",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unknown_callee": false,
+        "unresolved_place": false,
+        "unsupported_rvalue": false
+      },
+      "mutations": [
+        {
+          "place": "self.vec",
+          "fields": [
+            {
+              "ty": "S",
+              "field": "vec",
+              "index": 5
+            }
+          ]
+        }
+      ]
+    },
+    {
       "api": "S::via_helper",
       "flags": {
         "recursion": false,
@@ -259,6 +369,65 @@
       ]
     },
     {
+      "api": "S::write_via_accessor",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unknown_callee": false,
+        "unresolved_place": true,
+        "unsupported_rvalue": false
+      },
+      "mutations": []
+    },
+    {
+      "api": "atomic_store_api",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unknown_callee": false,
+        "unresolved_place": false,
+        "unsupported_rvalue": false
+      },
+      "mutations": [
+        {
+          "place": "*a",
+          "fields": []
+        }
+      ]
+    },
+    {
+      "api": "atomic_swap_api",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unknown_callee": false,
+        "unresolved_place": false,
+        "unsupported_rvalue": false
+      },
+      "mutations": [
+        {
+          "place": "*a",
+          "fields": []
+        }
+      ]
+    },
+    {
+      "api": "box_content_write",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unknown_callee": false,
+        "unresolved_place": false,
+        "unsupported_rvalue": false
+      },
+      "mutations": [
+        {
+          "place": "*b",
+          "fields": []
+        }
+      ]
+    },
+    {
       "api": "divergent",
       "flags": {
         "recursion": true,
@@ -275,6 +444,17 @@
         "recursion": false,
         "indirect_call": true,
         "unknown_callee": false,
+        "unresolved_place": false,
+        "unsupported_rvalue": false
+      },
+      "mutations": []
+    },
+    {
+      "api": "intrinsic_atomic_store_api",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unknown_callee": true,
         "unresolved_place": false,
         "unsupported_rvalue": false
       },
