@@ -670,4 +670,8 @@ fn contract_nested_generic_env() {
     let block = contract_block(&output, "consume_and_write");
     assert_contain(block, "Align(p, u8)");
     assert_contain(block, "NonNull(p)");
+    // The fixture denies `missing_debug_implementations`: RAPx's injected
+    // synthetic items (SSAstmt/ESSAstmt) must carry an allow attribute, not
+    // trip the user crate's lint level.
+    assert_not_contain(&output, "error:");
 }

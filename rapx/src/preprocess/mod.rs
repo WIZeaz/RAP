@@ -62,9 +62,43 @@ fn stability_attr() -> Attribute {
     }
 }
 
+// #[allow(missing_debug_implementations)]
+//
+// The injected items are analysis scaffolding, not part of the crate's real
+// API; they must never trip the user crate's own deny-level lints (e.g.
+// tokio-sync's `#![deny(missing_debug_implementations)]` fails the build on
+// the injected `SSAstmt`/`ESSAstmt` structs).
+fn allow_attr(lint_name: &str) -> Attribute {
+    let mut attr = NormalAttr::from_ident(Ident::from_str("allow"));
+    let tokens = vec![TokenTree::Token(
+        Token::from_ast_ident(Ident::from_str(lint_name)),
+        Spacing::Alone,
+    )];
+    let delim_args = DelimArgs {
+        dspan: DelimSpan::dummy(),
+        delim: Delimiter::Parenthesis,
+        tokens: TokenStream::new(tokens),
+    };
+    #[cfg(rapx_has_attr_item_kind)]
+    {
+        attr.item.args = rustc_ast::AttrItemKind::Unparsed(AttrArgs::Delimited(delim_args));
+    }
+    #[cfg(not(rapx_has_attr_item_kind))]
+    {
+        attr.item.args = AttrArgs::Delimited(delim_args);
+    }
+    Attribute {
+        kind: AttrKind::Normal(attr.into()),
+        id: AttrId::ZERO,
+        style: AttrStyle::Outer,
+        span: DUMMY_SP,
+    }
+}
+
 fn set_attrs(build_std: bool) -> ThinVec<Attribute> {
-    let mut v = ThinVec::with_capacity(2);
+    let mut v = ThinVec::with_capacity(3);
     v.push(doc_attr());
+    v.push(allow_attr("missing_debug_implementations"));
     if build_std {
         v.push(stability_attr());
     }
