@@ -653,8 +653,8 @@ fn contract_call_penetration_vec() {
     let block = contract_block(&output, "bar_vec");
     // Both `Vec::as_ptr` and `Vec::len` penetrate: the pointer contracts land
     // on the deep buffer field chain, ValidNum on the len field.
-    assert_contain(block, "NonNull(*(v).0.0.0.0)");
-    assert_contain(block, "ValidNum(size_of(i32) Mul *(v).1 Le 9223372036854775807)");
+    assert_contain(block, "NonNull(*(v).buf.inner.ptr.pointer)");
+    assert_contain(block, "ValidNum(size_of(i32) Mul *(v).len Le 9223372036854775807)");
     assert_not_contain(block, "incomplete");
     assert_not_contain(block, "(arg");
 }

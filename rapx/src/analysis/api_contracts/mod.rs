@@ -12,7 +12,7 @@ use std::rc::Rc;
 use glob::Pattern;
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::DefId;
-use rustc_middle::ty::TyCtxt;
+use rustc_middle::ty::{self, TyCtxt};
 use serde::Serialize;
 
 use crate::analysis::Analysis;
@@ -50,6 +50,14 @@ impl<'tcx> Analysis for ApiContractsAnalyzer<'tcx> {
 }
 
 impl<'tcx> ApiContractsAnalyzer<'tcx> {
+    pub fn query_contracts(
+        &self,
+        def_id: DefId,
+        generic_args: ty::GenericArgsRef<'tcx>,
+    ) -> Rc<ApiContracts<'tcx>> {
+        self.query.query_contracts(def_id, generic_args)
+    }
+
     pub fn new(tcx: TyCtxt<'tcx>, glob: Option<String>, dump: Option<PathBuf>) -> Self {
         let glob = glob.map(|pattern| {
             Pattern::new(&pattern)

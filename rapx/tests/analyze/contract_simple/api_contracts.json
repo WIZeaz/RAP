@@ -49,35 +49,35 @@
       },
       "contracts": [
         {
-          "contract": "Align(*(v).0.0.0.0, i32)",
+          "contract": "Align(*(v).buf.inner.ptr.pointer, i32)",
           "origin": null,
           "provenances": [
             "bar_vec@bb2 -> std::slice::from_raw_parts"
           ]
         },
         {
-          "contract": "Init(*(v).0.0.0.0, i32, *(v).1)",
+          "contract": "Init(*(v).buf.inner.ptr.pointer, i32, *(v).len)",
           "origin": null,
           "provenances": [
             "bar_vec@bb2 -> std::slice::from_raw_parts"
           ]
         },
         {
-          "contract": "NonNull(*(v).0.0.0.0)",
+          "contract": "NonNull(*(v).buf.inner.ptr.pointer)",
           "origin": null,
           "provenances": [
             "bar_vec@bb2 -> std::slice::from_raw_parts"
           ]
         },
         {
-          "contract": "NonNull(*(v).0.0.0.0)",
+          "contract": "NonNull(*(v).buf.inner.ptr.pointer)",
           "origin": "ValidPtr(data, T, len)",
           "provenances": [
             "bar_vec@bb2 -> std::slice::from_raw_parts"
           ]
         },
         {
-          "contract": "ValidNum(size_of(i32) Mul *(v).1 Le 9223372036854775807)",
+          "contract": "ValidNum(size_of(i32) Mul *(v).len Le 9223372036854775807)",
           "origin": null,
           "provenances": [
             "bar_vec@bb2 -> std::slice::from_raw_parts"
