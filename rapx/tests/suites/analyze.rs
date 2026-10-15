@@ -676,6 +676,23 @@ fn contract_nested_generic_env() {
     assert_not_contain(&output, "error:");
 }
 
+#[test]
+fn contract_mutual_recursion_terminates() {
+    // `a <-> b` mutual recursion. The Kleene convergence comparison used to be
+    // asymmetric (the cached value carried the informational `recursion` flag,
+    // the fresh value did not), so while `b` iterated, `a`'s cache entry stayed
+    // at the bare placeholder and `b`'s loop never converged — the analysis
+    // hung. Direct recursion (`rec_slice`) never caught this because the callee
+    // reads its own already-flagged entry.
+    let output = run_with_args("analyze/contract_recursion", CMD_ANALYZE_CONTRACT);
+    assert_contain(&output, "API: a:");
+    assert_contain(&output, "API: b:");
+    let block = contract_block(&output, "a");
+    assert_contain(block, "NonNull(p)");
+    assert_contain(block, "recursion: true");
+    assert_contain(block, "std::ptr::write");
+}
+
 // ===============Mutation Analysis Tests==============
 
 /// Extract the report block for one API: from its `API: <api>:` header to the

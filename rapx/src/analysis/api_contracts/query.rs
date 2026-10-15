@@ -128,18 +128,23 @@ impl<'tcx> ContractQuery<'tcx> {
         self.depth.set(self.depth.get() + 1);
         let result = loop {
             let outer_hit = self.hit_in_progress.replace(false);
-            let new = Rc::new(self.analyze_body(def_id, generic_args, typing_env));
+            let mut new = self.analyze_body(def_id, generic_args, typing_env);
             let hit = self.hit_in_progress.get();
             self.hit_in_progress.set(outer_hit);
+            // Apply the recursion informational flag BEFORE the convergence
+            // comparison, so the compared value and the cached value go through
+            // the same augmentation. Comparing a flagged cached value against an
+            // unflagged fresh value never converges on multi-function cycles
+            // (A -> B -> A): while B iterates, A's cache entry is still the bare
+            // placeholder (A only updates it after B returns), so B's fresh
+            // result can never acquire the flag its cached copy carries and the
+            // loop spins forever. Direct recursion self-healed only because the
+            // callee reads its own already-flagged entry.
+            if hit {
+                new.flags.recursion = true;
+            }
             let changed = !semantically_same(self.cache.borrow().get(&key).unwrap(), &new);
-            // Propagate the recursion informational flag.
-            let new = if hit {
-                let mut n = (*new).clone();
-                n.flags.recursion = true;
-                Rc::new(n)
-            } else {
-                new
-            };
+            let new = Rc::new(new);
             self.cache.borrow_mut().insert(key, new.clone());
             if !changed || !hit {
                 break new;
