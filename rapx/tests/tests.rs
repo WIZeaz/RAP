@@ -38,21 +38,23 @@ fn path_count_for(output: &str, fn_name: &str) -> usize {
 
 struct LockGuard {
     file: std::fs::File,
-    path: PathBuf,
 }
 
 impl LockGuard {
     fn new(path: PathBuf) -> Self {
         let file = File::create(&path).expect("Failed to create lock file");
         file.lock_exclusive().expect("Failed to acquire lock");
-        Self { file, path }
+        Self { file }
     }
 }
 
 impl Drop for LockGuard {
     fn drop(&mut self) {
         let _ = self.file.unlock();
-        let _ = std::fs::remove_file(&self.path);
+        // The lock file is deliberately left on disk: unlinking it breaks
+        // mutual exclusion, because a concurrent `File::create` then locks a
+        // fresh inode while another test still holds the unlinked one — two
+        // `cargo rapx` runs would share one fixture directory and interleave.
     }
 }
 
@@ -239,6 +241,10 @@ const CMD_ANALYZE_ADG: &[&str] = &["analyze", "adg", "--dump", "api_graph.yml"];
 const CMD_ANALYZE_CONTRACT: &[&str] = &["analyze", "contract"];
 const CMD_ANALYZE_CONTRACT_GLOB: &[&str] = &["analyze", "contract", "--glob", "*via_helper*"];
 const CMD_ANALYZE_CONTRACT_DUMP: &[&str] = &["analyze", "contract", "--dump", "api_contracts.json"];
+const CMD_ANALYZE_MUTATION: &[&str] = &["analyze", "mutation"];
+const CMD_ANALYZE_MUTATION_GLOB: &[&str] = &["analyze", "mutation", "--glob", "*direct*"];
+const CMD_ANALYZE_MUTATION_DUMP: &[&str] =
+    &["analyze", "mutation", "--dump", "api_mutations.json"];
 const CMD_VERIFY_SCAN: &[&str] = &["verify", "--mode", "scan"];
 
 // ── Verify backend ──────────────────────────────────────────────

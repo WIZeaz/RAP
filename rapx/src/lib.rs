@@ -53,6 +53,7 @@ use analysis::{
     heap_ownership::{
         HeapOwnershipAnalysis, HeapOwnershipResultMapWrapper, default::HeapOwnershipAnalyzer,
     },
+    mutation::MutationAnalyzer,
     path::{PathMapWrapper, default::PathAnalyzer},
     range::{PathConstraintMapWrapper, RAResultMapWrapper, RangeAnalysis, default::RangeAnalyzer},
     safety_flow::{SafetyFlowAnalysis, TargetCrate},
@@ -236,6 +237,10 @@ pub fn start_analyzer(tcx: TyCtxt, callback: &RapCallback) {
             }
             AnalysisKind::Contract { glob, dump } => {
                 let mut analyzer = ApiContractsAnalyzer::new(tcx, glob.clone(), dump.clone());
+                analyzer.run();
+            }
+            AnalysisKind::Mutation { glob, dump } => {
+                let mut analyzer = MutationAnalyzer::new(tcx, glob.clone(), dump.clone());
                 analyzer.run();
             }
             &AnalysisKind::Dataflow { debug, draw } => {

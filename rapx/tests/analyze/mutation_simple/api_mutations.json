@@ -1,0 +1,571 @@
+{
+  "apis": [
+    {
+      "api": "S::boxed_field_write",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unknown_callee": false,
+        "unresolved_place": false,
+        "unsupported_rvalue": false
+      },
+      "mutations": [
+        {
+          "place": "*self.boxed",
+          "fields": [
+            {
+              "ty": "S",
+              "field": "boxed",
+              "index": 8
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "api": "S::cell_as_ptr_write",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unknown_callee": false,
+        "unresolved_place": false,
+        "unsupported_rvalue": false
+      },
+      "mutations": [
+        {
+          "place": "self.cell",
+          "fields": [
+            {
+              "ty": "S",
+              "field": "cell",
+              "index": 2
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "api": "S::cell_set",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unknown_callee": false,
+        "unresolved_place": false,
+        "unsupported_rvalue": false
+      },
+      "mutations": [
+        {
+          "place": "self.cell",
+          "fields": [
+            {
+              "ty": "S",
+              "field": "cell",
+              "index": 2
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "api": "S::direct_field_write",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unknown_callee": false,
+        "unresolved_place": false,
+        "unsupported_rvalue": false
+      },
+      "mutations": [
+        {
+          "place": "self.a",
+          "fields": [
+            {
+              "ty": "S",
+              "field": "a",
+              "index": 0
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "api": "S::index_write_array",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unknown_callee": false,
+        "unresolved_place": false,
+        "unsupported_rvalue": false
+      },
+      "mutations": [
+        {
+          "place": "self.buf",
+          "fields": [
+            {
+              "ty": "S",
+              "field": "buf",
+              "index": 4
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "api": "S::index_write_vec",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unknown_callee": false,
+        "unresolved_place": false,
+        "unsupported_rvalue": false
+      },
+      "mutations": [
+        {
+          "place": "self.vec",
+          "fields": [
+            {
+              "ty": "S",
+              "field": "vec",
+              "index": 5
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "api": "S::new",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unknown_callee": true,
+        "unresolved_place": true,
+        "unsupported_rvalue": false
+      },
+      "mutations": []
+    },
+    {
+      "api": "S::rc_make_mut",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unknown_callee": false,
+        "unresolved_place": false,
+        "unsupported_rvalue": false
+      },
+      "mutations": [
+        {
+          "place": "self.rc",
+          "fields": [
+            {
+              "ty": "S",
+              "field": "rc",
+              "index": 6
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "api": "S::reassign_kills",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unknown_callee": false,
+        "unresolved_place": false,
+        "unsupported_rvalue": false
+      },
+      "mutations": [
+        {
+          "place": "self.b",
+          "fields": [
+            {
+              "ty": "S",
+              "field": "b",
+              "index": 1
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "api": "S::reborrow_chain",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unknown_callee": false,
+        "unresolved_place": false,
+        "unsupported_rvalue": false
+      },
+      "mutations": [
+        {
+          "place": "self.a",
+          "fields": [
+            {
+              "ty": "S",
+              "field": "a",
+              "index": 0
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "api": "S::refcell_partial",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unknown_callee": false,
+        "unresolved_place": false,
+        "unsupported_rvalue": false
+      },
+      "mutations": [
+        {
+          "place": "self.refcell_inner.x",
+          "fields": [
+            {
+              "ty": "S",
+              "field": "refcell_inner",
+              "index": 7
+            },
+            {
+              "ty": "Inner",
+              "field": "x",
+              "index": 0
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "api": "S::refcell_write",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unknown_callee": false,
+        "unresolved_place": false,
+        "unsupported_rvalue": false
+      },
+      "mutations": [
+        {
+          "place": "self.refcell",
+          "fields": [
+            {
+              "ty": "S",
+              "field": "refcell",
+              "index": 3
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "api": "S::slice_get_unchecked_mut_write",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unknown_callee": false,
+        "unresolved_place": false,
+        "unsupported_rvalue": false
+      },
+      "mutations": [
+        {
+          "place": "self.buf",
+          "fields": [
+            {
+              "ty": "S",
+              "field": "buf",
+              "index": 4
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "api": "S::unsafecell_get_write",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unknown_callee": false,
+        "unresolved_place": false,
+        "unsupported_rvalue": false
+      },
+      "mutations": [
+        {
+          "place": "self.u",
+          "fields": [
+            {
+              "ty": "S",
+              "field": "u",
+              "index": 9
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "api": "S::vec_get_mut_iflet",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unknown_callee": false,
+        "unresolved_place": false,
+        "unsupported_rvalue": false
+      },
+      "mutations": [
+        {
+          "place": "self.vec",
+          "fields": [
+            {
+              "ty": "S",
+              "field": "vec",
+              "index": 5
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "api": "S::vec_get_unchecked_mut_write",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unknown_callee": false,
+        "unresolved_place": false,
+        "unsupported_rvalue": false
+      },
+      "mutations": [
+        {
+          "place": "self.vec",
+          "fields": [
+            {
+              "ty": "S",
+              "field": "vec",
+              "index": 5
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "api": "S::via_helper",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unknown_callee": false,
+        "unresolved_place": false,
+        "unsupported_rvalue": false
+      },
+      "mutations": [
+        {
+          "place": "self.a",
+          "fields": [
+            {
+              "ty": "S",
+              "field": "a",
+              "index": 0
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "api": "S::write_via_accessor",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unknown_callee": false,
+        "unresolved_place": true,
+        "unsupported_rvalue": false
+      },
+      "mutations": []
+    },
+    {
+      "api": "atomic_store_api",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unknown_callee": false,
+        "unresolved_place": false,
+        "unsupported_rvalue": false
+      },
+      "mutations": [
+        {
+          "place": "*a",
+          "fields": []
+        }
+      ]
+    },
+    {
+      "api": "atomic_swap_api",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unknown_callee": false,
+        "unresolved_place": false,
+        "unsupported_rvalue": false
+      },
+      "mutations": [
+        {
+          "place": "*a",
+          "fields": []
+        }
+      ]
+    },
+    {
+      "api": "box_content_write",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unknown_callee": false,
+        "unresolved_place": false,
+        "unsupported_rvalue": false
+      },
+      "mutations": [
+        {
+          "place": "*b",
+          "fields": []
+        }
+      ]
+    },
+    {
+      "api": "divergent",
+      "flags": {
+        "recursion": true,
+        "indirect_call": false,
+        "unknown_callee": false,
+        "unresolved_place": false,
+        "unsupported_rvalue": false
+      },
+      "mutations": []
+    },
+    {
+      "api": "indirect_call_api",
+      "flags": {
+        "recursion": false,
+        "indirect_call": true,
+        "unknown_callee": false,
+        "unresolved_place": false,
+        "unsupported_rvalue": false
+      },
+      "mutations": []
+    },
+    {
+      "api": "intrinsic_atomic_store_api",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unknown_callee": true,
+        "unresolved_place": false,
+        "unsupported_rvalue": false
+      },
+      "mutations": []
+    },
+    {
+      "api": "m_a",
+      "flags": {
+        "recursion": true,
+        "indirect_call": false,
+        "unknown_callee": false,
+        "unresolved_place": false,
+        "unsupported_rvalue": false
+      },
+      "mutations": [
+        {
+          "place": "*x",
+          "fields": []
+        }
+      ]
+    },
+    {
+      "api": "m_b",
+      "flags": {
+        "recursion": true,
+        "indirect_call": false,
+        "unknown_callee": false,
+        "unresolved_place": false,
+        "unsupported_rvalue": false
+      },
+      "mutations": [
+        {
+          "place": "*x",
+          "fields": []
+        }
+      ]
+    },
+    {
+      "api": "ptr_param_copy",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unknown_callee": false,
+        "unresolved_place": false,
+        "unsupported_rvalue": false
+      },
+      "mutations": [
+        {
+          "place": "*p",
+          "fields": []
+        }
+      ]
+    },
+    {
+      "api": "raw_ptr_write",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unknown_callee": false,
+        "unresolved_place": false,
+        "unsupported_rvalue": false
+      },
+      "mutations": [
+        {
+          "place": "*p",
+          "fields": []
+        }
+      ]
+    },
+    {
+      "api": "recursive",
+      "flags": {
+        "recursion": true,
+        "indirect_call": false,
+        "unknown_callee": false,
+        "unresolved_place": false,
+        "unsupported_rvalue": false
+      },
+      "mutations": [
+        {
+          "place": "*n",
+          "fields": []
+        }
+      ]
+    },
+    {
+      "api": "unknown_callee_api",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unknown_callee": true,
+        "unresolved_place": false,
+        "unsupported_rvalue": false
+      },
+      "mutations": []
+    },
+    {
+      "api": "whole_and_field",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unknown_callee": false,
+        "unresolved_place": false,
+        "unsupported_rvalue": false
+      },
+      "mutations": [
+        {
+          "place": "*p",
+          "fields": []
+        }
+      ]
+    }
+  ]
+}

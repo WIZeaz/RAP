@@ -320,7 +320,7 @@ pub(crate) fn append_projection<'tcx>(
 
 - [ ] **Step 3: `query.rs` / `dataflow.rs` / `table.rs` 骨架（可编译的最小行为）**
 
-`query.rs`（Kleene 迭代与深度帽在 Task 5 补全；本 task 只缓存 + 转调 dataflow 骨架）：
+`query.rs`（本 task 已含深度帽与占位缓存保证环上终止；完整 Kleene 迭代 + hit_in_progress 在 Task 5 补全）：
 
 ```rust
 //! Memoized interprocedural mutation query (spec §"过程间查询").
@@ -331,7 +331,7 @@ use std::rc::Rc;
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::{GenericArgsRef, TyCtxt};
 
-use super::summary::MutationSummary;
+use super::summary::{Incompleteness, MutationSummary};
 use crate::compat::FxHashMap;
 
 /// Backstop for monomorphization-divergent recursion (f<T> -> f<Vec<T>>).
@@ -340,6 +340,7 @@ pub const MAX_QUERY_DEPTH: usize = 32;
 pub(crate) struct MutationQuery<'tcx> {
     pub tcx: TyCtxt<'tcx>,
     cache: RefCell<FxHashMap<(DefId, GenericArgsRef<'tcx>), Rc<MutationSummary<'tcx>>>>,
+    depth: std::cell::Cell<usize>,
 }
 
 impl<'tcx> MutationQuery<'tcx> {
@@ -347,6 +348,7 @@ impl<'tcx> MutationQuery<'tcx> {
         Self {
             tcx,
             cache: RefCell::new(FxHashMap::default()),
+            depth: std::cell::Cell::new(0),
         }
     }
 
@@ -359,11 +361,31 @@ impl<'tcx> MutationQuery<'tcx> {
         if let Some(hit) = self.cache.borrow().get(&key) {
             return hit.clone();
         }
+        // Depth cap: monomorphization-divergent recursion (f<T> -> f<Vec<T>>)
+        // never repeats a cache key; over the limit return empty + recursion
+        // flag (under-approximation). (Full Kleene iteration lands in Task 5.)
+        if self.depth.get() >= MAX_QUERY_DEPTH {
+            return Rc::new(MutationSummary {
+                flags: Incompleteness {
+                    recursion: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+        }
+        // Placeholder BEFORE analysis so re-entrant queries on a cycle
+        // terminate (they read the empty placeholder). Task 5 replaces this
+        // with full Kleene iteration + hit_in_progress tracking.
+        self.cache
+            .borrow_mut()
+            .insert(key, Rc::new(MutationSummary::default()));
+        self.depth.set(self.depth.get() + 1);
         let result = Rc::new(if self.tcx.is_mir_available(def_id) {
             super::dataflow::run_body_dataflow(self, def_id, generic_args)
         } else {
             MutationSummary::default()
         });
+        self.depth.set(self.depth.get() - 1);
         self.cache.borrow_mut().insert(key, result.clone());
         result
     }
@@ -752,7 +774,11 @@ fn mutation_by_value_param_not_reported() {
 #[test]
 fn mutation_constructor_ret_writes_not_reported() {
     let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
-    assert_not_contain(&output, "API: S::new:");
+    // S::new 写 _0（构造）：不得出现任何 mutates 行。
+    // 注：Task 5 起 S::new 会因 Rc::new → alloc 链上的 extern callee
+    // 带上 unknown_callee flag 而出现在报告中，因此按块断言而非按存在性断言。
+    let block = mutation_block(&output, "S::new");
+    assert_not_contain(block, "mutates:");
 }
 
 #[test]
@@ -1278,7 +1304,7 @@ Expected: FAIL（表为空，call 不做任何代入）
 
 - [ ] **Step 3: `table.rs`——条目、def path 匹配、trait-impl fallback**
 
-匹配键格式沿用 JSON contract DB（`get_cleaned_def_path_name`，如 `core::ptr::write`）。实现：
+匹配基于 `get_cleaned_def_path_name` 的输出。**键采用 module::name 形式**（如 `core::cell::set`、`alloc::rc::make_mut`、`core::ptr::write`），因为 impl 类型段在不同 rustc 版本/条目形态不稳定（db 证据：`core::ptr::mut_ptr::write`、`alloc::rc::from_raw`、`std::boxed::Box::<T>::from_raw` 并存）。`lookup` 对 cleaned path 生成多个候选归一化形式再查表：
 
 ```rust
 use crate::helpers::name::get_cleaned_def_path_name;
@@ -1301,40 +1327,64 @@ fn entry(writes: &'static [PlaceTemplate], ret_derives: &'static [PlaceTemplate]
     }
 }
 
-pub(crate) fn lookup(tcx: TyCtxt<'_>, def_id: DefId) -> Option<TableEntry> {
-    let path = get_cleaned_def_path_name(tcx, def_id);
-    // 1. 精确匹配（内部可变性/裸写原语/原子操作）
-    let e = match path.as_str() {
-        // 内部可变性写
-        "core::cell::Cell::set" | "core::cell::Cell::replace" => entry(W_FIELD0, &[]),
-        "core::cell::Cell::swap" | "core::cell::RefCell::swap" => {
-            entry(&[t(0, true, &[0]), t(1, true, &[0])], &[])
-        }
-        "core::cell::RefCell::replace" => entry(W_FIELD0, &[]),
+/// cleaned path 的候选归一化（impl 段/类型段随 rustc 版本形态不一）：
+///   c1: 原样；c2: 去掉以 '<'/'{'/'[' 开头的段；c3: c2 再去掉类型段（首字母大写）。
+fn path_candidates(path: &str) -> Vec<String> {
+    let c1 = path.to_string();
+    let segs: Vec<&str> = path.split("::").collect();
+    let c2: Vec<&str> = segs
+        .iter()
+        .copied()
+        .filter(|s| !s.starts_with('<') && !s.starts_with('{') && !s.starts_with('['))
+        .collect();
+    let c3: Vec<&str> = c2
+        .iter()
+        .copied()
+        .filter(|s| !s.chars().next().is_some_and(char::is_uppercase))
+        .collect();
+    let mut out = vec![c1, c2.join("::"), c3.join("::")];
+    out.dedup();
+    out
+}
+
+/// 精确条目（键为 module::name 形式）。
+/// 注：`core::cell::get` 目前唯一对应 UnsafeCell::get；若未来加入 Cell::get
+///（纯读，无派生语义）需换用更精确的匹配。
+fn exact_entry(path: &str) -> Option<TableEntry> {
+    Some(match path {
+        // 内部可变性写（Cell::replace 与 RefCell::replace 模板相同）
+        "core::cell::set" | "core::cell::replace" => entry(W_FIELD0, &[]),
+        // Cell::swap 与 RefCell::swap 模板相同：两个 cell 的值互换
+        "core::cell::swap" => entry(&[t(0, true, &[0]), t(1, true, &[0])], &[]),
         // 内部可变性访问器
-        "core::cell::UnsafeCell::get" => entry(&[], R_POINTEE0),
-        "core::cell::Cell::as_ptr" => entry(&[], R_FIELD0),
-        "core::cell::Cell::get_mut" | "core::cell::RefCell::get_mut" => {
-            entry(&[], R_POINTEE0)
-        }
-        "core::cell::RefCell::borrow" | "core::cell::RefCell::borrow_mut" => {
-            entry(&[], R_FIELD0)
-        }
-        "alloc::rc::Rc::make_mut" | "alloc::rc::Rc::get_mut" => entry(&[], R_POINTEE0),
-        "alloc::sync::Arc::make_mut" | "alloc::sync::Arc::get_mut" => entry(&[], R_POINTEE0),
+        "core::cell::get" => entry(&[], R_POINTEE0),      // UnsafeCell::get
+        "core::cell::as_ptr" => entry(&[], R_FIELD0),     // Cell::as_ptr
+        "core::cell::get_mut" => entry(&[], R_POINTEE0),  // Cell::get_mut / RefCell::get_mut
+        "core::cell::borrow" | "core::cell::borrow_mut" => entry(&[], R_FIELD0),
+        "alloc::rc::make_mut" | "alloc::rc::get_mut" => entry(&[], R_POINTEE0),
+        "alloc::sync::make_mut" | "alloc::sync::get_mut" => entry(&[], R_POINTEE0),
         // 裸写/交换原语
         "core::ptr::write" | "core::ptr::mut_ptr::write" => entry(W_POINTEE0, &[]),
         "core::ptr::write_volatile" | "core::ptr::mut_ptr::write_volatile" => {
             entry(W_POINTEE0, &[])
         }
-        "core::ptr::swap" | "core::mem::swap" => {
+        "core::ptr::swap" | "core::ptr::mut_ptr::swap" | "core::mem::swap" => {
             entry(&[t(0, true, &[]), t(1, true, &[])], &[])
         }
         "core::ptr::copy" | "core::ptr::copy_nonoverlapping" => entry(&[t(1, true, &[])], &[]),
         "core::mem::replace" => entry(W_POINTEE0, &[]),
-        _ => return trait_fallback(tcx, def_id),
-    };
-    Some(e)
+        _ => return None,
+    })
+}
+
+pub(crate) fn lookup(tcx: TyCtxt<'_>, def_id: DefId) -> Option<TableEntry> {
+    let path = get_cleaned_def_path_name(tcx, def_id);
+    for cand in path_candidates(&path) {
+        if let Some(e) = exact_entry(&cand) {
+            return Some(e);
+        }
+    }
+    trait_fallback(tcx, def_id)
 }
 
 /// Index/IndexMut/Deref/DerefMut 的 impl 方法：返回值指向 *self（trait 语义
@@ -1362,7 +1412,7 @@ fn trait_fallback(tcx: TyCtxt<'_>, def_id: DefId) -> Option<TableEntry> {
 }
 ```
 
-注意点（实现时校准）：`container_id` 的精确 API 随 rustc 版本变化（备选：`tcx.impl_of_assoc_item(def_id)` 或 `item.container_id(tcx)`）；精确路径键的字符串先用一次性 debug 打印 `get_cleaned_def_path_name` 输出校准（可在 Task 4 实现时临时 `rap_debug!` 打印后固定），泛型参数不出现在 cleaned path 中（参照 `std-api-requires.json` 的键格式，如 `core::ptr::write`）。
+注意点（实现时校准）：`container_id` 的精确 API 随 rustc 版本变化（备选：`tcx.impl_of_assoc_item(def_id)` 或 `item.container_id(tcx)`）。**键校准以本 task 的 fixture 测试为准**（`mutation_cell_set_via_table` 等即校准 oracle）：若某表项未命中，在 `lookup` 入口临时 `rap_debug!("{path}")` 打印实际 cleaned path，把 `exact_entry` 的键改为打印出的 module::name 形式后移除调试打印。`path_candidates` 负责吸收 impl/类型段形态差异；若打印显示连候选形式也对不上（例如路径结构完全不同），以实际形态为准调整 `path_candidates`。
 
 - [ ] **Step 4: `summary.rs`——模板实例化（类型 walker，Task 6 渲染复用）**
 
@@ -1391,8 +1441,10 @@ fn instantiate_template<'tcx>(
     callee_args: GenericArgsRef<'tcx>,
     t: &PlaceTemplate,
 ) -> Option<Place<'tcx>> {
+    // 注意：`tcx.fn_sig(...).instantiate(...)` 返回 Binder<FnSig>；inputs 走
+    // Binder 辅助方法（与 helpers/name.rs:179 的 parse_outside_signature 同型）。
     let sig = tcx.fn_sig(callee).instantiate(tcx, callee_args);
-    let inputs = sig.skip_binder().inputs();
+    let inputs = sig.inputs().skip_binder();
     let mut ty = *inputs.get(t.base)?;
     let mut elems: Vec<PlaceElem<'tcx>> = Vec::new();
     if t.deref {
@@ -1403,7 +1455,8 @@ fn instantiate_template<'tcx>(
         let (adt_did, args) = adt_from_ty(ty)?;
         let adt = tcx.adt_def(adt_did);
         let field = adt.all_fields().nth(f as usize)?;
-        let fty = field.ty(tcx, args);
+        // 复用仓库既有 helper（alias 模块同款），避免 FieldDef::ty 的版本差异。
+        let fty = crate::helpers::mir_utils::field_ty(tcx, field, args);
         elems.push(PlaceElem::Field(FieldIdx::from_usize(f as usize), fty));
         ty = fty;
     }
@@ -1480,9 +1533,11 @@ pub(crate) fn instantiate_templates<'tcx>(
             .iter()
             .map(|a| {
                 let p = a.node.place()?;
-                let pointee =
-                    super::summary::append_projection(self.tcx, &p, &[rustc_middle::mir::PlaceElem::Deref])
-                        .ok()?;
+                let pointee = super::summary::append_projection(
+                    self.tcx,
+                    &p,
+                    &[rustc_middle::mir::PlaceElem::Deref],
+                )?;
                 match resolve_place(self.tcx, &state.derivation, self.arg_count, &pointee) {
                     ResolveOutcome::Places(s) => Some(s),
                     _ => None, // 常量实参/容器/未知：无法代入
@@ -1765,14 +1820,17 @@ Co-Authored-By: Claude Code <noreply@anthropic.com>"
 ### Task 6: 类型层级渲染（`arg0.a` → `S::a`）+ JSON fields
 
 **Files:**
-- Modify: `rapx/src/analysis/mutation/mod.rs`（field 链 walker + 渲染/JSON 填充）
+- Modify: `rapx/src/analysis/mutation/mod.rs`（field 链 walker + 渲染/JSON 填充 + 显示层吸收）
+- Modify: `rapx/tests/analyze/mutation_simple/src/lib.rs`（新增 `whole_and_field` API）
 - Test: `rapx/tests/suites/analyze.rs`
 
 **Interfaces:**
-- Produces: `MutationAnalyzer::field_chain(api, place) -> Vec<(String, String, usize)>`（`(ty_def_path, field_name, field_index)`）；文本渲染 `mutates: self.a  (S::a)`。
+- Produces: `MutationAnalyzer::field_chain(api, place) -> Vec<(String, String, usize)>`（`(ty_def_path, field_name, field_index)`）；`absorbed_writes(api, summary) -> Vec<Place>`；文本渲染 `mutates: self.a  (S::a)`。
 - Consumes: `crate::helpers::name::get_cleaned_def_path_name`；`crate::analysis::alias::adt_from_ty`；`summary::peel_ptr`（Task 4 定义为 `pub(crate)`）。
 
 walker 规则（spec §"两级渲染"）：从根 local 类型出发，遇 Ref/RawPtr/Box 剥层；Field 投影在 ADT 上记录 `(def_path, name, idx)` 并进入字段类型；**`core::cell::{Cell, RefCell, UnsafeCell}` 视为透明包裹——下降但不记录**；其他情况（tuple/非 ADT/Downcast）停止。文本 place 渲染同步跳过透明包裹 hop（`self.cell` 而非 `self.cell.value`）。
+
+**显示层吸收**（spec §"可观察性过滤与输出渲染"：`*_1` 与 `(*_1).0` 同时存在时整体写吸收字段写）：渲染与 JSON 使用 `absorbed_writes`，丢弃那些存在同根严格前缀 place 的写；内部 typed 结果（`MutationSummary.writes`）保留完整集合，仅输出层吸收。
 
 - [ ] **Step 1: 写失败测试**
 
@@ -1797,6 +1855,16 @@ fn mutation_json_fields() {
     assert_contain(&json, "\"place\": \"self.a\"");
     assert_contain(&json, "\"field\": \"a\"");
     assert_contain(&json, "\"index\": 0");
+}
+
+#[test]
+fn mutation_whole_write_absorbs_field_write() {
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    // `(*p).x = 1; *p = Inner{..}` 同时写 (*_1) 与 (*_1).0：
+    // 显示层吸收后只出现整体写 *p，不出现 *p.x。
+    let block = mutation_block(&output, "whole_and_field");
+    assert_contain(block, "mutates: *p");
+    assert_not_contain(block, "mutates: *p.x");
 }
 ```
 
@@ -1859,6 +1927,46 @@ Expected: FAIL（当前无 `(S::a)` 后缀，fields 为空数组）
     }
 ```
 
+显示层吸收辅助（`emit_text`/`emit_json` 改用它的结果，替代直接遍历 `summary.writes`）：
+
+```rust
+    /// 显示层吸收：丢弃存在同根严格前缀 place 的写（整体写吸收字段写）。
+    /// typed 结果保留完整集合，仅输出层吸收。
+    fn absorbed_writes(
+        &self,
+        summary: &MutationSummary<'tcx>,
+    ) -> Vec<rustc_middle::mir::Place<'tcx>> {
+        let mut out: Vec<rustc_middle::mir::Place<'tcx>> = Vec::new();
+        for w in &summary.writes {
+            let absorbed = summary.writes.iter().any(|p| {
+                p.local == w.local
+                    && p.projection.len() < w.projection.len()
+                    && p.projection
+                        .iter()
+                        .zip(w.projection.iter())
+                        .all(|(a, b)| a == b)
+            });
+            if !absorbed {
+                out.push(*w);
+            }
+        }
+        out.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+        out
+    }
+```
+
+fixture 新增 API（加入 `rapx/tests/analyze/mutation_simple/src/lib.rs`，放在 `raw_ptr_write` 附近）：
+
+```rust
+/// Task 6: whole-pointee write absorbs the field write in display (`*p`, not `*p.x`).
+pub unsafe fn whole_and_field(p: *mut Inner) {
+    unsafe {
+        (*p).x = 1;
+        *p = Inner { x: 0 };
+    }
+}
+```
+
 `render_place` 的 Field 分支加透明包裹折叠（与 walker 同一判定）：
 
 ```rust
@@ -1892,7 +2000,7 @@ Expected: FAIL（当前无 `(S::a)` 后缀，fields 为空数组）
             }
 ```
 
-（保持排序去重逻辑；`emit_json` 的 `fields` 改为 `self.field_chain(*api, p)` 映射为 `JsonField { ty, field, index }`。）
+（`emit_text`/`emit_json` 均改为遍历 `self.absorbed_writes(summary)` 而非直接遍历 `summary.writes`；`emit_json` 的 `fields` 改为 `self.field_chain(*api, p)` 映射为 `JsonField { ty, field, index }`。）
 
 - [ ] **Step 4: 运行测试确认通过**
 

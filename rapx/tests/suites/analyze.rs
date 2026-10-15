@@ -675,3 +675,342 @@ fn contract_nested_generic_env() {
     // trip the user crate's lint level.
     assert_not_contain(&output, "error:");
 }
+
+// ===============Mutation Analysis Tests==============
+
+/// Extract the report block for one API: from its `API: <api>:` header to the
+/// next `API: ` header (or end of output). Empty string if the API is absent.
+fn mutation_block<'a>(output: &'a str, api: &str) -> &'a str {
+    let marker = format!("API: {api}:");
+    let Some(pos) = output.find(&marker) else { return "" };
+    let rest = &output[pos + marker.len()..];
+    match rest.find("API: ") {
+        Some(end) => &rest[..end],
+        None => rest,
+    }
+}
+
+#[test]
+fn mutation_report_header_and_glob() {
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    assert_contain(&output, "Mutation Report:");
+    let globbed = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION_GLOB);
+    // Glob keeps only APIs matching `*direct*`: the direct write is in, the
+    // raw-pointer write (which also has a write) is filtered out.
+    assert_contain(&globbed, "API: S::direct_field_write:");
+    assert_not_contain(&globbed, "API: raw_ptr_write:");
+}
+
+#[test]
+fn mutation_direct_field_write() {
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    let block = mutation_block(&output, "S::direct_field_write");
+    assert_contain(block, "mutates: self.a");
+}
+
+#[test]
+fn mutation_by_value_param_not_reported() {
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    // by_value_param 只写 by-value 参数：整块不应出现在报告中
+    // （无 writes 且无 flags 的 API 被跳过）。
+    assert_not_contain(&output, "API: S::by_value_param:");
+}
+
+#[test]
+fn mutation_constructor_ret_writes_not_reported() {
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    // S::new 写 _0（构造）：不得出现任何 mutates 行。
+    // 注：Task 5 起 S::new 会因 Rc::new → alloc 链上的 extern callee
+    // 带上 unknown_callee flag 而出现在报告中，因此按块断言而非按存在性断言。
+    let block = mutation_block(&output, "S::new");
+    assert_not_contain(block, "mutates:");
+}
+
+#[test]
+fn mutation_raw_ptr_whole_pointee() {
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    let block = mutation_block(&output, "raw_ptr_write");
+    assert_contain(block, "mutates: *p");
+}
+
+#[test]
+fn mutation_reborrow_chain() {
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    let block = mutation_block(&output, "S::reborrow_chain");
+    assert_contain(block, "mutates: self.a");
+}
+
+#[test]
+fn mutation_reassign_kills() {
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    let block = mutation_block(&output, "S::reassign_kills");
+    assert_contain(block, "mutates: self.b");
+    assert_not_contain(block, "mutates: self.a");
+}
+
+#[test]
+fn mutation_ptr_param_copy() {
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    let block = mutation_block(&output, "ptr_param_copy");
+    assert_contain(block, "mutates: *p");
+}
+
+#[test]
+fn mutation_index_write_array_truncates() {
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    let block = mutation_block(&output, "S::index_write_array");
+    assert_contain(block, "mutates: self.buf");
+}
+
+#[test]
+fn mutation_dump_json_creates_file() {
+    // Drop any stale dump first (the fixture artifact is committed): the read
+    // below must only succeed because the live run recreated the file.
+    let _ = std::fs::remove_file(
+        project_path("analyze/mutation_simple").join("api_mutations.json"),
+    );
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION_DUMP);
+    assert_not_contain(&output, "Mutation Report:");
+    let json =
+        std::fs::read_to_string(project_path("analyze/mutation_simple").join("api_mutations.json"))
+            .expect("read api_mutations.json fail");
+    assert_contain(&json, "\"apis\"");
+}
+
+#[test]
+fn mutation_cell_set_via_table() {
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    let block = mutation_block(&output, "S::cell_set");
+    assert_contain(block, "mutates: self.cell");
+}
+
+#[test]
+fn mutation_refcell_write_via_table() {
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    let block = mutation_block(&output, "S::refcell_write");
+    assert_contain(block, "mutates: self.refcell");
+}
+
+#[test]
+fn mutation_cell_as_ptr_write() {
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    let block = mutation_block(&output, "S::cell_as_ptr_write");
+    assert_contain(block, "mutates: self.cell");
+}
+
+#[test]
+fn mutation_rc_make_mut() {
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    let block = mutation_block(&output, "S::rc_make_mut");
+    assert_contain(block, "mutates: self.rc");
+}
+
+#[test]
+fn mutation_index_write_vec() {
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    let block = mutation_block(&output, "S::index_write_vec");
+    assert_contain(block, "mutates: self.vec");
+}
+
+#[test]
+fn mutation_cell_get_copy_not_aliased() {
+    // `Cell::get` returns a by-value copy, so writing through `&mut copy` must
+    // not be attributed to `self.cell`. The API has no writes; if it is absent
+    // from the report the block is empty (which also satisfies the assertions).
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    let block = mutation_block(&output, "S::cell_get_copy");
+    assert_not_contain(block, "mutates: self.cell");
+    assert_not_contain(block, "self.cell");
+}
+
+#[test]
+fn mutation_refcell_value_chain_targets_inner() {
+    // The value chain must descend RefCell -> UnsafeCell to the wrapped `Inner`
+    // (by field name `value`), so the field write names `self.refcell_inner.x`.
+    // Asserting prefix + `.x` + absence of the borrow-flag field keeps this
+    // valid after Task 6 folds the transparent wrapper hops.
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    let block = mutation_block(&output, "S::refcell_partial");
+    assert_contain(block, "mutates: self.refcell_inner");
+    assert_contain(block, ".x");
+    assert_not_contain(block, "borrow");
+}
+
+#[test]
+fn mutation_type_level_chain_text() {
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    let block = mutation_block(&output, "S::direct_field_write");
+    assert_contain(block, "mutates: self.a  (S::a)");
+    // Cell 字段的 UnsafeCell 尾跳被折叠：不出现 self.cell.value
+    let cell_block = mutation_block(&output, "S::cell_set");
+    assert_contain(cell_block, "mutates: self.cell  (S::cell)");
+    assert_not_contain(cell_block, ".value");
+}
+
+#[test]
+fn mutation_json_fields() {
+    let _ = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION_DUMP);
+    let json =
+        std::fs::read_to_string(project_path("analyze/mutation_simple").join("api_mutations.json"))
+            .expect("read api_mutations.json fail");
+    assert_contain(&json, "\"place\": \"self.a\"");
+    assert_contain(&json, "\"field\": \"a\"");
+    assert_contain(&json, "\"index\": 0");
+}
+
+#[test]
+fn mutation_whole_write_absorbs_field_write() {
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    // `(*p).x = 1; *p = Inner{..}` 同时写 (*_1) 与 (*_1).0：
+    // 显示层吸收后只出现整体写 *p，不出现 *p.x。
+    let block = mutation_block(&output, "whole_and_field");
+    assert_contain(block, "mutates: *p");
+    assert_not_contain(block, "mutates: *p.x");
+}
+
+#[test]
+fn mutation_via_helper_summary() {
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    let block = mutation_block(&output, "S::via_helper");
+    assert_contain(block, "mutates: self.a");
+}
+
+#[test]
+fn mutation_recursion_terminates() {
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    let block = mutation_block(&output, "recursive");
+    assert_contain(block, "mutates: *n");
+    assert_contain(block, "recursion: true");
+}
+
+#[test]
+fn mutation_divergent_recursion_depth_cap() {
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    let block = mutation_block(&output, "divergent");
+    assert_contain(block, "recursion: true");
+    assert_not_contain(block, "mutates:");
+}
+
+#[test]
+fn mutation_indirect_call_flagged() {
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    let block = mutation_block(&output, "indirect_call_api");
+    assert_contain(block, "indirect_call: true");
+}
+
+#[test]
+fn mutation_unknown_callee_flagged() {
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    let block = mutation_block(&output, "unknown_callee_api");
+    assert_contain(block, "unknown_callee: true");
+    assert_not_contain(block, "mutates:");
+}
+
+#[test]
+fn mutation_mutual_recursion_terminates() {
+    // 2-cycle: m_a -> m_b -> m_a. The Kleene convergence check must compare
+    // like-for-like (recursion flag applied to BOTH the fresh value and the
+    // cached one), otherwise this never converges and the analyzer hangs.
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    let block_a = mutation_block(&output, "m_a");
+    assert_contain(block_a, "mutates: *x");
+    assert_contain(block_a, "recursion: true");
+    let block_b = mutation_block(&output, "m_b");
+    assert_contain(block_b, "mutates: *x");
+    assert_contain(block_b, "recursion: true");
+}
+
+#[test]
+fn mutation_box_content_write() {
+    // C1: `**b = 1` through `&mut Box<i32>`. MIR degrades the deref to
+    // `load (box.0: Unique<i32>)` + BoxDerefTransmute cast; the write must be
+    // attributed to the box content (`*b`), not silently dropped.
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    let block = mutation_block(&output, "box_content_write");
+    assert_contain(block, "mutates: *b");
+}
+
+#[test]
+fn mutation_boxed_field_write() {
+    // C1: `*self.boxed = 1` — the write lands on the box content and must not
+    // render any Box-internal field hop (`.0`) nor the Box type in the chain.
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    let block = mutation_block(&output, "S::boxed_field_write");
+    assert_contain(block, "mutates: *self.boxed");
+    assert_not_contain(block, ".0");
+    assert_not_contain(block, "Box::");
+}
+
+#[test]
+fn mutation_atomic_store_via_table() {
+    // C2(b): `AtomicUsize::store` must hit the hand-written atomic row and
+    // report a write to `*a` (not silently no-op).
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    let block = mutation_block(&output, "atomic_store_api");
+    assert_contain(block, "mutates: *a");
+}
+
+#[test]
+fn mutation_atomic_swap_via_table() {
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    let block = mutation_block(&output, "atomic_swap_api");
+    assert_contain(block, "mutates: *a");
+}
+
+#[test]
+fn mutation_direct_intrinsic_flagged() {
+    // C2(a): a direct `std::intrinsics::atomic_store` call is not covered by
+    // the table; intrinsics' MIR is an effect-free stub, so the callee must be
+    // treated as unknown (empty writes + unknown_callee) instead of silently
+    // producing an empty, unflagged summary.
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    let block = mutation_block(&output, "intrinsic_atomic_store_api");
+    assert_contain(block, "unknown_callee: true");
+    assert_not_contain(block, "mutates:");
+}
+
+#[test]
+fn mutation_slice_get_unchecked_mut_write() {
+    // I1: `[T]::get_unchecked_mut` ret-derives `*arg0` (the slice), so the
+    // element write truncates to the container field `self.buf`.
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    let block = mutation_block(&output, "S::slice_get_unchecked_mut_write");
+    assert_contain(block, "mutates: self.buf");
+}
+
+#[test]
+fn mutation_vec_get_mut_iflet() {
+    // I1: `[T]::get_mut` (reached via Vec deref) + if-let payload read through
+    // the container rule.
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    let block = mutation_block(&output, "S::vec_get_mut_iflet");
+    assert_contain(block, "mutates: self.vec");
+}
+
+#[test]
+fn mutation_vec_get_unchecked_mut_write() {
+    // I1: `Vec::get_unchecked_mut` ret-derives `*arg0` (the Vec).
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    let block = mutation_block(&output, "S::vec_get_unchecked_mut_write");
+    assert_contain(block, "mutates: self.vec");
+}
+
+#[test]
+fn mutation_write_via_accessor_flagged() {
+    // I2: out-of-table pointer-returning callee. Writing through the returned
+    // `&mut i32` cannot be resolved to a signature place; per spec this is a
+    // "miss + flag" case: no `mutates:` line, `unresolved_place: true`.
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    let block = mutation_block(&output, "S::write_via_accessor");
+    assert_contain(block, "unresolved_place: true");
+    assert_not_contain(block, "mutates:");
+}
+
+#[test]
+fn mutation_unsafecell_get_write() {
+    // Regression for the gated `core::cell::get` branch: `UnsafeCell::get`
+    // ret-derives `(*arg0).value`, so the pointee write names `self.u`.
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    let block = mutation_block(&output, "S::unsafecell_get_write");
+    assert_contain(block, "mutates: self.u");
+}
