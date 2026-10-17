@@ -9,6 +9,7 @@ use serde::Serialize;
 
 use super::table::{PlaceTemplate, TableEntry};
 use crate::analysis::alias::adt_from_ty;
+use crate::analysis::api_contracts::contract::CNumExpr;
 
 #[cfg(not(rapx_has_skip_norm_wip))]
 use crate::compat::SkipNormWip;
@@ -22,7 +23,13 @@ pub(crate) const MAX_PROJ_LEN: usize = 8;
 /// self-referential definitions.
 pub(crate) const MAX_PTR_WRAPPER_DEPTH: usize = 4;
 
-/// Coverage annotations (NOT an error type): `writes` always holds; flags only
+/// Cap on alternative value expressions kept per place before widening.
+pub(crate) const MAX_CANDIDATES: usize = 4;
+
+/// Cap on expression-tree depth before widening.
+pub(crate) const MAX_EXPR_DEPTH: usize = 8;
+
+/// Coverage annotations (NOT an error type): `values` always holds; flags only
 /// record known gaps. Kept as a struct (not Result) because the dataflow join
 /// and call-chain propagation are component-wise unions.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
@@ -32,6 +39,8 @@ pub(crate) struct Incompleteness {
     pub unknown_callee: bool,
     pub unresolved_place: bool,
     pub unsupported_rvalue: bool,
+    /// Widening happened inside `ValueSet` (candidate overflow / depth cap).
+    pub widened: bool,
 }
 
 impl Incompleteness {
@@ -41,26 +50,188 @@ impl Incompleteness {
         self.unknown_callee |= other.unknown_callee;
         self.unresolved_place |= other.unresolved_place;
         self.unsupported_rvalue |= other.unsupported_rvalue;
+        self.widened |= other.widened;
+    }
+}
+
+/// Value relation of one place: either a small set of precise expressions, or
+/// (after widening) a set of dependency places the value may derive from.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ValueSet<'tcx> {
+    pub exprs: FxHashSet<CNumExpr<'tcx>>,
+    pub impact: FxHashSet<Place<'tcx>>,
+    pub widened: bool,
+}
+
+impl<'tcx> ValueSet<'tcx> {
+    pub(crate) fn from_expr(e: CNumExpr<'tcx>) -> Self {
+        if expr_depth(&e) > MAX_EXPR_DEPTH {
+            let mut impact = FxHashSet::default();
+            visit_leaves(&e, &mut |p| {
+                impact.insert(p);
+            });
+            return Self {
+                exprs: FxHashSet::default(),
+                impact,
+                widened: true,
+            };
+        }
+        Self {
+            exprs: FxHashSet::from_iter([e]),
+            impact: Default::default(),
+            widened: false,
+        }
+    }
+
+    pub(crate) fn from_place(p: Place<'tcx>) -> Self {
+        Self::from_expr(CNumExpr::Place(p))
+    }
+
+    pub(crate) fn from_const(n: u128) -> Self {
+        Self::from_expr(CNumExpr::Const(n))
+    }
+
+    pub(crate) fn unknown(impact: FxHashSet<Place<'tcx>>) -> Self {
+        Self {
+            exprs: FxHashSet::default(),
+            impact,
+            widened: true,
+        }
+    }
+
+    pub(crate) fn is_precise(&self) -> bool {
+        !self.widened && !self.exprs.is_empty() && self.impact.is_empty()
+    }
+
+    pub(crate) fn deps(&self) -> FxHashSet<Place<'tcx>> {
+        let mut out = self.impact.clone();
+        for e in &self.exprs {
+            visit_leaves(e, &mut |p| {
+                out.insert(p);
+            });
+        }
+        out
+    }
+
+    pub(crate) fn join(&mut self, other: &Self) -> bool {
+        let mut changed = false;
+        if !self.widened && (other.widened || other.exprs.len() > MAX_CANDIDATES) {
+            let dropped: Vec<_> = self.exprs.drain().collect();
+            for e in dropped {
+                visit_leaves(&e, &mut |p| {
+                    changed |= self.impact.insert(p);
+                });
+            }
+            self.widened = true;
+            changed = true;
+        }
+        if self.widened {
+            for e in &other.exprs {
+                visit_leaves(e, &mut |p| {
+                    changed |= self.impact.insert(p);
+                });
+            }
+        } else {
+            for e in &other.exprs {
+                if !self.exprs.contains(e) {
+                    self.exprs.insert(e.clone());
+                    changed = true;
+                }
+            }
+            if self.exprs.len() > MAX_CANDIDATES
+                || self.exprs.iter().any(|e| expr_depth(e) > MAX_EXPR_DEPTH)
+            {
+                let dropped: Vec<_> = self.exprs.drain().collect();
+                for e in dropped {
+                    visit_leaves(&e, &mut |p| {
+                        changed |= self.impact.insert(p);
+                    });
+                }
+                self.widened = true;
+                changed = true;
+            }
+        }
+        for p in &other.impact {
+            changed |= self.impact.insert(*p);
+        }
+        changed
+    }
+
+    pub(crate) fn candidates(&self) -> Vec<CNumExpr<'tcx>> {
+        let mut out: Vec<_> = self.exprs.iter().cloned().collect();
+        if self.widened || self.exprs.is_empty() {
+            out.push(CNumExpr::Depend(canonical_depend(
+                self.impact.iter().copied(),
+            )));
+        }
+        out
+    }
+}
+
+/// Canonical (deduped, deterministically sorted) dependency list.
+pub(crate) fn canonical_depend<'tcx>(
+    places: impl IntoIterator<Item = Place<'tcx>>,
+) -> Vec<Place<'tcx>> {
+    let set: FxHashSet<Place<'tcx>> = places.into_iter().collect();
+    let mut out: Vec<_> = set.into_iter().collect();
+    out.sort_by_cached_key(|p| (p.local.as_usize(), format!("{:?}", p.projection)));
+    out
+}
+
+pub(crate) fn expr_depth(e: &CNumExpr<'_>) -> usize {
+    match e {
+        CNumExpr::Place(_)
+        | CNumExpr::Const(_)
+        | CNumExpr::SizeOf(_)
+        | CNumExpr::AlignOf(_)
+        | CNumExpr::Depend(_)
+        | CNumExpr::AddrOf { .. } => 1,
+        CNumExpr::Len(x) => 1 + expr_depth(x),
+        CNumExpr::Binary { lhs, rhs, .. } => 1 + expr_depth(lhs).max(expr_depth(rhs)),
+    }
+}
+
+pub(crate) fn visit_leaves<'tcx>(e: &CNumExpr<'tcx>, f: &mut dyn FnMut(Place<'tcx>)) {
+    match e {
+        CNumExpr::Place(p) => f(*p),
+        CNumExpr::AddrOf { place, .. } => f(*place),
+        CNumExpr::Depend(ps) => ps.iter().for_each(|p| f(*p)),
+        CNumExpr::Len(x) => visit_leaves(x, f),
+        CNumExpr::Binary { lhs, rhs, .. } => {
+            visit_leaves(lhs, f);
+            visit_leaves(rhs, f);
+        }
+        CNumExpr::Const(_) | CNumExpr::SizeOf(_) | CNumExpr::AlignOf(_) => {}
     }
 }
 
 /// Mutation summary of one function instance (the memoization unit).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct MutationSummary<'tcx> {
-    /// Signature-rooted places that may be written (observable writes only).
-    pub writes: FxHashSet<Place<'tcx>>,
-    /// Argument-rooted places the return value may point into. ONLY populated
-    /// from the hand-written table (interior-mutability accessors); MIR
-    /// analysis never produces ret derivations in v1.
+    /// Place -> value relation. Signature-rooted writes have `local >= 1`;
+    /// `local == 0` entries describe the return value.
+    pub values: FxHashMap<Place<'tcx>, ValueSet<'tcx>>,
+    /// Argument-rooted places the return value may point into. Populated from
+    /// the hand-written table; MIR analysis produces none in this task.
     pub ret_derives: FxHashSet<Place<'tcx>>,
     pub flags: Incompleteness,
 }
 
-impl MutationSummary<'_> {
+impl<'tcx> MutationSummary<'tcx> {
     /// No known gaps. Consumers (e.g. a fuzzer) may use this to pick a trust level.
     #[allow(dead_code)]
     pub fn is_complete(&self) -> bool {
         self.flags == Incompleteness::default()
+    }
+
+    /// Parameter-rooted writes (local 0 is the return place, excluded here).
+    pub(crate) fn writes(&self) -> impl Iterator<Item = &Place<'tcx>> {
+        self.values.keys().filter(|p| p.local.as_usize() >= 1)
+    }
+
+    /// Return-value facts (`local == 0`, projection included).
+    pub(crate) fn ret_values(&self) -> impl Iterator<Item = (&Place<'tcx>, &ValueSet<'tcx>)> {
+        self.values.iter().filter(|(p, _)| p.local.as_usize() == 0)
     }
 }
 
@@ -253,7 +424,8 @@ pub(crate) fn instantiate_templates<'tcx>(
     for t in &entry.writes {
         match instantiate_template(tcx, callee, callee_args, t) {
             Some(p) => {
-                out.writes.insert(p);
+                out.values
+                    .insert(p, ValueSet::unknown(FxHashSet::from_iter([p])));
             }
             None => out.flags.unresolved_place = true,
         }
@@ -281,15 +453,19 @@ pub(crate) enum ResolveOutcome<'tcx> {
 
 /// Resolve a place through the derivation map (spec 的三态解析).
 /// `arg_count` = body.arg_count；`derivation` 只含临时 local（参数不入表）。
+/// A rebound parameter is no longer the identity: it resolves through the
+/// derivation seeded by the rebinding assignment.
 pub(crate) fn resolve_place<'tcx>(
     tcx: TyCtxt<'tcx>,
     derivation: &FxHashMap<Local, FxHashSet<Place<'tcx>>>,
+    rebound: &FxHashSet<Local>,
     arg_count: usize,
     place: &Place<'tcx>,
 ) -> ResolveOutcome<'tcx> {
     let idx = place.local.as_usize();
+    let rebound_param = idx >= 1 && idx <= arg_count && rebound.contains(&place.local);
     // case 1: signature-rooted（含参数与 _0），截断后原样返回
-    if idx <= arg_count {
+    if idx <= arg_count && !rebound_param {
         return match append_projection(tcx, &Place::from(place.local), &place.projection) {
             Some(p) => ResolveOutcome::Places(FxHashSet::from_iter([p])),
             None => ResolveOutcome::Unknown,

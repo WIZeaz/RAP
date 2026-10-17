@@ -13,6 +13,11 @@ pub struct Inner {
     pub x: i32,
 }
 
+pub struct Pair {
+    pub x: i32,
+    pub y: i32,
+}
+
 pub struct S {
     a: i32,
     b: i32,
@@ -159,6 +164,57 @@ impl S {
     pub fn unsafecell_get_write(&self) {
         unsafe { *self.u.get() = 1 };
     }
+
+    /// Relations: field-to-field assignment.
+    pub fn set_from(&mut self, src: &Pair) {
+        self.a = src.x;
+    }
+
+    /// Relations: read-modify-write.
+    pub fn inc(&mut self, k: i32) {
+        self.a = self.a + k;
+    }
+
+    /// Relations: shift is supported.
+    pub fn shl(&mut self, k: i32) {
+        self.a = self.a << k;
+    }
+
+    /// Relations: multi-path candidate union.
+    pub fn choose(&mut self, c: bool, src: &Pair) {
+        if c {
+            self.a = src.x
+        } else {
+            self.a = src.y
+        }
+    }
+
+    /// Non-SSA: parameter rebinding must resolve to the new pointee.
+    ///
+    /// The initial value is dead by construction (that is the point of the
+    /// test), so silence the otherwise-noisy `unused_assignments` warning.
+    #[allow(unused_assignments)]
+    pub fn rebind_param<'a>(&mut self, mut p: &'a mut i32, q: &'a mut i32) {
+        p = q;
+        *p = 1;
+    }
+
+    /// ret facts: aggregate construction.
+    pub fn make_pair(&self) -> Pair {
+        Pair { x: self.a, y: 0 }
+    }
+
+    /// ret + write in one API (Task 2 JSON coverage; ret-only APIs are still
+    /// skipped by the old inclusion rule until Task 3).
+    pub fn set_and_return(&mut self, v: i32) -> i32 {
+        self.a = v;
+        v
+    }
+}
+
+/// Whole-ret fact.
+pub fn identity(x: u32) -> u32 {
+    x
 }
 
 fn write_field(p: &mut i32) {

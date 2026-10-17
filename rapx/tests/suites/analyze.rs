@@ -876,13 +876,33 @@ fn mutation_json_fields() {
 }
 
 #[test]
-fn mutation_whole_write_absorbs_field_write() {
+fn mutation_aggregate_write_is_field_sensitive() {
     let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
-    // `(*p).x = 1; *p = Inner{..}` 同时写 (*_1) 与 (*_1).0：
-    // 显示层吸收后只出现整体写 *p，不出现 *p.x。
     let block = mutation_block(&output, "whole_and_field");
-    assert_contain(block, "mutates: *p");
-    assert_not_contain(block, "mutates: *p.x");
+    // Task 2 keeps the text report unchanged (values are JSON-only until
+    // Task 3), so only the field fact is asserted here. Aggregate literals
+    // decompose into field facts, so no whole-place key exists.
+    assert_contain(block, "mutates: *p.x");
+    assert_not_contain(block, "mutates: *p\n");
+}
+
+#[test]
+fn mutation_relation_values_in_json() {
+    let _ = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION_DUMP);
+    let json = std::fs::read_to_string(
+        project_path("analyze/mutation_simple").join("api_mutations.json"),
+    )
+    .expect("read api_mutations.json fail");
+    assert_contain(&json, "\"value\": \"v\"");
+    assert_contain(&json, "\"returns\"");
+}
+
+#[test]
+fn mutation_rebind_param_targets_new_pointee() {
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    let block = mutation_block(&output, "S::rebind_param");
+    assert_contain(block, "mutates: *q");
+    assert_not_contain(block, "mutates: *p");
 }
 
 #[test]

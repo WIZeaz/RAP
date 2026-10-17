@@ -15,11 +15,13 @@ use rustc_hir::def_id::DefId;
 use rustc_middle::ty::TyCtxt;
 use serde::Serialize;
 
-use crate::analysis::Analysis;
+use crate::analysis::api_contracts::contract::{AddrKind, CNumExpr};
 use crate::analysis::api_dependency::is_def_id_public;
+use crate::analysis::Analysis;
+use crate::verify::contract::types::NumericBinOp;
 
 use query::MutationQuery;
-use summary::{Incompleteness, MutationSummary};
+use summary::{Incompleteness, MutationSummary, ValueSet};
 
 pub struct MutationAnalyzer<'tcx> {
     tcx: TyCtxt<'tcx>,
@@ -35,8 +37,10 @@ impl<'tcx> Analysis for MutationAnalyzer<'tcx> {
             let args = rustc_middle::ty::GenericArgs::identity_for_item(self.tcx, api);
             let summary = self.query.query_mutations(api, args);
             // Skip APIs carrying no information at all; an API with flags but
-            // no writes is still worth reporting ("analysis was incomplete").
-            if summary.writes.is_empty() && summary.flags == Incompleteness::default() {
+            // no parameter writes is still worth reporting ("analysis was
+            // incomplete"). Task 3 flips this inclusion rule.
+            let has_writes = summary.writes().next().is_some();
+            if !has_writes && summary.flags == Incompleteness::default() {
                 continue;
             }
             self.report.push((api, summary));
@@ -213,9 +217,15 @@ impl<'tcx> MutationAnalyzer<'tcx> {
         &self,
         summary: &MutationSummary<'tcx>,
     ) -> Vec<rustc_middle::mir::Place<'tcx>> {
+        let keys: Vec<rustc_middle::mir::Place<'tcx>> = summary
+            .values
+            .keys()
+            .filter(|p| p.local.as_usize() >= 1)
+            .copied()
+            .collect();
         let mut out: Vec<rustc_middle::mir::Place<'tcx>> = Vec::new();
-        for w in &summary.writes {
-            let absorbed = summary.writes.iter().any(|p| {
+        for w in &keys {
+            let absorbed = keys.iter().any(|p| {
                 p.local == w.local
                     && p.projection.len() < w.projection.len()
                     && p.projection
@@ -229,6 +239,49 @@ impl<'tcx> MutationAnalyzer<'tcx> {
         }
         out.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
         out
+    }
+
+    /// Render a value relation: sorted, deduplicated `a | b | ...`.
+    fn render_value(&self, api: DefId, vs: &ValueSet<'tcx>) -> String {
+        let mut parts: Vec<String> = vs
+            .candidates()
+            .iter()
+            .map(|e| self.render_expr(api, e))
+            .collect();
+        parts.sort();
+        parts.dedup();
+        parts.join(" | ")
+    }
+
+    /// Render one value expression in parameter view (mirrors the contract
+    /// renderer's surface syntax).
+    fn render_expr(&self, api: DefId, e: &CNumExpr<'tcx>) -> String {
+        match e {
+            CNumExpr::Place(p) => self.render_place(api, p),
+            CNumExpr::AddrOf { place, kind } => {
+                let p = self.render_place(api, place);
+                match kind {
+                    AddrKind::Shared => format!("&{p}"),
+                    AddrKind::Mut => format!("&mut {p}"),
+                    AddrKind::RawConst => format!("&raw const {p}"),
+                    AddrKind::RawMut => format!("&raw mut {p}"),
+                }
+            }
+            CNumExpr::Depend(places) => {
+                let parts: Vec<String> = places.iter().map(|p| self.render_place(api, p)).collect();
+                format!("Depend([{}])", parts.join(", "))
+            }
+            CNumExpr::Const(n) => n.to_string(),
+            CNumExpr::SizeOf(t) => format!("size_of({t})"),
+            CNumExpr::AlignOf(t) => format!("align_of({t})"),
+            CNumExpr::Len(inner) => format!("len({})", self.render_expr(api, inner)),
+            CNumExpr::Binary { op, lhs, rhs } => format!(
+                "{} {} {}",
+                self.render_expr(api, lhs),
+                bin_op_str(*op),
+                self.render_expr(api, rhs)
+            ),
+        }
     }
 
     /// One rendered write line: `mutates: <place><suffix>` where suffix is the
@@ -290,6 +343,27 @@ impl<'tcx> MutationAnalyzer<'tcx> {
                                     .into_iter()
                                     .map(|(ty, field, index)| JsonField { ty, field, index })
                                     .collect(),
+                                value: summary
+                                    .values
+                                    .get(p)
+                                    .map(|vs| self.render_value(*api, vs))
+                                    .unwrap_or_default(),
+                            })
+                            .collect();
+                        v.sort_by(|a, b| a.place.cmp(&b.place));
+                        v
+                    },
+                    returns: {
+                        let mut v: Vec<JsonReturn> = summary
+                            .ret_values()
+                            .map(|(p, vs)| JsonReturn {
+                                place: self.render_place(*api, p),
+                                fields: self
+                                    .field_chain(*api, p)
+                                    .into_iter()
+                                    .map(|(ty, field, index)| JsonField { ty, field, index })
+                                    .collect(),
+                                value: self.render_value(*api, vs),
                             })
                             .collect();
                         v.sort_by(|a, b| a.place.cmp(&b.place));
@@ -316,12 +390,21 @@ struct JsonApi {
     api: String,
     flags: Incompleteness,
     mutations: Vec<JsonMutation>,
+    returns: Vec<JsonReturn>,
 }
 
 #[derive(Serialize)]
 struct JsonMutation {
     place: String,
     fields: Vec<JsonField>,
+    value: String,
+}
+
+#[derive(Serialize)]
+struct JsonReturn {
+    place: String,
+    fields: Vec<JsonField>,
+    value: String,
 }
 
 #[derive(Serialize)]
@@ -329,4 +412,21 @@ struct JsonField {
     ty: String,
     field: String,
     index: usize,
+}
+
+fn bin_op_str(op: NumericBinOp) -> &'static str {
+    match op {
+        NumericBinOp::Add => "+",
+        NumericBinOp::Sub => "-",
+        NumericBinOp::Mul => "*",
+        NumericBinOp::Div => "/",
+        NumericBinOp::Rem => "%",
+        NumericBinOp::Min => "min",
+        NumericBinOp::Max => "max",
+        NumericBinOp::BitAnd => "&",
+        NumericBinOp::BitOr => "|",
+        NumericBinOp::BitXor => "^",
+        NumericBinOp::Shl => "<<",
+        NumericBinOp::Shr => ">>",
+    }
 }

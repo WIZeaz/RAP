@@ -11,8 +11,10 @@ use std::collections::HashMap;
 
 use itertools::Itertools;
 use rustc_abi::FieldIdx;
+use rustc_hash::FxHashSet;
 use rustc_hir::def_id::DefId;
-use rustc_middle::mir::PlaceElem;
+use rustc_middle::mir::{Place, PlaceElem};
+use rustc_middle::ty::{Ty, TyCtxt, TyKind};
 
 use super::ContextBuilder;
 use crate::analysis::testgen::context::{ApiCall, Var};
@@ -83,7 +85,11 @@ impl<'tcx, 'a> ContextBuilder<'tcx, 'a> {
         let summary = self
             .mutation_query
             .query_mutations(call.fn_did, call.generic_args);
-        for write in &summary.writes {
+        // Aggregate literals decompose into per-field facts. If the write
+        // set covers every field of the pointee, it is a whole value write:
+        // collapse it so it absorbs ancestor records (e.g. a stale `Ret`).
+        let writes: Vec<Place<'tcx>> = summary.writes().copied().collect();
+        for write in collapse_covered_writes(self.tcx, call, &writes) {
             let arg_no = write.local.as_usize();
             // Local 0 is the return place, covered by the `Ret` record above.
             if arg_no == 0 || arg_no > call.args.len() {
@@ -161,4 +167,100 @@ impl<'tcx, 'a> ContextBuilder<'tcx, 'a> {
             }
         }
     }
+}
+
+/// Collapse groups of field writes that collectively cover the whole pointee
+/// into one write of the deref root (`(*_k)`).
+///
+/// The mutation summary is field-sensitive: `*s = S { a, b }` yields
+/// `(*_1).0` and `(*_1).1`. For this consumer's field-path model that is a
+/// whole-value write, and it must absorb records at ancestor paths (a stale
+/// `Ret` fact), so reconstruct the root write when coverage is provable.
+fn collapse_covered_writes<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    call: &ApiCall<'tcx>,
+    writes: &[Place<'tcx>],
+) -> Vec<Place<'tcx>> {
+    let sig = call.fn_sig(tcx);
+    let inputs = sig.inputs();
+    let mut out: Vec<Place<'tcx>> = Vec::new();
+    let mut collapsed: FxHashSet<Place<'tcx>> = FxHashSet::default();
+    for w in writes {
+        let Some(d) = w
+            .projection
+            .iter()
+            .position(|e| matches!(e, PlaceElem::Deref))
+        else {
+            out.push(*w);
+            continue;
+        };
+        let root = Place {
+            local: w.local,
+            projection: tcx.mk_place_elems(&w.projection[..=d]),
+        };
+        if collapsed.contains(&root) {
+            continue;
+        }
+        let Some(pointee) = w
+            .local
+            .as_usize()
+            .checked_sub(1)
+            .and_then(|i| inputs.get(i))
+            .and_then(|ty| crate::analysis::mutation::summary::peel_ptr(*ty))
+        else {
+            out.push(*w);
+            continue;
+        };
+        let suffixes: Vec<&[PlaceElem<'tcx>]> = writes
+            .iter()
+            .filter(|x| {
+                x.local == root.local
+                    && x.projection.len() >= root.projection.len()
+                    && x.projection
+                        .iter()
+                        .zip(root.projection.iter())
+                        .all(|(a, b)| a == b)
+            })
+            .map(|x| &x.projection[root.projection.len()..])
+            .collect();
+        if covers_whole(pointee, &suffixes) {
+            out.push(root);
+            collapsed.insert(root);
+        } else {
+            out.push(*w);
+        }
+    }
+    out
+}
+
+/// Do these projections (relative to a value of type `ty`) collectively write
+/// the whole value? Conservative: false whenever this cannot be proven (e.g.
+/// generic or non-ADT types, enums, unions).
+fn covers_whole<'tcx>(ty: Ty<'tcx>, projections: &[&[PlaceElem<'tcx>]]) -> bool {
+    if projections.iter().any(|p| p.is_empty()) {
+        return true;
+    }
+    let field_count = match ty.kind() {
+        TyKind::Tuple(ts) => ts.len(),
+        TyKind::Adt(adt, _) if !adt.is_union() && !adt.is_enum() => {
+            adt.non_enum_variant().fields.len()
+        }
+        _ => return false,
+    };
+    (0..field_count).all(|i| {
+        let mut sub: Vec<&[PlaceElem<'tcx>]> = Vec::new();
+        let mut field_ty: Option<Ty<'tcx>> = None;
+        for p in projections {
+            if let Some((PlaceElem::Field(f, fty), rest)) = p.split_first() {
+                if f.index() == i {
+                    sub.push(rest);
+                    field_ty = Some(*fty);
+                }
+            }
+        }
+        match field_ty {
+            Some(fty) => covers_whole(fty, &sub),
+            None => false,
+        }
+    })
 }
