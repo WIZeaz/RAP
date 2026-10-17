@@ -216,8 +216,10 @@ pub(crate) struct MutationSummary<'tcx> {
     /// Place -> value relation. Signature-rooted writes have `local >= 1`;
     /// `local == 0` entries describe the return value.
     pub values: FxHashMap<Place<'tcx>, ValueSet<'tcx>>,
-    /// Argument-rooted places the return value may point into. Populated from
-    /// the hand-written table; MIR analysis produces none in this task.
+    /// Argument-rooted places `*ret` (pointer deref or `Deref` impl) may
+    /// reach. Populated from the hand-written table and, for MIR-analyzed
+    /// bodies, auto-derived at extraction from precise ret value candidates
+    /// (`AddrOf` / pointer `Place`) and from call-chain derivation of `_0`.
     pub ret_derives: FxHashSet<Place<'tcx>>,
     pub flags: Incompleteness,
 }

@@ -707,6 +707,16 @@ fn mutation_block<'a>(output: &'a str, api: &str) -> &'a str {
     }
 }
 
+/// Extract one API entry from the dumped JSON: from `"api": "<api>"` to the
+/// next `"api": "` (or end of file). Empty string if the API is absent.
+fn json_api_block<'a>(json: &'a str, api: &str) -> &'a str {
+    let marker = format!("\"api\": \"{api}\"");
+    let Some(pos) = json.find(&marker) else { return "" };
+    let rest = &json[pos..];
+    let end = rest[1..].find("\"api\": \"").map(|i| i + 1).unwrap_or(rest.len());
+    &rest[..end]
+}
+
 #[test]
 fn mutation_report_header_and_glob() {
     let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
@@ -912,7 +922,7 @@ fn mutation_aggregate_write_is_field_sensitive() {
     // Aggregate literals decompose into field facts, so no whole-place key
     // exists; the assertion below checks the field fact's value is rendered.
     assert_contain(block, "mutates: *p.x");
-    assert_not_contain(block, "mutates: *p\n");
+    assert_not_contain(block, "mutates: *p =");
 }
 
 #[test]
@@ -929,6 +939,35 @@ fn mutation_relation_text() {
     let block = mutation_block(&output, "S::maybe_write");
     // render_value sorts rendered candidates, so the constant precedes the place.
     assert_contain(block, "mutates: self.a = 1 | self.a");
+}
+
+#[test]
+fn mutation_nested_binary_parenthesized() {
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    let block = mutation_block(&output, "S::nested_arith");
+    // Precedence-aware printing: `(self.a + 1) * 2` must not flatten to
+    // `self.a + 1 * 2`.
+    assert_contain(block, "mutates: self.a = (self.a + 1) * 2");
+}
+
+#[test]
+fn mutation_guard_wrapper_ret_derives() {
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    // The out-of-table wrapper returns a guard; its `ret_derives` come from
+    // the call chain (`borrow_mut`'s table entry), not from a ret value
+    // candidate, so extraction must carry `derivation[Local::ZERO]`.
+    let block = mutation_block(&output, "S::borrow_guard");
+    assert_contain(block, "returns: ret -> self.refcell");
+    let block = mutation_block(&output, "S::write_via_guard");
+    assert_contain(block, "mutates: self.refcell = 1");
+}
+
+#[test]
+fn mutation_atomic_swap_depends_on_arg() {
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    let block = mutation_block(&output, "atomic_swap_var");
+    // Canonical order: `*a` (local 1) before `v` (local 2).
+    assert_contain(block, "mutates: *a = Depend([*a, v])");
 }
 
 #[test]
@@ -978,10 +1017,11 @@ fn mutation_pointer_copy_not_pointee() {
     )
     .expect("read api_mutations.json fail");
     // `*out = p` copies the pointer value (`p`), never the pointee (7).
-    assert_contain(&json, "\"place\": \"*out\"");
-    assert_contain(&json, "\"value\": \"p\"");
+    let block = json_api_block(&json, "store_ptr_after_write");
+    assert_contain(block, "\"place\": \"*out\"");
+    assert_contain(block, "\"value\": \"p\"");
     // No fabricated deref-of-pointer return fact (`raw_id_after_write`).
-    assert_not_contain(&json, "\"place\": \"*ret\"");
+    assert_not_contain(block, "\"place\": \"*ret\"");
 }
 
 #[test]
@@ -993,7 +1033,8 @@ fn mutation_addr_of_resolves_reborrow_chain() {
     .expect("read api_mutations.json fail");
     // `&mut self.a` passes through reborrow temps; the ret fact must name the
     // signature place, not die as `Depend([])`.
-    assert_contain(&json, "\"value\": \"&mut self.a\"");
+    let block = json_api_block(&json, "S::field_ptr_after_write");
+    assert_contain(block, "\"value\": \"&mut self.a\"");
 }
 
 #[test]

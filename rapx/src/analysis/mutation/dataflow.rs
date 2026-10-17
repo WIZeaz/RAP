@@ -825,7 +825,17 @@ impl<'a, 'tcx> MutationDataflow<'a, 'tcx> {
                 self.arg_count,
                 dst,
             ) {
-                ResolveOutcome::Places(ps) => ps.into_iter().collect(),
+                ResolveOutcome::Places(ps) => {
+                    if ps.is_empty() {
+                        // Empty derivation = escape marker (a call to an
+                        // out-of-table pointer-returning callee). The
+                        // structural copy consumed the assignment, but the
+                        // destination root is unknown: record the gap.
+                        state.flags.unresolved_place = true;
+                        return true;
+                    }
+                    ps.into_iter().collect()
+                }
                 _ => return false,
             }
         } else {
@@ -1705,6 +1715,14 @@ pub(crate) fn run_body_dataflow<'tcx>(
                 _ => {}
             }
         }
+    }
+    // Call-chain/table derivation for `_0`: a call site substitutes the
+    // callee's `ret_derives` into `derivation[Local::ZERO]` (e.g. a wrapper
+    // returning `RefMut` from `borrow_mut`). Extraction has no precise ret
+    // value candidate to derive `*ret` from in that case, so the derivation is
+    // the only source of the pointee relation.
+    if let Some(derives) = joined.derivation.get(&Local::ZERO) {
+        out.ret_derives.extend(derives.iter().copied());
     }
     out.ret_derives
         .retain(|p| (1..=arg_count).contains(&p.local.as_usize()));

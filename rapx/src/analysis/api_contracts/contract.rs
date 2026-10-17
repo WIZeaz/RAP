@@ -23,9 +23,12 @@ pub(crate) enum AddrKind {
     RawMut,
 }
 
-/// Numeric/value expression: places, constants, and size/align arithmetic.
-/// Place arguments and numeric exprs are one tree so WP substitution is a
-/// single recursive traversal.
+/// Numeric/value expression: places, constants, size/align arithmetic, plus
+/// the mutation-only `AddrOf` (address of a place) and `Depend` (a value that
+/// cannot be expressed precisely, described by the places it data-depends on)
+/// variants. Place arguments and numeric exprs are one tree so WP substitution
+/// is a single recursive traversal. Contract analysis never constructs
+/// `AddrOf`/`Depend`; only the mutation module does.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum CNumExpr<'tcx> {
     Place(Place<'tcx>),

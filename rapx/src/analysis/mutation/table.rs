@@ -79,10 +79,6 @@ const W_VALUE01: &[PlaceTemplate] = &[t(0, true, true), t(1, true, true)];
 /// 仅第二个 pointee 参数（copy 族）：(*arg1)
 const W_POINTEE1: &[PlaceTemplate] = &[t(1, true, false)];
 
-fn entry(writes: &'static [PlaceTemplate], ret_derives: &'static [PlaceTemplate]) -> TableEntry {
-    entry_v(writes, ret_derives, Vec::new())
-}
-
 fn entry_v(
     writes: &'static [PlaceTemplate],
     ret_derives: &'static [PlaceTemplate],
@@ -256,7 +252,10 @@ fn exact_entry(path: &str) -> Option<TableEntry> {
             &[],
             vec![(
                 t(0, true, false),
-                ValueTemplate::Depend(vec![t(0, true, false)]),
+                // The stored value depends on the argument (swap/fetch value,
+                // compare_exchange's current value) as well as on the previous
+                // memory contents.
+                ValueTemplate::Depend(vec![t(0, true, false), t(1, false, false)]),
             )],
         ),
         _ => return None,

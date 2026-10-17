@@ -235,6 +235,22 @@ impl S {
     pub fn raw_field_ptr(&mut self) -> *mut i32 {
         &mut self.a
     }
+
+    /// Relations: a wrapper returning a guard inherits the callee's
+    /// `ret_derives`; `*ret` (the guard's Deref target) reaches `self.refcell`.
+    pub fn borrow_guard(&self) -> std::cell::RefMut<'_, i32> {
+        self.refcell.borrow_mut()
+    }
+
+    /// Relations: writing through the wrapper's guard lands on `self.refcell`.
+    pub fn write_via_guard(&self) {
+        *self.borrow_guard() = 1;
+    }
+
+    /// Relations: nested binary operands keep precedence parentheses.
+    pub fn nested_arith(&mut self) {
+        self.a = (self.a + 1) * 2;
+    }
 }
 
 /// Task 5: unsupported unary op -> `Depend` of the operand.
@@ -376,6 +392,11 @@ pub fn atomic_store_api(a: &AtomicUsize) {
 /// C2: `AtomicUsize::swap` via the hand-written table (writes `*a`).
 pub fn atomic_swap_api(a: &AtomicUsize) {
     a.swap(2, Ordering::Relaxed);
+}
+
+/// C2: atomic swap with a variable argument; the stored value depends on it.
+pub fn atomic_swap_var(a: &AtomicUsize, v: usize) {
+    a.swap(v, Ordering::Relaxed);
 }
 
 /// C2: direct intrinsic call (not covered by the table, intrinsics' MIR is an

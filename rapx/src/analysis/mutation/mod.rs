@@ -244,6 +244,17 @@ impl<'tcx> MutationAnalyzer<'tcx> {
         parts.join(" | ")
     }
 
+    /// Render a binary operand. The printer emits no precedence-aware
+    /// parenthesization, so any nested `Binary` is wrapped: without this,
+    /// `(self.a + 1) * 2` would render as `self.a + 1 * 2`. Atoms (places,
+    /// constants, `Depend`, ...) stay unchanged.
+    fn render_operand(&self, api: DefId, e: &CNumExpr<'tcx>) -> String {
+        match e {
+            CNumExpr::Binary { .. } => format!("({})", self.render_expr(api, e)),
+            _ => self.render_expr(api, e),
+        }
+    }
+
     /// Render one value expression in parameter view (mirrors the contract
     /// renderer's surface syntax).
     fn render_expr(&self, api: DefId, e: &CNumExpr<'tcx>) -> String {
@@ -265,12 +276,12 @@ impl<'tcx> MutationAnalyzer<'tcx> {
             CNumExpr::Const(n) => n.to_string(),
             CNumExpr::SizeOf(t) => format!("size_of({t})"),
             CNumExpr::AlignOf(t) => format!("align_of({t})"),
-            CNumExpr::Len(inner) => format!("len({})", self.render_expr(api, inner)),
+            CNumExpr::Len(inner) => format!("len({})", self.render_operand(api, inner)),
             CNumExpr::Binary { op, lhs, rhs } => format!(
                 "{} {} {}",
-                self.render_expr(api, lhs),
+                self.render_operand(api, lhs),
                 bin_op_str(*op),
-                self.render_expr(api, rhs)
+                self.render_operand(api, rhs)
             ),
         }
     }

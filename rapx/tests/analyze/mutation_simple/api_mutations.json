@@ -1,6 +1,37 @@
 {
   "apis": [
     {
+      "api": "S::borrow_guard",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unknown_callee": false,
+        "unresolved_place": false,
+        "unsupported_rvalue": false,
+        "widened": true
+      },
+      "mutations": [],
+      "returns": [
+        {
+          "kind": "value",
+          "place": "ret",
+          "value": "Depend([self.refcell])"
+        },
+        {
+          "kind": "pointee",
+          "place": "ret",
+          "fields": [
+            {
+              "ty": "S",
+              "field": "refcell",
+              "index": 3
+            }
+          ],
+          "points_to": "self.refcell"
+        }
+      ]
+    },
+    {
       "api": "S::boxed_field_write",
       "flags": {
         "recursion": false,
@@ -359,6 +390,31 @@
             }
           ],
           "value": "1 | self.a"
+        }
+      ],
+      "returns": []
+    },
+    {
+      "api": "S::nested_arith",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unknown_callee": false,
+        "unresolved_place": false,
+        "unsupported_rvalue": false,
+        "widened": false
+      },
+      "mutations": [
+        {
+          "place": "self.a",
+          "fields": [
+            {
+              "ty": "S",
+              "field": "a",
+              "index": 0
+            }
+          ],
+          "value": "(self.a + 1) * 2"
         }
       ],
       "returns": []
@@ -909,6 +965,31 @@
       "returns": []
     },
     {
+      "api": "S::write_via_guard",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unknown_callee": false,
+        "unresolved_place": false,
+        "unsupported_rvalue": false,
+        "widened": true
+      },
+      "mutations": [
+        {
+          "place": "self.refcell",
+          "fields": [
+            {
+              "ty": "S",
+              "field": "refcell",
+              "index": 3
+            }
+          ],
+          "value": "1"
+        }
+      ],
+      "returns": []
+    },
+    {
       "api": "atomic_store_api",
       "flags": {
         "recursion": false,
@@ -942,6 +1023,25 @@
           "place": "*a",
           "fields": [],
           "value": "Depend([*a])"
+        }
+      ],
+      "returns": []
+    },
+    {
+      "api": "atomic_swap_var",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unknown_callee": false,
+        "unresolved_place": false,
+        "unsupported_rvalue": false,
+        "widened": true
+      },
+      "mutations": [
+        {
+          "place": "*a",
+          "fields": [],
+          "value": "Depend([*a, v])"
         }
       ],
       "returns": []
