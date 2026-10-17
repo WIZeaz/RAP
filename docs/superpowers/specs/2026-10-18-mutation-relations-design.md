@@ -28,8 +28,8 @@
 |---|---|
 | 关系语义 | 函数退出时的终值；RHS 中的 place 一律指入口值 |
 | 表达式类型 | 共享 `CNumExpr` + `Impacted(Vec<Place>)` + `AddrOf { place, kind }` |
-| 表达式层位置 | mutation 模块内部，与 derivation/writes 同一个 fixpoint |
-| `writes` / `write_values` | 合并为 `values: FxHashMap<Place, ValueSet>` |
+| 表达式层位置 | mutation 模块内部，与 derivation/store 同一个 fixpoint |
+| `writes` / `write_values` | summary 合并为 `values`；domain 不再单独维护 `writes`，写集合由 store 键推导 |
 | ret | `values` 中 local==0 的键；单独输出为 `returns:` 段 |
 | `ret_derives` | 保留（pointee/alias 目标集），输出在 `returns` 段 |
 | 影响集 | 仅数据依赖，不含控制依赖 |
@@ -128,11 +128,22 @@ fn deps(vs: &ValueSet) -> FxHashSet<Place>; // leaves(exprs) ∪ impact
 pub(crate) struct MutationDomain<'tcx> {
     pub(crate) derivation: FxHashMap<Local, FxHashSet<Place<'tcx>>>,
     pub(crate) store: FxHashMap<Place<'tcx>, ValueSet<'tcx>>,
-    pub(crate) writes: FxHashSet<Place<'tcx>>,   // 单调累加器（跨 block 并集）
     pub(crate) rebound: FxHashSet<Local>,        // 参数被重赋值（单调）
     pub(crate) flags: Incompleteness,
 }
 ```
+
+### 写集合的来源
+
+domain 不再维护独立的 `writes` 累加器。可观察写集合在提取时由各 block 末尾
+`store` 键的并集推导（过滤签名根 + 含 Deref）：
+
+- `store` 是流敏感的：同一 block 内 `self.a = 1; *self = other;` 会让子键
+  `(*_1).a` 被父写覆盖。输出层本来就会用父事实吸收子事实；若父值不精确，
+  其 `Impacted` 已覆盖整个结构体范围，不会丢失调用方需要的信息。
+- 原 `writes` 的“所有路径并集（含 unwind）”语义由“遍历所有 block 末尾”保持，
+  而不是只看 Return 状态。
+- `StorageDead` 只清理临时 local 的 store 键（见下），不会误删签名内存的值。
 
 ### 入口播种
 
@@ -159,8 +170,9 @@ MIR 不是 SSA，local（含参数 `_1`）可被多次赋值。处理分三层�
      `unresolved_place`。
    - `rebound.insert(local)`；`_0` 不参与。
    `resolve_place` 对 `_0` 恒走签名根 identity。
-4. `StorageDead(local)`：清除该 local 的 store 键；derivation 仅对临时 local
-   （`local > arg_count`）清除；`rebound` 永不清除。
+4. `StorageDead(local)`：仅当 `local > arg_count`（临时 local）时清除其 store 键
+   与 derivation；签名根 local 的键（如 `(*_1).a`，local 仍为 1）代表 caller
+   内存，生命周期标记不影响；`rebound` 永不清除。
 
 示例：
 
@@ -175,7 +187,7 @@ fn rebind(mut p: &mut u32, q: &mut u32) { p = q; *p = 1; }
 ### Join
 
 - `derivation`：逐 local 并集；空集合 marker 的语义保持现有 I2 规则。
-- `writes` / `rebound`：并集。
+- `rebound`：并集。
 - `flags`：逐位 OR。
 - `store`：对键并集逐键 join。单侧键必须用另一侧状态求值，不能简单取存在侧：
 
@@ -247,8 +259,7 @@ else:
 
 - `resolve_place` → `Places(ps)`：
   - `ps` 空 → `unresolved_place`（逃逸 marker）；
-  - 每个 P：`write_concrete(P, value)`；若 `is_observable(P, arg_count)`，
-    加入 `writes` 累加器。
+  - 每个 P：`write_concrete(P, value)`。
 - `ContainerOf` / `Unknown`：维持现有行为（静默/保守）。
 
 ### rvalue 求值（`eval(rv) -> ValueSet`）
@@ -285,9 +296,7 @@ else:
    - `W.local == 0`：`value = subst(V)`，`write_concrete(destination, value)`。
    - 否则：按现有单遍规则把 `W` 映射到 caller 目标 place 集合
      （`actuals[W.local-1]` 每项 `++ W.projection[1..]`）；`value = subst(V)`；
-     对每个目标 `write_concrete`，并把 `is_observable` 的目标加入 `state.writes`
-     累加器（等价于原 `writes` 代入的观察过滤）。目标为空/未知 →
-     `unresolved_place`。
+     对每个目标 `write_concrete`。目标为空/未知 → `unresolved_place`。
 3. **`subst(V)`（实参替换）**：
    - `Place(p)`：取 `k = p.local`。`k ∈ 1..=args.len()` 时，对第 k 个实参的每个
      值候选：
@@ -312,16 +321,18 @@ else:
    **且**本次调用至少有一个指针型实参（间接调用不要求），则对 caller store 中所有
    投影含 Deref 的键置
    `ValueSet::unknown(deps(旧值) ∪ 实参 deps)`。表命中 callee 的 flags 恒空，
-   不触发。该规则不改变 `writes` 累加器。
+   不触发。该规则只改写 store 中的值，不新增事实键。
 6. 间接调用：destination 置 `Impacted(实参 deps)`；执行第 5 步；`indirect_call` flag。
 
 ## 提取（`run_body_dataflow`）
 
 1. iteration 收敛后：
-   - `writes` = 所有 block 出口状态的 `writes` 并集（现有行为，覆盖 unwind）。
+   - `observable_writes` = 所有 block 末尾 store 键的并集，过滤
+     `local ∈ 1..=arg_count` 且投影含 Deref（覆盖 unwind 路径；call 效果已体现在
+     后继 block 的状态中）。
    - `return_joined` = 所有 `TerminatorKind::Return` block 末尾状态的 join。
    - `defined_locals` = `return_joined.store` 中所有键的 local 集合。
-2. 参数写事实：对 `writes` 中每个 W：
+2. 参数写事实：对 `observable_writes` 中每个 W：
    - 若 `W.local ∈ defined_locals`：`values[W] = sanitize(read_direct(return_joined, W))`
      （精确键/前缀推导/更长键/签名根 identity）。
    - 否则（只在非返回路径上写过）：`values[W] = ValueSet::unknown([])`。
@@ -457,14 +468,16 @@ API: my::inc:
 
 - place 宇宙：有限 local × 投影链上限 8（Index 截断）→ 有限。
 - store 键有限；`ValueSet.exprs` 受深度 8 / 候选 4 限制；超限 sticky `widened`。
-- `impact`、`writes`、`rebound` 均为单调并集。
+- `impact`、`rebound` 均为单调并集；`store` 的键在 transfer 中可被 kill，但 join
+  只做并集与单侧补全。
 - `join` 单调；单侧键的 `read_direct` 只增加候选。
 - Kleene 迭代保持现有实现：递归标记在收敛比较之前施加，比较对称。
 - 深度帽 `MAX_QUERY_DEPTH = 32` 的返回值需包含新字段（空 `values` + `recursion`）。
 
 ## 对既有机制的影响
 
-- **写集合**：除参数重赋值的 `rebound` 修复（修正错误目标）外，可观察写语义不变。
+- **写集合**：由 store 键并集推导；除参数重赋值的 `rebound` 修复（修正错误目标）外，
+  可观察写语义不变（同 block 内被父写覆盖的子键不再单独成事实，但父事实已覆盖其范围）。
 - **std 内部可变性**：表优先于 MIR、`ret_derives`、逃逸 marker（I2）、透明包装
   显示折叠、`core::cell::get` 按 self 类型消歧、Index/Deref trait fallback 全部保留。
   新增的只是值维度；未配置 value 的表行退化为 `Impacted`，不改变写集合。
