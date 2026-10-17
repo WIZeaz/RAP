@@ -334,16 +334,16 @@ else:
    - `Const/SizeOf/AlignOf/Len/Binary`：递归替换；Binary 做候选笛卡尔积（cap）。
    - `Depend(places)`：逐个按 place 替换，合并为 `Depend`。
    - 替换结果超 cap → `widened`。
-4. **ret_derives**：保留表模板代入；另外从 `S.values[_0]` 的精确候选自动推导：
-   - `Place(q)` 且 q 指针型 → `pointee(q)`（`q ++ [Deref]`，按实参替换后解析）；
-   - `AddrOf{place:q}` → `q`（按实参替换后解析）；
-   - 加入 `derivation[destination.local]`。
+4. **ret_derives**：代入 `S.ret_derives`（表模板 + callee 提取阶段的自动推导结果），
+   每个模板 place 按实参替换并解析，加入 `derivation[destination.local]`。
+   callee 的自动推导在提取阶段完成（见“提取”第 5 步），call 处不重复推导。
 5. **保守失效**：若 `S.flags` 含 `unknown_callee | indirect_call | unresolved_place`
    **且**本次调用至少有一个指针型实参（间接调用不要求），则对 caller store 中所有
    投影含 Deref 的键置
    `ValueSet::unknown(deps(旧值) ∪ 实参 deps)`。表命中 callee 的 flags 恒空，
    不触发。该规则只改写 store 中的值，不新增事实键。
-6. 间接调用：destination 置 `Depend(实参 deps)`；执行第 5 步；`indirect_call` flag。
+6. 间接调用：destination 置 `Depend(func operand deps ∪ 实参 deps)`（结果取决于选中
+   哪个函数以及实参）；执行第 5 步；`indirect_call` flag。
 
 ## 提取（`run_body_dataflow`）
 
@@ -384,7 +384,6 @@ pub(crate) enum ValueTemplate {
     Arg(usize),              // Local(base+1) 的入口值
     Pointee(usize),          // *arg_base
     WrappedValue(usize),     // pointee 沿透明包装 value 链
-    AddrOfPointee(usize),    // AddrOf(*arg_base)
     AddrOfWrappedValue(usize), // AddrOf(pointee + value 链)
     Depend(Vec<PlaceTemplate>),
 }
@@ -412,7 +411,7 @@ pub(crate) struct TableEntry {
 | 原子 `store` | `*arg0 = Arg(1)` |
 | 原子 `swap/fetch_*`（含并发不确定性） | `*arg0 = Depend([*arg0, Arg(1)])` |
 | `Cell::as_ptr`、`UnsafeCell::get`、`Cell/RefCell::get_mut` | `ret = AddrOfWrappedValue(0)` |
-| `Rc/Arc::{make_mut, get_mut}` | `ret = AddrOfPointee(0)` |
+| `Rc/Arc::{make_mut, get_mut}` | `ret = Depend([Pointee(0)])`（返回引用指向 Rc 堆内容，地址不是 `&(*arg0)`） |
 | `RefCell::{borrow, borrow_mut}`、索引/Deref trait fallback | `ret = Depend([*arg0])` |
 
 `ret_derives` 行保持不变（guard/pointee 语义不变）。
@@ -479,8 +478,9 @@ API: my::inc:
       ],
       "returns": [
         {"kind": "value", "place": "ret", "fields": [],
-         "value": "&mut self.a", "pointee": "self.a",
-         "pointee_fields": [{"ty": "my::S", "field": "a", "index": 0}]}
+         "value": "&mut self.a",
+         "pointees": [{"place": "self.a",
+                       "fields": [{"ty": "my::S", "field": "a", "index": 0}]}]}
       ]
     }
   ]
@@ -489,9 +489,9 @@ API: my::inc:
 
 - `mutations[].value` 与 `returns[].value` 均为渲染字符串。
 - `returns[].kind` 为 `"value"`（ret 终值）或 `"pointee"`（`ret_derives`）。
-- 值候选为 `AddrOf(p)` 时，`kind:"value"` 条目附带 `pointee` / `pointee_fields`，
-  不再另发重复的 `kind:"pointee"` 条目；guard 等无法表达地址的值才单独输出
-  `kind:"pointee"`。
+- 值候选为 `AddrOf(p)` 时，`kind:"value"` 条目附带 `pointees` 数组（每个元素含
+  `place` 与 `fields`），不再另发重复的 `kind:"pointee"` 条目；guard 等无法表达
+  地址的值才单独输出 `kind:"pointee"`。
 - `flags` 增加 `widened`。
 
 ## 递归、终止性与单调性
