@@ -51,7 +51,8 @@ pub(crate) enum CNumExpr<'tcx> {
     /// 取地址：`&place` / `&mut place` / `&raw const|mut place`。
     AddrOf { place: Place<'tcx>, kind: AddrKind },
     /// 无法给出精确值表达式；列表是该值的数据依赖入口 place。
-    /// 规范化：按 `Debug` 串排序去重；空列表 = 完全未知。
+    /// 规范化：先用 FxHashSet 去重，再按 (local, 投影 Debug 串) 稳定排序；
+    /// 空列表 = 完全未知。
     Depend(Vec<Place<'tcx>>),
 }
 
@@ -128,7 +129,7 @@ call 处的写目标解析只对 Deref-leading place 使用该集合（`*ret`、
     置 `widened = true`。
   - 一旦 `widened`，后续不再恢复精确候选（单调、防振荡）。
 - 输出候选：`exprs`；若 `widened` 或 `exprs` 为空，再追加
-  `CNumExpr::Depend(impact 排序去重)`。
+  `CNumExpr::Depend(impact 哈希去重 + 稳定排序)`。
 - `is_precise()`（输出层吸收判定）= `!widened && !exprs.is_empty() && impact.is_empty()`。
 
 ### 叶子与依赖
