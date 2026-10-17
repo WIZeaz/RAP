@@ -26,6 +26,32 @@
       "returns": []
     },
     {
+      "api": "S::by_value_param",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unknown_callee": false,
+        "unresolved_place": false,
+        "unsupported_rvalue": false,
+        "widened": false
+      },
+      "mutations": [],
+      "returns": [
+        {
+          "kind": "value",
+          "place": "ret.a",
+          "fields": [
+            {
+              "ty": "S",
+              "field": "a",
+              "index": 0
+            }
+          ],
+          "value": "1"
+        }
+      ]
+    },
+    {
       "api": "S::cell_as_ptr_write",
       "flags": {
         "recursion": false,
@@ -126,6 +152,37 @@
       "returns": []
     },
     {
+      "api": "S::field_ptr",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unknown_callee": false,
+        "unresolved_place": false,
+        "unsupported_rvalue": false,
+        "widened": false
+      },
+      "mutations": [],
+      "returns": [
+        {
+          "kind": "value",
+          "place": "ret",
+          "value": "&mut self.a",
+          "pointees": [
+            {
+              "place": "self.a",
+              "fields": [
+                {
+                  "ty": "S",
+                  "field": "a",
+                  "index": 0
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
       "api": "S::field_ptr_after_write",
       "flags": {
         "recursion": false,
@@ -150,9 +207,21 @@
       ],
       "returns": [
         {
+          "kind": "value",
           "place": "ret",
-          "fields": [],
-          "value": "&mut self.a"
+          "value": "&mut self.a",
+          "pointees": [
+            {
+              "place": "self.a",
+              "fields": [
+                {
+                  "ty": "S",
+                  "field": "a",
+                  "index": 0
+                }
+              ]
+            }
+          ]
         }
       ]
     },
@@ -232,6 +301,69 @@
       "returns": []
     },
     {
+      "api": "S::make_pair",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unknown_callee": false,
+        "unresolved_place": false,
+        "unsupported_rvalue": false,
+        "widened": false
+      },
+      "mutations": [],
+      "returns": [
+        {
+          "kind": "value",
+          "place": "ret.x",
+          "fields": [
+            {
+              "ty": "Pair",
+              "field": "x",
+              "index": 0
+            }
+          ],
+          "value": "self.a"
+        },
+        {
+          "kind": "value",
+          "place": "ret.y",
+          "fields": [
+            {
+              "ty": "Pair",
+              "field": "y",
+              "index": 1
+            }
+          ],
+          "value": "0"
+        }
+      ]
+    },
+    {
+      "api": "S::maybe_write",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unknown_callee": false,
+        "unresolved_place": false,
+        "unsupported_rvalue": false,
+        "widened": false
+      },
+      "mutations": [
+        {
+          "place": "self.a",
+          "fields": [
+            {
+              "ty": "S",
+              "field": "a",
+              "index": 0
+            }
+          ],
+          "value": "1 | self.a"
+        }
+      ],
+      "returns": []
+    },
+    {
       "api": "S::new",
       "flags": {
         "recursion": false,
@@ -244,6 +376,7 @@
       "mutations": [],
       "returns": [
         {
+          "kind": "value",
           "place": "ret.a",
           "fields": [
             {
@@ -255,6 +388,7 @@
           "value": "0"
         },
         {
+          "kind": "value",
           "place": "ret.b",
           "fields": [
             {
@@ -266,6 +400,7 @@
           "value": "0"
         },
         {
+          "kind": "value",
           "place": "ret.boxed",
           "fields": [
             {
@@ -277,6 +412,7 @@
           "value": "Depend([])"
         },
         {
+          "kind": "value",
           "place": "ret.buf",
           "fields": [
             {
@@ -288,6 +424,7 @@
           "value": "Depend([])"
         },
         {
+          "kind": "value",
           "place": "ret.cell",
           "fields": [
             {
@@ -299,6 +436,7 @@
           "value": "Depend([])"
         },
         {
+          "kind": "value",
           "place": "ret.rc",
           "fields": [
             {
@@ -310,6 +448,7 @@
           "value": "Depend([])"
         },
         {
+          "kind": "value",
           "place": "ret.refcell",
           "fields": [
             {
@@ -321,6 +460,7 @@
           "value": "Depend([])"
         },
         {
+          "kind": "value",
           "place": "ret.refcell_inner",
           "fields": [
             {
@@ -332,6 +472,7 @@
           "value": "Depend([])"
         },
         {
+          "kind": "value",
           "place": "ret.u",
           "fields": [
             {
@@ -343,6 +484,7 @@
           "value": "Depend([])"
         },
         {
+          "kind": "value",
           "place": "ret.vec",
           "fields": [
             {
@@ -529,8 +671,8 @@
       ],
       "returns": [
         {
+          "kind": "value",
           "place": "ret",
-          "fields": [],
           "value": "v"
         }
       ]
@@ -716,11 +858,23 @@
         "recursion": false,
         "indirect_call": false,
         "unknown_callee": false,
-        "unresolved_place": true,
+        "unresolved_place": false,
         "unsupported_rvalue": false,
         "widened": false
       },
-      "mutations": [],
+      "mutations": [
+        {
+          "place": "self.b",
+          "fields": [
+            {
+              "ty": "S",
+              "field": "b",
+              "index": 1
+            }
+          ],
+          "value": "1"
+        }
+      ],
       "returns": []
     },
     {
@@ -794,6 +948,25 @@
       "returns": []
     },
     {
+      "api": "identity",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unknown_callee": false,
+        "unresolved_place": false,
+        "unsupported_rvalue": false,
+        "widened": false
+      },
+      "mutations": [],
+      "returns": [
+        {
+          "kind": "value",
+          "place": "ret",
+          "value": "x"
+        }
+      ]
+    },
+    {
       "api": "indirect_call_api",
       "flags": {
         "recursion": false,
@@ -858,6 +1031,44 @@
       "returns": []
     },
     {
+      "api": "make_pair_args",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unknown_callee": false,
+        "unresolved_place": false,
+        "unsupported_rvalue": false,
+        "widened": false
+      },
+      "mutations": [],
+      "returns": [
+        {
+          "kind": "value",
+          "place": "ret.x",
+          "fields": [
+            {
+              "ty": "Pair",
+              "field": "x",
+              "index": 0
+            }
+          ],
+          "value": "a"
+        },
+        {
+          "kind": "value",
+          "place": "ret.y",
+          "fields": [
+            {
+              "ty": "Pair",
+              "field": "y",
+              "index": 1
+            }
+          ],
+          "value": "b"
+        }
+      ]
+    },
+    {
       "api": "ptr_param_copy",
       "flags": {
         "recursion": false,
@@ -895,9 +1106,14 @@
       ],
       "returns": [
         {
+          "kind": "value",
           "place": "ret",
-          "fields": [],
           "value": "p"
+        },
+        {
+          "kind": "pointee",
+          "place": "ret",
+          "points_to": "*p"
         }
       ]
     },

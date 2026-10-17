@@ -199,6 +199,18 @@ impl S {
         *p = 1;
     }
 
+    /// Precise address-of ret value; pointee is implied by AddrOf.
+    pub fn field_ptr(&mut self) -> &mut i32 {
+        &mut self.a
+    }
+
+    /// One path writes, the other leaves the entry value: identity candidate.
+    pub fn maybe_write(&mut self, c: bool) {
+        if c {
+            self.a = 1;
+        }
+    }
+
     /// ret facts: aggregate construction.
     pub fn make_pair(&self) -> Pair {
         Pair { x: self.a, y: 0 }

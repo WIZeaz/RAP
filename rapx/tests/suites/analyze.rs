@@ -726,20 +726,22 @@ fn mutation_direct_field_write() {
 }
 
 #[test]
-fn mutation_by_value_param_not_reported() {
+fn mutation_by_value_param_now_reports_ret() {
+    // By-value parameter writes stay callee-local (`mutates:` must be absent),
+    // but the return value is now reported: `x` after `x.a = 1` is a field
+    // fact (or a Depend when only field keys exist).
     let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
-    // by_value_param 只写 by-value 参数：整块不应出现在报告中
-    // （无 writes 且无 flags 的 API 被跳过）。
-    assert_not_contain(&output, "API: S::by_value_param:");
+    let block = mutation_block(&output, "S::by_value_param");
+    assert_contain(block, "returns:");
+    assert_not_contain(block, "mutates:");
 }
 
 #[test]
-fn mutation_constructor_ret_writes_not_reported() {
+fn mutation_constructor_reports_ret_fields() {
     let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
-    // S::new 写 _0（构造）：不得出现任何 mutates 行。
-    // 注：Task 5 起 S::new 会因 Rc::new → alloc 链上的 extern callee
-    // 带上 unknown_callee flag 而出现在报告中，因此按块断言而非按存在性断言。
     let block = mutation_block(&output, "S::new");
+    assert_contain(block, "returns: ret.a = 0");
+    assert_contain(block, "returns: ret.b = 0");
     assert_not_contain(block, "mutates:");
 }
 
@@ -857,10 +859,13 @@ fn mutation_refcell_value_chain_targets_inner() {
 fn mutation_type_level_chain_text() {
     let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
     let block = mutation_block(&output, "S::direct_field_write");
-    assert_contain(block, "mutates: self.a  (S::a)");
+    assert_contain(block, "mutates: self.a = 1  (S::a)");
     // Cell 字段的 UnsafeCell 尾跳被折叠：不出现 self.cell.value
     let cell_block = mutation_block(&output, "S::cell_set");
-    assert_contain(cell_block, "mutates: self.cell  (S::cell)");
+    assert_contain(
+        cell_block,
+        "mutates: self.cell = Depend([self.cell])  (S::cell)",
+    );
     assert_not_contain(cell_block, ".value");
 }
 
@@ -873,6 +878,8 @@ fn mutation_json_fields() {
     assert_contain(&json, "\"place\": \"self.a\"");
     assert_contain(&json, "\"field\": \"a\"");
     assert_contain(&json, "\"index\": 0");
+    assert_contain(&json, "\"value\": \"1\"");
+    assert_contain(&json, "\"returns\"");
 }
 
 #[test]
@@ -884,6 +891,40 @@ fn mutation_aggregate_write_is_field_sensitive() {
     // decompose into field facts, so no whole-place key exists.
     assert_contain(block, "mutates: *p.x");
     assert_not_contain(block, "mutates: *p\n");
+}
+
+#[test]
+fn mutation_relation_text() {
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    let block = mutation_block(&output, "S::set_from");
+    assert_contain(block, "mutates: self.a = src.x");
+    let block = mutation_block(&output, "S::inc");
+    assert_contain(block, "mutates: self.a = self.a + k");
+    let block = mutation_block(&output, "S::shl");
+    assert_contain(block, "mutates: self.a = self.a << k");
+    let block = mutation_block(&output, "S::choose");
+    assert_contain(block, "mutates: self.a = src.x | src.y");
+    let block = mutation_block(&output, "S::maybe_write");
+    // render_value sorts rendered candidates, so the constant precedes the place.
+    assert_contain(block, "mutates: self.a = 1 | self.a");
+}
+
+#[test]
+fn mutation_ret_values_and_pointees() {
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    let block = mutation_block(&output, "identity");
+    assert_contain(block, "returns: ret = x");
+    let block = mutation_block(&output, "S::make_pair");
+    assert_contain(block, "returns: ret.x = self.a");
+    assert_contain(block, "returns: ret.y = 0");
+}
+
+#[test]
+fn mutation_field_ptr_addr_of() {
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    let block = mutation_block(&output, "S::field_ptr");
+    assert_contain(block, "returns: ret = &mut self.a");
+    assert_not_contain(block, "ret -> self.a");
 }
 
 #[test]
@@ -1072,14 +1113,13 @@ fn mutation_vec_get_unchecked_mut_write() {
 }
 
 #[test]
-fn mutation_write_via_accessor_flagged() {
-    // I2: out-of-table pointer-returning callee. Writing through the returned
-    // `&mut i32` cannot be resolved to a signature place; per spec this is a
-    // "miss + flag" case: no `mutates:` line, `unresolved_place: true`.
+fn mutation_write_via_accessor_resolved() {
+    // I2: out-of-table pointer-returning callee. Task 3 auto-derives the
+    // accessor's `ret_derives` at extraction, so the write through the
+    // returned `&mut i32` now resolves to `self.b`.
     let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
     let block = mutation_block(&output, "S::write_via_accessor");
-    assert_contain(block, "unresolved_place: true");
-    assert_not_contain(block, "mutates:");
+    assert_contain(block, "mutates: self.b = 1");
 }
 
 #[test]

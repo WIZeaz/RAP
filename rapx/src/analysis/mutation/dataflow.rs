@@ -1677,5 +1677,33 @@ pub(crate) fn run_body_dataflow<'tcx>(
     if out.values.values().any(|v| v.widened) {
         out.flags.widened = true;
     }
+    // Auto-derive return pointees at extraction. A ret value that is an
+    // address (`AddrOf`) or a pointer value (`Place`) tells callers which
+    // signature places `*ret` may reach. Only precise candidates (`exprs`,
+    // not the materialized `Depend`) carry that information, and only
+    // signature-rooted targets are meaningful outside this body.
+    for (p, v) in out.values.clone() {
+        if p.local.as_usize() != 0 {
+            continue;
+        }
+        for e in &v.exprs {
+            match e {
+                CNumExpr::AddrOf { place, .. } => {
+                    out.ret_derives.insert(*place);
+                }
+                CNumExpr::Place(q) => {
+                    let ty = q.ty(&body.local_decls, tcx).ty;
+                    if is_ptr_like_ty(tcx, ty) {
+                        if let Some(pointee) = append_projection(tcx, q, &[PlaceElem::Deref]) {
+                            out.ret_derives.insert(pointee);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out.ret_derives
+        .retain(|p| (1..=arg_count).contains(&p.local.as_usize()));
     out
 }
