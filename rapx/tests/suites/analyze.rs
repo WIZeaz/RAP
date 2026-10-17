@@ -906,6 +906,45 @@ fn mutation_rebind_param_targets_new_pointee() {
 }
 
 #[test]
+fn mutation_pointer_copy_not_pointee() {
+    let _ = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION_DUMP);
+    let json = std::fs::read_to_string(
+        project_path("analyze/mutation_simple").join("api_mutations.json"),
+    )
+    .expect("read api_mutations.json fail");
+    // `*out = p` copies the pointer value (`p`), never the pointee (7).
+    assert_contain(&json, "\"place\": \"*out\"");
+    assert_contain(&json, "\"value\": \"p\"");
+    // No fabricated deref-of-pointer return fact (`raw_id_after_write`).
+    assert_not_contain(&json, "\"place\": \"*ret\"");
+}
+
+#[test]
+fn mutation_addr_of_resolves_reborrow_chain() {
+    let _ = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION_DUMP);
+    let json = std::fs::read_to_string(
+        project_path("analyze/mutation_simple").join("api_mutations.json"),
+    )
+    .expect("read api_mutations.json fail");
+    // `&mut self.a` passes through reborrow temps; the ret fact must name the
+    // signature place, not die as `Depend([])`.
+    assert_contain(&json, "\"value\": \"&mut self.a\"");
+}
+
+#[test]
+fn mutation_aggregate_return_fields() {
+    let _ = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION_DUMP);
+    let json = std::fs::read_to_string(
+        project_path("analyze/mutation_simple").join("api_mutations.json"),
+    )
+    .expect("read api_mutations.json fail");
+    // The aggregate return of `make_pair_args` is replayed field-wise through
+    // the caller's `*out = p`, not collapsed to one whole-place fact.
+    assert_contain(&json, "\"place\": \"out.x\"");
+    assert_contain(&json, "\"place\": \"out.y\"");
+}
+
+#[test]
 fn mutation_via_helper_summary() {
     let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
     let block = mutation_block(&output, "S::via_helper");

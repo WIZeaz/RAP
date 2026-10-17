@@ -58,7 +58,7 @@
         "unknown_callee": false,
         "unresolved_place": false,
         "unsupported_rvalue": false,
-        "widened": false
+        "widened": true
       },
       "mutations": [
         {
@@ -124,6 +124,37 @@
         }
       ],
       "returns": []
+    },
+    {
+      "api": "S::field_ptr_after_write",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unknown_callee": false,
+        "unresolved_place": false,
+        "unsupported_rvalue": false,
+        "widened": false
+      },
+      "mutations": [
+        {
+          "place": "self.a",
+          "fields": [
+            {
+              "ty": "S",
+              "field": "a",
+              "index": 0
+            }
+          ],
+          "value": "0"
+        }
+      ],
+      "returns": [
+        {
+          "place": "ret",
+          "fields": [],
+          "value": "&mut self.a"
+        }
+      ]
     },
     {
       "api": "S::inc",
@@ -208,7 +239,7 @@
         "unknown_callee": true,
         "unresolved_place": true,
         "unsupported_rvalue": true,
-        "widened": false
+        "widened": true
       },
       "mutations": [],
       "returns": [
@@ -700,7 +731,7 @@
         "unknown_callee": false,
         "unresolved_place": false,
         "unsupported_rvalue": false,
-        "widened": false
+        "widened": true
       },
       "mutations": [
         {
@@ -719,7 +750,7 @@
         "unknown_callee": false,
         "unresolved_place": false,
         "unsupported_rvalue": false,
-        "widened": false
+        "widened": true
       },
       "mutations": [
         {
@@ -757,7 +788,7 @@
         "unknown_callee": false,
         "unresolved_place": false,
         "unsupported_rvalue": true,
-        "widened": false
+        "widened": true
       },
       "mutations": [],
       "returns": []
@@ -846,6 +877,31 @@
       "returns": []
     },
     {
+      "api": "raw_id_after_write",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unknown_callee": false,
+        "unresolved_place": false,
+        "unsupported_rvalue": true,
+        "widened": false
+      },
+      "mutations": [
+        {
+          "place": "*p",
+          "fields": [],
+          "value": "7"
+        }
+      ],
+      "returns": [
+        {
+          "place": "ret",
+          "fields": [],
+          "value": "p"
+        }
+      ]
+    },
+    {
       "api": "raw_ptr_write",
       "flags": {
         "recursion": false,
@@ -872,13 +928,73 @@
         "unknown_callee": false,
         "unresolved_place": false,
         "unsupported_rvalue": true,
-        "widened": false
+        "widened": true
       },
       "mutations": [
         {
           "place": "*n",
           "fields": [],
           "value": "Depend([*n, depth])"
+        }
+      ],
+      "returns": []
+    },
+    {
+      "api": "store_pair",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unknown_callee": false,
+        "unresolved_place": false,
+        "unsupported_rvalue": false,
+        "widened": false
+      },
+      "mutations": [
+        {
+          "place": "out.x",
+          "fields": [
+            {
+              "ty": "Pair",
+              "field": "x",
+              "index": 0
+            }
+          ],
+          "value": "a"
+        },
+        {
+          "place": "out.y",
+          "fields": [
+            {
+              "ty": "Pair",
+              "field": "y",
+              "index": 1
+            }
+          ],
+          "value": "b"
+        }
+      ],
+      "returns": []
+    },
+    {
+      "api": "store_ptr_after_write",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unknown_callee": false,
+        "unresolved_place": false,
+        "unsupported_rvalue": true,
+        "widened": false
+      },
+      "mutations": [
+        {
+          "place": "*out",
+          "fields": [],
+          "value": "p"
+        },
+        {
+          "place": "*p",
+          "fields": [],
+          "value": "7"
         }
       ],
       "returns": []

@@ -65,21 +65,26 @@ pub(crate) struct ValueSet<'tcx> {
 
 impl<'tcx> ValueSet<'tcx> {
     pub(crate) fn from_expr(e: CNumExpr<'tcx>) -> Self {
-        if expr_depth(&e) > MAX_EXPR_DEPTH {
-            let mut impact = FxHashSet::default();
-            visit_leaves(&e, &mut |p| {
-                impact.insert(p);
-            });
-            return Self {
-                exprs: FxHashSet::default(),
-                impact,
-                widened: true,
-            };
-        }
-        Self {
-            exprs: FxHashSet::from_iter([e]),
-            impact: Default::default(),
-            widened: false,
+        match e {
+            // `Depend` is output-only: it is materialized from `impact` by
+            // `candidates()`, never stored in `exprs`.
+            CNumExpr::Depend(ps) => Self::unknown(ps.into_iter().collect()),
+            e if expr_depth(&e) > MAX_EXPR_DEPTH => {
+                let mut impact = FxHashSet::default();
+                visit_leaves(&e, &mut |p| {
+                    impact.insert(p);
+                });
+                Self {
+                    exprs: FxHashSet::default(),
+                    impact,
+                    widened: true,
+                }
+            }
+            e => Self {
+                exprs: FxHashSet::from_iter([e]),
+                impact: Default::default(),
+                widened: false,
+            },
         }
     }
 
@@ -159,7 +164,7 @@ impl<'tcx> ValueSet<'tcx> {
 
     pub(crate) fn candidates(&self) -> Vec<CNumExpr<'tcx>> {
         let mut out: Vec<_> = self.exprs.iter().cloned().collect();
-        if self.widened || self.exprs.is_empty() {
+        if self.widened || self.exprs.is_empty() || !self.impact.is_empty() {
             out.push(CNumExpr::Depend(canonical_depend(
                 self.impact.iter().copied(),
             )));

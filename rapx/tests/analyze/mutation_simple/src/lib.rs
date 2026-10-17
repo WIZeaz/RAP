@@ -210,6 +210,38 @@ impl S {
         self.a = v;
         v
     }
+
+    /// Fix round 1: address-of must resolve a reborrow chain to a signature
+    /// place (`&mut self.a`), not collapse to `Depend([])`.
+    pub fn field_ptr_after_write(&mut self) -> &mut i32 {
+        self.a = 0;
+        &mut self.a
+    }
+}
+
+/// Fix round 1 (Critical 1): assigning a pointer copies the pointer value,
+/// never its pointee.
+pub unsafe fn store_ptr_after_write(out: &mut *mut i32, p: *mut i32) {
+    unsafe { *p = 7 };
+    *out = p;
+}
+
+/// Fix round 1 (Critical 1): returning a raw pointer after a pointee write
+/// must not fabricate a `(*ret)` fact.
+pub unsafe fn raw_id_after_write(p: *mut i32) -> *mut i32 {
+    unsafe { *p = 7 };
+    p
+}
+
+/// Fix round 1 (Critical 3): aggregate-return fields cross a call and a
+/// pointer store field-wise.
+pub fn make_pair_args(a: i32, b: i32) -> Pair {
+    Pair { x: a, y: b }
+}
+
+pub fn store_pair(out: &mut Pair, a: i32, b: i32) {
+    let p = make_pair_args(a, b);
+    *out = p;
 }
 
 /// Whole-ret fact.

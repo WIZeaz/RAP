@@ -385,8 +385,13 @@ impl<'tcx> Analysis<'tcx> for MutationDataflow<'_, 'tcx> {
         for (w, v) in &summary.values {
             let k = w.local.as_usize();
             if k == 0 {
+                // Aggregate returns are field facts (`_0.0`, `_0.1`): map the
+                // field projection onto the destination, not the whole place.
                 let value = self.subst_value(v, &actual_values, &actual_places, &actuals);
-                self.write_concrete(state, *destination, value);
+                match append_projection(self.tcx, destination, &w.projection) {
+                    Some(p) => self.write_concrete(state, p, value),
+                    None => state.flags.unresolved_place = true,
+                }
                 continue;
             }
             if k > actuals.len() {
@@ -520,6 +525,13 @@ impl<'tcx> MutationDomain<'tcx> {
                     best = Some((k, v));
                 }
             } else if is_prefix(place, k) {
+                // Facts behind a Deref describe the pointee, not the value of
+                // the pointer place we are reading: `(*p)` says nothing about
+                // the pointer `p` itself.
+                let suffix = &k.projection[place.projection.len()..];
+                if suffix.iter().any(|e| matches!(e, PlaceElem::Deref)) {
+                    continue;
+                }
                 longer_deps.insert(*place);
                 longer_deps.extend(v.deps());
             }
@@ -778,11 +790,25 @@ impl<'a, 'tcx> MutationDataflow<'a, 'tcx> {
         if state.store.contains_key(&src) {
             return false;
         }
-        // Strictly longer same-local keys = the source's field facts.
+        // A pointer value is copied as a pointer: its pointee facts (`(*p)`)
+        // are not aggregate fields of the pointer local. Only non-pointer
+        // (struct/tuple) values are decomposed here; pointer copies stay on
+        // the normal eval/derivation path.
+        if is_ptr_like_ty(self.tcx, src.ty(&self.body.local_decls, self.tcx).ty) {
+            return false;
+        }
+        // Strictly longer same-local keys with a non-deref suffix = the
+        // source's aggregate field facts.
         let fields: Vec<(Place<'tcx>, ValueSet<'tcx>)> = state
             .store
             .iter()
-            .filter(|(k, _)| is_prefix(&src, k) && src.projection.len() < k.projection.len())
+            .filter(|(k, _)| {
+                is_prefix(&src, k)
+                    && src.projection.len() < k.projection.len()
+                    && !k.projection[src.projection.len()..]
+                        .iter()
+                        .any(|e| matches!(e, PlaceElem::Deref))
+            })
             .map(|(k, v)| (*k, v.clone()))
             .collect();
         if fields.is_empty() {
@@ -945,14 +971,14 @@ impl<'a, 'tcx> MutationDataflow<'a, 'tcx> {
                     BorrowKind::Mut { .. } => AddrKind::Mut,
                     BorrowKind::Shared | BorrowKind::Fake(_) => AddrKind::Shared,
                 };
-                ValueSet::from_expr(CNumExpr::AddrOf { place: *p, kind })
+                self.addr_of_value(state, p, kind)
             }
             Rvalue::RawPtr(kind, p) => {
                 let kind = match kind {
                     RawPtrKind::Mut => AddrKind::RawMut,
                     RawPtrKind::Const | RawPtrKind::FakeForPtrMetadata => AddrKind::RawConst,
                 };
-                ValueSet::from_expr(CNumExpr::AddrOf { place: *p, kind })
+                self.addr_of_value(state, p, kind)
             }
             Rvalue::BinaryOp(op, ops) => {
                 let (a, b) = &**ops;
@@ -980,6 +1006,38 @@ impl<'a, 'tcx> MutationDataflow<'a, 'tcx> {
                 state.flags.unsupported_rvalue = true;
                 ValueSet::unknown(deps)
             }
+        }
+    }
+
+    /// Value of a borrow expression. Reborrow chains pass through temps
+    /// (`_3 = &mut (*_1).0; _2 = &mut *_3; _0 = &mut *_2`); resolve the
+    /// borrowed place through the derivation map so the fact names the
+    /// signature place instead of dying as `Depend([])`.
+    fn addr_of_value(
+        &self,
+        state: &MutationDomain<'tcx>,
+        place: &Place<'tcx>,
+        kind: AddrKind,
+    ) -> ValueSet<'tcx> {
+        match resolve_place(
+            self.tcx,
+            &state.derivation,
+            &state.rebound,
+            self.arg_count,
+            place,
+        ) {
+            ResolveOutcome::Places(ps) if !ps.is_empty() => {
+                let mut out = ValueSet::default();
+                for p in ps {
+                    out.join(&ValueSet::from_expr(CNumExpr::AddrOf { place: p, kind }));
+                }
+                out
+            }
+            // Unknown/container/escape: keep the raw borrow place.
+            _ => ValueSet::from_expr(CNumExpr::AddrOf {
+                place: *place,
+                kind,
+            }),
         }
     }
 
@@ -1613,6 +1671,11 @@ pub(crate) fn run_body_dataflow<'tcx>(
         if p.local.as_usize() == 0 && !body.local_decls[Local::ZERO].ty.is_unit() {
             out.values.insert(*p, sanitize(v.clone(), arg_count));
         }
+    }
+    // Load-bearing for Task 5: a summary with any widened value is imprecise
+    // and must say so (callers OR these flags in).
+    if out.values.values().any(|v| v.widened) {
+        out.flags.widened = true;
     }
     out
 }
