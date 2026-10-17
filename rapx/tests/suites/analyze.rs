@@ -1154,3 +1154,29 @@ fn mutation_unsafecell_get_write() {
     let block = mutation_block(&output, "S::unsafecell_get_write");
     assert_contain(block, "mutates: self.u");
 }
+
+#[test]
+fn mutation_depend_and_widening() {
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+
+    let block = mutation_block(&output, "not_api");
+    assert_contain(block, "mutates: *p = Depend([*q])");
+    assert_contain(block, "unsupported_rvalue: true");
+
+    let block = mutation_block(&output, "loop_accum");
+    assert_contain(block, "mutates: *p = Depend([*p])");
+    assert_contain(block, "widened: true");
+
+    let block = mutation_block(&output, "unknown_ret");
+    assert_contain(block, "mutates: *p = Depend([q])");
+    assert_contain(block, "unknown_callee: true");
+
+    // The indirect callee's destination depends on the function pointer and
+    // the actual argument only (data dependencies, not control dependencies).
+    let block = mutation_block(&output, "indirect_ret");
+    assert_contain(block, "mutates: *p = Depend([f, q])");
+    assert_contain(block, "indirect_call: true");
+
+    let block = mutation_block(&output, "S::raw_field_ptr");
+    assert_contain(block, "returns: ret = &raw mut self.a");
+}

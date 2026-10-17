@@ -498,6 +498,37 @@
       ]
     },
     {
+      "api": "S::raw_field_ptr",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unknown_callee": false,
+        "unresolved_place": false,
+        "unsupported_rvalue": false,
+        "widened": false
+      },
+      "mutations": [],
+      "returns": [
+        {
+          "kind": "value",
+          "place": "ret",
+          "value": "&raw mut self.a",
+          "pointees": [
+            {
+              "place": "self.a",
+              "fields": [
+                {
+                  "ty": "S",
+                  "field": "a",
+                  "index": 0
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
       "api": "S::rc_make_mut",
       "flags": {
         "recursion": false,
@@ -980,6 +1011,25 @@
       "returns": []
     },
     {
+      "api": "indirect_ret",
+      "flags": {
+        "recursion": false,
+        "indirect_call": true,
+        "unknown_callee": false,
+        "unresolved_place": false,
+        "unsupported_rvalue": false,
+        "widened": true
+      },
+      "mutations": [
+        {
+          "place": "*p",
+          "fields": [],
+          "value": "Depend([f, q])"
+        }
+      ],
+      "returns": []
+    },
+    {
       "api": "intrinsic_atomic_store_api",
       "flags": {
         "recursion": false,
@@ -990,6 +1040,25 @@
         "widened": false
       },
       "mutations": [],
+      "returns": []
+    },
+    {
+      "api": "loop_accum",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unknown_callee": true,
+        "unresolved_place": false,
+        "unsupported_rvalue": true,
+        "widened": true
+      },
+      "mutations": [
+        {
+          "place": "*p",
+          "fields": [],
+          "value": "Depend([*p])"
+        }
+      ],
       "returns": []
     },
     {
@@ -1067,6 +1136,25 @@
           "value": "b"
         }
       ]
+    },
+    {
+      "api": "not_api",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unknown_callee": false,
+        "unresolved_place": false,
+        "unsupported_rvalue": true,
+        "widened": true
+      },
+      "mutations": [
+        {
+          "place": "*p",
+          "fields": [],
+          "value": "Depend([*q])"
+        }
+      ],
+      "returns": []
     },
     {
       "api": "ptr_param_copy",
@@ -1226,6 +1314,25 @@
         "widened": false
       },
       "mutations": [],
+      "returns": []
+    },
+    {
+      "api": "unknown_ret",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unknown_callee": true,
+        "unresolved_place": false,
+        "unsupported_rvalue": false,
+        "widened": true
+      },
+      "mutations": [
+        {
+          "place": "*p",
+          "fields": [],
+          "value": "Depend([q])"
+        }
+      ],
       "returns": []
     },
     {

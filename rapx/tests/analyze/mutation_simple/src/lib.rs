@@ -230,6 +230,37 @@ impl S {
         self.a = 0;
         &mut self.a
     }
+
+    /// Task 5: raw pointer address-of ret value; MIR uses `Rvalue::RawPtr`.
+    pub fn raw_field_ptr(&mut self) -> *mut i32 {
+        &mut self.a
+    }
+}
+
+/// Task 5: unsupported unary op -> `Depend` of the operand.
+pub fn not_api(p: &mut u32, q: &u32) {
+    *p = !*q;
+}
+
+/// Task 5: loop-carried expression -> widened -> `Depend`.
+pub fn loop_accum(p: &mut u32, k: u32) {
+    for _ in 0..k {
+        *p = *p + 1;
+    }
+}
+
+extern "C" {
+    fn opaque(x: u32) -> u32;
+}
+
+/// Task 5: unknown callee return -> `Depend` with argument deps.
+pub unsafe fn unknown_ret(p: &mut u32, q: u32) {
+    unsafe { *p = opaque(q) };
+}
+
+/// Task 5: indirect call destination -> `Depend` and flag.
+pub fn indirect_ret(p: &mut u32, f: fn(u32) -> u32, q: u32) {
+    *p = f(q);
 }
 
 /// Fix round 1 (Critical 1): assigning a pointer copies the pointer value,
