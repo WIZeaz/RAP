@@ -3,6 +3,7 @@ mod context_builder;
 mod driver;
 mod generator;
 mod ltgen;
+mod script;
 mod syn;
 mod utils;
 

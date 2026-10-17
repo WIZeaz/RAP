@@ -2,10 +2,11 @@ mod select;
 
 use super::context_builder::ContextBuilder;
 use crate::analysis::alias::FnAliasMap;
+use crate::analysis::api_contracts;
 use crate::analysis::api_dependency::{ApiDependencyGraph, DepNode, graph::TransformKind};
+use crate::analysis::mutation::query::MutationQuery;
 use crate::analysis::testgen::context::{ApiCall, DUMMY_INPUT_VAR};
 use crate::analysis::testgen::driver;
-use crate::analysis::testgen::ltgen::select::Provider;
 use crate::analysis::testgen::utils::{self};
 use itertools::Itertools;
 use rand::rngs::ThreadRng;
@@ -22,6 +23,7 @@ pub struct LtGenBuilder<'tcx, 'a, R: Rng> {
     max_complexity: usize,
     max_iteration: usize,
     alias_map: &'a FnAliasMap,
+    mutation_query: &'a MutationQuery<'tcx>,
     api_graph: ApiDependencyGraph<'tcx>,
 }
 
@@ -29,6 +31,7 @@ impl<'tcx, 'a> LtGenBuilder<'tcx, 'a, ThreadRng> {
     pub fn new(
         tcx: TyCtxt<'tcx>,
         alias_map: &'a FnAliasMap,
+        mutation_query: &'a MutationQuery<'tcx>,
         api_graph: ApiDependencyGraph<'tcx>,
     ) -> LtGenBuilder<'tcx, 'a, ThreadRng> {
         LtGenBuilder {
@@ -37,6 +40,7 @@ impl<'tcx, 'a> LtGenBuilder<'tcx, 'a, ThreadRng> {
             max_complexity: 20,
             max_iteration: 1000,
             alias_map,
+            mutation_query,
             api_graph: api_graph,
         }
     }
@@ -47,6 +51,7 @@ impl<'tcx, 'a, R: Rng> LtGenBuilder<'tcx, 'a, R> {
         LtGen::new(
             self.tcx,
             self.alias_map,
+            self.mutation_query,
             self.rng,
             self.max_complexity,
             self.max_iteration,
@@ -142,15 +147,18 @@ pub struct LtGen<'tcx, 'a, R: Rng> {
     rng: RefCell<R>,
     config: Config,
     alias_map: &'a FnAliasMap,
+    mutation_query: &'a MutationQuery<'tcx>,
     api_graph: ApiDependencyGraph<'tcx>,
     depth_map: HashMap<DepNode<'tcx>, usize>,
     global: GlobalState<'tcx>,
+    contract_anaylzer: api_contracts::ApiContractsAnalyzer<'tcx>,
 }
 
 impl<'tcx, 'a, R: Rng> LtGen<'tcx, 'a, R> {
     fn new(
         tcx: TyCtxt<'tcx>,
         alias_map: &'a FnAliasMap,
+        mutation_query: &'a MutationQuery<'tcx>,
         rng: R,
         max_complexity: usize,
         max_iteration: usize,
@@ -172,9 +180,11 @@ impl<'tcx, 'a, R: Rng> LtGen<'tcx, 'a, R> {
             rng: RefCell::new(rng),
             config,
             alias_map,
+            mutation_query,
             api_graph,
             depth_map,
             global,
+            contract_anaylzer: api_contracts::ApiContractsAnalyzer::new(tcx, None, None),
         }
     }
 
@@ -195,7 +205,7 @@ impl<'tcx, 'a, R: Rng> LtGen<'tcx, 'a, R> {
     }
 
     pub fn generate(&mut self) -> ContextBuilder<'tcx, 'a> {
-        let mut builder = ContextBuilder::new(self.tcx, &self.alias_map);
+        let mut builder = ContextBuilder::new(self.tcx, self.alias_map, self.mutation_query);
         let mut count = 0;
         let mut num_drop_inject = 0;
         let mut current_reach = HashSet::new();
@@ -214,7 +224,7 @@ impl<'tcx, 'a, R: Rng> LtGen<'tcx, 'a, R> {
             }
 
             // 1. generate next call action
-            let Some(action) = self.next(&mut builder) else {
+            let Some(action) = self.next_call_action(&mut builder) else {
                 rap_info!("no eligable action, generation terminate");
                 break;
             };

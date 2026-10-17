@@ -87,8 +87,10 @@ impl<'tcx> Analysis<'tcx> for MutationDataflow<'_, 'tcx> {
         match &statement.kind {
             StatementKind::Assign(assign) => {
                 let (dst, rvalue) = &**assign;
-                let starts_deref =
-                    matches!(dst.projection.first(), Some(rustc_middle::mir::PlaceElem::Deref));
+                let starts_deref = matches!(
+                    dst.projection.first(),
+                    Some(rustc_middle::mir::PlaceElem::Deref)
+                );
                 if starts_deref {
                     self.record_write(state, dst);
                 } else if dst.projection.is_empty() {
@@ -153,7 +155,9 @@ impl<'tcx> Analysis<'tcx> for MutationDataflow<'_, 'tcx> {
         // 在 record_write 里置 unresolved_place（spec 的 漏报+flag），并随指针
         // copy/reborrow 继续传播。
         if summary.ret_derives.is_empty() && self.callee_returns_ptr(callee, callee_args) {
-            state.derivation.insert(destination.local, FxHashSet::default());
+            state
+                .derivation
+                .insert(destination.local, FxHashSet::default());
         }
 
         // 预先解析每个实际参数的 pointee（callee 的 *arg_k 对应内存）。
@@ -185,7 +189,9 @@ impl<'tcx> Analysis<'tcx> for MutationDataflow<'_, 'tcx> {
             ) {
                 continue; // callee 局部写，不可观察
             }
-            let Some(targets) = &actuals[k - 1] else { continue };
+            let Some(targets) = &actuals[k - 1] else {
+                continue;
+            };
             if targets.is_empty() {
                 // 空目标集合仅来自逃逸指针 marker（实参指向未知）：
                 // callee 的写无法代入签名 place → 已知缺口。
@@ -237,7 +243,9 @@ impl<'tcx> Analysis<'tcx> for MutationDataflow<'_, 'tcx> {
             if !d.is_empty() {
                 state.derivation.insert(destination.local, d);
             } else if escaped {
-                state.derivation.insert(destination.local, FxHashSet::default());
+                state
+                    .derivation
+                    .insert(destination.local, FxHashSet::default());
             }
         }
     }

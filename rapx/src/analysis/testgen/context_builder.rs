@@ -1,10 +1,12 @@
 mod build_stmt;
 mod lifetime;
+mod mutation;
 mod pattern;
 mod safety;
 mod var_state;
 
 use crate::analysis::alias::FnAliasMap;
+use crate::analysis::mutation::query::MutationQuery;
 use crate::analysis::testgen::context::{Context, DUMMY_UNIT_VAR, ExploitKind, Var};
 use crate::analysis::testgen::context_builder::lifetime::RegionNode;
 use crate::analysis::testgen::utils;
@@ -18,6 +20,7 @@ use rustc_middle::ty::{self, ParamEnv, Ty, TyCtxt, TypingMode};
 use rustc_trait_selection::infer::InferCtxtExt;
 use rustc_type_ir::TypeVisitableExt;
 use std::collections::HashMap;
+pub use mutation::{MutationInfo, MutSource};
 pub use var_state::VarState;
 
 pub fn is_ty_moved_on_call<'tcx>(ty: Ty<'tcx>, tcx: TyCtxt<'tcx>) -> bool {
@@ -58,12 +61,18 @@ pub struct ContextBuilder<'tcx, 'a> {
     region_graph: RegionGraph,
     pat_provider: PatternProvider<'tcx>,
     alias_map: &'a FnAliasMap,
+    mutation_query: &'a MutationQuery<'tcx>,
+    mutation: HashMap<Var, MutationInfo>,
     explicit_dropped_cnt: usize,
     lack_of_alias: Vec<DefId>,
 }
 
 impl<'tcx, 'a> ContextBuilder<'tcx, 'a> {
-    pub fn new(tcx: TyCtxt<'tcx>, alias_map: &'a FnAliasMap) -> Self {
+    pub fn new(
+        tcx: TyCtxt<'tcx>,
+        alias_map: &'a FnAliasMap,
+        mutation_query: &'a MutationQuery<'tcx>,
+    ) -> Self {
         Self {
             tcx,
             cx: Context::new(tcx),
@@ -73,6 +82,8 @@ impl<'tcx, 'a> ContextBuilder<'tcx, 'a> {
             var_steps: HashMap::new(),
             pat_provider: PatternProvider::new(tcx),
             alias_map,
+            mutation_query,
+            mutation: HashMap::new(),
             explicit_dropped_cnt: 0,
             lack_of_alias: Vec::new(),
         }

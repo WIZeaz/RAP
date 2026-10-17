@@ -88,8 +88,8 @@ fn exact_entry(path: &str) -> Option<TableEntry> {
         // Cell::swap 与 RefCell::swap 模板相同：两个 cell 的值互换
         "core::cell::swap" => entry(W_VALUE01, &[]),
         // 内部可变性访问器（返回指向被包裹值 T 的指针）
-        "core::cell::as_ptr" => entry(&[], R_VALUE0),     // Cell::as_ptr
-        "core::cell::get_mut" => entry(&[], R_VALUE0),    // Cell::get_mut / RefCell::get_mut
+        "core::cell::as_ptr" => entry(&[], R_VALUE0), // Cell::as_ptr
+        "core::cell::get_mut" => entry(&[], R_VALUE0), // Cell::get_mut / RefCell::get_mut
         "core::cell::borrow" | "core::cell::borrow_mut" => entry(&[], R_VALUE0),
         "alloc::rc::make_mut" | "alloc::rc::get_mut" => entry(&[], R_POINTEE0),
         "alloc::sync::make_mut" | "alloc::sync::get_mut" => entry(&[], R_POINTEE0),

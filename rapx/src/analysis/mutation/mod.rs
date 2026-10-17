@@ -112,8 +112,7 @@ impl<'tcx> MutationAnalyzer<'tcx> {
                     // (*_1).0 显示 "self.a"，而 *_1 整体写仍显示 "*p"。
                     let elide = i == 0
                         && place.projection.len() > 1
-                        && (matches!(ty.kind(), rustc_middle::ty::TyKind::Ref(..))
-                            || ty.is_box());
+                        && (matches!(ty.kind(), rustc_middle::ty::TyKind::Ref(..)) || ty.is_box());
                     if !elide {
                         s = format!("*{s}");
                     }
@@ -299,8 +298,8 @@ impl<'tcx> MutationAnalyzer<'tcx> {
                 })
                 .collect(),
         };
-        let json = serde_json::to_string_pretty(&report)
-            .expect("failed to serialize mutation report");
+        let json =
+            serde_json::to_string_pretty(&report).expect("failed to serialize mutation report");
         std::fs::write(path, &json)
             .unwrap_or_else(|err| panic!("failed to write {}: {err}", path.display()));
         rap_info!("Mutation report dumped to {}", path.display());

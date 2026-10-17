@@ -82,9 +82,7 @@ pub(crate) fn is_observable(place: &Place<'_>, arg_count: usize) -> bool {
 pub(crate) fn is_index_elem<'tcx>(e: &PlaceElem<'tcx>) -> bool {
     matches!(
         e,
-        PlaceElem::Index(_)
-            | PlaceElem::ConstantIndex { .. }
-            | PlaceElem::Subslice { .. }
+        PlaceElem::Index(_) | PlaceElem::ConstantIndex { .. } | PlaceElem::Subslice { .. }
     )
 }
 
@@ -182,10 +180,7 @@ pub(crate) fn is_ptr_like_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
 
 /// 透明包装（`Cell` / `RefCell` / `UnsafeCell`）的 `value` 字段跳：返回
 /// (FieldIdx, 字段类型)。字段名解析而非硬编码下标（`RefCell::value` 是字段 1）。
-fn transparent_value_field<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    ty: Ty<'tcx>,
-) -> Option<(FieldIdx, Ty<'tcx>)> {
+fn transparent_value_field<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<(FieldIdx, Ty<'tcx>)> {
     let (adt_did, args) = adt_from_ty(ty)?;
     let adt = tcx.adt_def(adt_did);
     // `FieldDef` 无稳定 index 字段，用枚举位置作 FieldIdx（单 variant struct
@@ -218,7 +213,10 @@ fn instantiate_template<'tcx>(
     // `instantiate` 返回 `Unnormalized<..>`（rustc ≥ 1.99 的 lazy-normalization
     // 包装），需 `skip_norm_wip` 解包为 Binder<FnSig>；inputs 走 Binder 辅助
     // 方法（与 helpers/name.rs parse_outside_signature 同型）。
-    let sig = tcx.fn_sig(callee).instantiate(tcx, callee_args).skip_norm_wip();
+    let sig = tcx
+        .fn_sig(callee)
+        .instantiate(tcx, callee_args)
+        .skip_norm_wip();
     let inputs = sig.inputs().skip_binder();
     let mut ty = *inputs.get(t.base)?;
     let mut elems: Vec<PlaceElem<'tcx>> = Vec::new();

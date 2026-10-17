@@ -154,6 +154,12 @@ fn dep_crates_for_synthesis(def_ids: &[DefId], tcx: TyCtxt) -> Vec<String> {
 }
 
 pub fn driver_main(tcx: TyCtxt<'_>) -> Result<()> {
+    // Deterministic script mode (used by integration tests): bypass the
+    // random generation loop entirely.
+    if let Ok(script) = std::env::var("RAPX_TESTGEN_SCRIPT") {
+        return super::script::run(tcx, &script);
+    }
+
     let config = Config::load()?;
     let local_crate_name = tcx.crate_name(LOCAL_CRATE);
     rap_info!("run on crate: {}", local_crate_name);
@@ -222,7 +228,8 @@ pub fn driver_main(tcx: TyCtxt<'_>) -> Result<()> {
 
     dump_alias_map(&alias_map, alias_file, tcx)?;
 
-    let mut ltgen = LtGenBuilder::new(tcx, &alias_map, api_dep_graph)
+    let mutation_query = crate::analysis::mutation::query::MutationQuery::new(tcx);
+    let mut ltgen = LtGenBuilder::new(tcx, &alias_map, &mutation_query, api_dep_graph)
         .max_complexity(config.max_complexity)
         .max_iteration(config.max_iteration)
         .build();

@@ -1,3 +1,4 @@
+use crate::analysis::api_contracts::contract::CNumExpr;
 use crate::analysis::api_dependency::DepNode;
 use crate::analysis::api_dependency::graph::{TransformKind, TyWrapper};
 use crate::analysis::testgen::context::{ApiCall, DUMMY_INPUT_VAR, Var};
@@ -27,6 +28,8 @@ pub struct Provider {
     pub var: Var,
     pub transforms: Vec<TransformKind>,
 }
+
+// fn get_sensitive_fields_from_expr<'tcx>(expr: CNumExpr<'tcx>) -> Vec
 
 impl std::fmt::Display for Provider {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -329,12 +332,13 @@ impl<'tcx, 'a, R: Rng> LtGen<'tcx, 'a, R> {
     /// # Weight Algorithm
     /// `penalty = -total_reach_of(api))`;
     /// `api_score = depth_of(api)`;
-    /// `arg_score = sum(steps(args))`
+    /// `arg_score = 1+sum(steps(args))`
     ///
     /// `weight = penalty + api_score + arg_score`
     fn eligable_actions_with_weights(
         &self,
         builder: &ContextBuilder<'tcx, 'a>,
+        uniform_dist: bool,
     ) -> (Vec<CallAction<'tcx>>, Vec<f32>) {
         let mut actions = Vec::new();
         let mut weights = Vec::new();
@@ -350,8 +354,17 @@ impl<'tcx, 'a, R: Rng> LtGen<'tcx, 'a, R> {
                 let global_penalty = 1.0 / (1.0 + num_of_reach as f32);
                 let current_actions =
                     self.sample_k_eligable_actions(node, fn_did, &generic_args, &builder);
+                let contracts = self
+                    .contract_anaylzer
+                    .query_contracts(fn_did, &generic_args);
+                // TODO: score the action based on safety contract
+                
                 let current_weights = current_actions.iter().map(|action| {
+                    if uniform_dist {
+                        return 1.0;
+                    }
                     // calculate score for each action
+                    // The arg_score is initialized to 1.0, and then we add the steps for each provider.
                     let arg_score = action.providers.iter().fold(1.0, |acc, provider| {
                         acc + builder.step_of(provider.var) as f32
                     });
@@ -372,7 +385,7 @@ impl<'tcx, 'a, R: Rng> LtGen<'tcx, 'a, R> {
                         weight
                     );
 
-                    weight
+                    weight.clamp(0.0, 1000.0)
                 });
 
                 rap_trace!(
@@ -392,7 +405,10 @@ impl<'tcx, 'a, R: Rng> LtGen<'tcx, 'a, R> {
         (actions, weights)
     }
 
-    pub fn next(&mut self, builder: &mut ContextBuilder<'tcx, 'a>) -> Option<CallAction<'tcx>> {
+    pub fn next_call_action(
+        &mut self,
+        builder: &mut ContextBuilder<'tcx, 'a>,
+    ) -> Option<CallAction<'tcx>> {
         rap_debug!(
             "live vars: {}",
             builder
@@ -410,19 +426,8 @@ impl<'tcx, 'a, R: Rng> LtGen<'tcx, 'a, R> {
                 .join(", ")
         );
 
-        let mut weights;
-
-        let actions;
-        if !utils::is_env_var_exist("TESTGEN_DISABLE_WEIGHT") {
-            (actions, weights) = self.eligable_actions_with_weights(builder);
-        } else {
-            (actions, _) = self.eligable_actions_with_weights(builder);
-            weights = vec![1.0; actions.len()];
-        };
-
-        weights.iter_mut().for_each(|weight| {
-            *weight = weight.clamp(0.0, 1000.0);
-        });
+        let uniform_dist = utils::is_env_var_exist("TESTGEN_DISABLE_WEIGHT");
+        let (actions, weights) = self.eligable_actions_with_weights(builder, uniform_dist);
 
         rap_debug!("# eligible actions = {}", actions.len());
 

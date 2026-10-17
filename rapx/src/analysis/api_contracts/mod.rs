@@ -50,7 +50,7 @@ impl<'tcx> Analysis for ApiContractsAnalyzer<'tcx> {
 }
 
 impl<'tcx> ApiContractsAnalyzer<'tcx> {
-    pub fn query_contracts(
+    pub(crate) fn query_contracts(
         &self,
         def_id: DefId,
         generic_args: ty::GenericArgsRef<'tcx>,

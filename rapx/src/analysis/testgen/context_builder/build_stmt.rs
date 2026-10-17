@@ -304,7 +304,7 @@ impl<'tcx, 'a> ContextBuilder<'tcx, 'a> {
         }
 
         let var = self.mk_var(output_ty, false);
-        let stmt = Stmt::call(call, var);
+        let stmt = Stmt::call(call.clone(), var);
 
         // build call lifetime constraints
         let real_fn_sig = stmt.mk_fn_sig_with_var_tys(&self.cx);
@@ -324,6 +324,7 @@ impl<'tcx, 'a> ContextBuilder<'tcx, 'a> {
 
         // maintain context
         self.add_stmt(stmt);
+        self.record_call_mutation(&call, var);
         var
     }
 
