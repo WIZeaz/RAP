@@ -13,10 +13,10 @@
   `self.a = other.b`、`*p = *p + 1`、`self.a = *q | 7`。
 - 对返回值，输出 `ret = expr`、`ret.a = expr`，以及返回指针的 pointee 关系
   `ret -> self.value`。
-- 无法给出精确表达式时，输出 `Impacted([place, ...])`，表示“值无法精确表达，
+- 无法给出精确表达式时，输出 `Depend([place, ...])`，表示“值无法精确表达，
   但受这些入口 place 的数据依赖影响”。
 
-表达式复用 contract analysis 的 `CNumExpr`，并扩展两个变体：`Impacted` 与
+表达式复用 contract analysis 的 `CNumExpr`，并扩展两个变体：`Depend` 与
 `AddrOf`。表达式候选采用 may 集合语义（多路径/多写收敛为候选并集）。
 
 既有的 `fn_value_analysis` 设计（2026-10-13）语义与本设计重合且未实现，**删除**，
@@ -27,7 +27,7 @@
 | 决策 | 结论 |
 |---|---|
 | 关系语义 | 函数退出时的终值；RHS 中的 place 一律指入口值 |
-| 表达式类型 | 共享 `CNumExpr` + `Impacted(Vec<Place>)` + `AddrOf { place, kind }` |
+| 表达式类型 | 共享 `CNumExpr` + `Depend(Vec<Place>)` + `AddrOf { place, kind }` |
 | 表达式层位置 | mutation 模块内部，与 derivation/store 同一个 fixpoint |
 | `writes` / `write_values` | summary 合并为 `values`；domain 不再单独维护 `writes`，写集合由 store 键推导 |
 | ret | `values` 中 local==0 的键；单独输出为 `returns:` 段 |
@@ -52,7 +52,7 @@ pub(crate) enum CNumExpr<'tcx> {
     AddrOf { place: Place<'tcx>, kind: AddrKind },
     /// 无法给出精确值表达式；列表是该值的数据依赖入口 place。
     /// 规范化：按 `Debug` 串排序去重；空列表 = 完全未知。
-    Impacted(Vec<Place<'tcx>>),
+    Depend(Vec<Place<'tcx>>),
 }
 
 pub(crate) enum AddrKind { Shared, Mut, RawConst, RawMut }
@@ -60,22 +60,22 @@ pub(crate) enum AddrKind { Shared, Mut, RawConst, RawMut }
 
 - `Place` 表示“place 处的值”；`AddrOf` 表示“place 的地址”。两者不可混用。
 - `NumericBinOp` 增加 `Shl`、`Shr`（`verify/contract/types.rs`）。
-- `Impacted`/`AddrOf` 只由 mutation 模块构造；contract 分析永不产生。
-- 所有现有 `match CNumExpr` 点补全，递归进入 `AddrOf.place` 与 `Impacted` 的 places：
+- `Depend`/`AddrOf` 只由 mutation 模块构造；contract 分析永不产生。
+- 所有现有 `match CNumExpr` 点补全，递归进入 `AddrOf.place` 与 `Depend` 的 places：
   `contract.rs::render_expr`、`dataflow.rs::{subst_expr_local, instantiate_expr_args,
   inst_expr, expr_mentions_local, expr_overlaps_place, visit_expr_places}`。
-- `Impacted` 仅允许出现在候选集合顶层；任何算术/投影运算遇到 `Impacted` 操作数时
-  直接归并为 `Impacted(依赖并集)`，不构造嵌套 `Binary(Impacted, ..)`。
+- `Depend` 仅允许出现在候选集合顶层；任何算术/投影运算遇到 `Depend` 操作数时
+  直接归并为 `Depend(依赖并集)`，不构造嵌套 `Binary(Depend, ..)`。
 
 ## 值集合与 Summary（`mutation/summary.rs`）
 
 ```rust
 pub(crate) struct ValueSet<'tcx> {
-    /// 精确候选（may 集合），不含 Impacted。
+    /// 精确候选（may 集合），不含 Depend。
     pub exprs: FxHashSet<CNumExpr<'tcx>>,
     /// 数据依赖 place。
     pub impact: FxHashSet<Place<'tcx>>,
-    /// sticky：候选数/表达式深度超限后丢弃精确候选，只保留 Impacted。
+    /// sticky：候选数/表达式深度超限后丢弃精确候选，只保留 Depend。
     pub widened: bool,
 }
 
@@ -128,7 +128,7 @@ call 处的写目标解析只对 Deref-leading place 使用该集合（`*ret`、
     置 `widened = true`。
   - 一旦 `widened`，后续不再恢复精确候选（单调、防振荡）。
 - 输出候选：`exprs`；若 `widened` 或 `exprs` 为空，再追加
-  `CNumExpr::Impacted(impact 排序去重)`。
+  `CNumExpr::Depend(impact 排序去重)`。
 - `is_precise()`（输出层吸收判定）= `!widened && !exprs.is_empty() && impact.is_empty()`。
 
 ### 叶子与依赖
@@ -158,7 +158,7 @@ domain 不再维护独立的 `writes` 累加器。可观察写集合在提取时
 
 - `store` 是流敏感的：同一 block 内 `self.a = 1; *self = other;` 会让子键
   `(*_1).a` 被父写覆盖。输出层本来就会用父事实吸收子事实；若父值不精确，
-  其 `Impacted` 已覆盖整个结构体范围，不会丢失调用方需要的信息。
+  其 `Depend` 已覆盖整个结构体范围，不会丢失调用方需要的信息。
 - 原 `writes` 的“所有路径并集（含 unwind）”语义由“遍历所有 block 末尾”保持，
   而不是只看 Return 状态。
 - `StorageDead` 只清理临时 local 的 store 键（见下），不会误删签名内存的值。
@@ -219,8 +219,8 @@ fn rebind(mut p: &mut u32, q: &mut u32) { p = q; *p = 1; }
   1. 同 local 最长前缀键存在 → 按后缀投影推导候选；
      - `Place(q)` → `Place(q ++ suffix)`（投影帽）；
      - `AddrOf{place:p}`、`Len`、`Binary` 且后缀为空 → 原样；
-     - 其他带后缀 → `Impacted(deps ∪ {K})`。
-  2. 同 local 仅有更长键（整体不可表达）→ `Impacted(这些键的 deps ∪ {K})`。
+     - 其他带后缀 → `Depend(deps ∪ {K})`。
+  2. 同 local 仅有更长键（整体不可表达）→ `Depend(这些键的 deps ∪ {K})`。
   3. 无同 local 键且 `K.local ∈ 1..=arg_count` → `{ Place(K) }`（入口值）。
   4. 否则（`local == 0` 或临时 local）→ 底部（取存在侧）。
 
@@ -233,7 +233,7 @@ fn rebind(mut p: &mut u32, q: &mut u32) { p = q; *p = 1; }
 
 1. store 精确命中 → 该值。
 2. 无精确键时按同 local 最长前缀键投影（规则同 `read_direct`）。
-3. 同 local 仅有更长键 → `Impacted(这些键的 deps ∪ {place})`（有部分信息但整体不可表达）。
+3. 同 local 仅有更长键 → `Depend(这些键的 deps ∪ {place})`（有部分信息但整体不可表达）。
 4. 投影**不含 Deref** 且 `local ∈ 1..=arg_count` → identity `{ Place(place) }`。
 5. 投影**含首个 Deref**：设 `base = place[..i]`、`rest = place[i+1..]`，
    `bv = read(base)`，对每个候选：
@@ -241,9 +241,9 @@ fn rebind(mut p: &mut u32, q: &mut u32) { p = q; *p = 1; }
      目标 = `q ++ [Deref] ++ rest`，用 `read_direct` 读取。
    - `AddrOf { place: p }`：pointee 内存是 `p`；目标 = `p ++ rest`，用
      `read_direct` 读取。
-   - `Impacted(d)` → `Impacted(d)`。
-   - 其他（Const/Binary/Len…）→ `Impacted(deps ∪ {base})`。
-   - 递归深度上限 8；超限 → `Impacted(deps)` + `widened`。
+   - `Depend(d)` → `Depend(d)`。
+   - 其他（Const/Binary/Len…）→ `Depend(deps ∪ {base})`。
+   - 递归深度上限 8；超限 → `Depend(deps)` + `widened`。
 6. 临时 local 且无任何信息 → 底部（防御性）。
 
 `read_direct` 不拆 Deref（避免 `(*_1)` 自递归），只做精确/前缀/签名根 identity。
@@ -288,20 +288,20 @@ else:
 | `CopyForDeref(p)` | `read(p)` |
 | `Ref(_, kind, p)` | `{ AddrOf { place: p, kind } }` |
 | `RawPtr(mutbl, p)` | `{ AddrOf { place: p, kind: RawConst/RawMut } }` |
-| `Cast(_, op, _)` | 数值/指针转换：透传 operand 值；其他 → `Impacted(deps)` |
-| `BinaryOp(op, a, b)` | Add/Sub/Mul/Div/Rem/BitAnd/BitOr/BitXor/Shl/Shr（含带溢出变体归并）→ 候选笛卡尔积 + 化简；比较/Offset → `Impacted(deps)` + `unsupported_rvalue` |
+| `Cast(_, op, _)` | 数值/指针转换：透传 operand 值；其他 → `Depend(deps)` |
+| `BinaryOp(op, a, b)` | Add/Sub/Mul/Div/Rem/BitAnd/BitOr/BitXor/Shl/Shr（含带溢出变体归并）→ 候选笛卡尔积 + 化简；比较/Offset → `Depend(deps)` + `unsupported_rvalue` |
 | `CheckedBinaryOp(op, a, b)` | `dst.0` 为结果；`dst.1` 不建键 |
-| `UnaryOp::Neg(x)` | `Sub(Const(0), x)`；`Not` → `Impacted(deps)` |
-| `Len(p)` | `Len(Place(p))`；若 p 的读取非精确 → `Impacted(deps)` |
+| `UnaryOp::Neg(x)` | `Sub(Const(0), x)`；`Not` → `Depend(deps)` |
+| `Len(p)` | `Len(Place(p))`；若 p 的读取非精确 → `Depend(deps)` |
 | `NullOp::SizeOf/AlignOf` | `SizeOf(ty)` / `AlignOf(ty)`（当前泛型实例化） |
-| `Aggregate(Tuple/Adt)` | 逐操作数写 `dst.i`（enum 带 Downcast）；数组/闭包 → `Impacted(deps)` + `unsupported_rvalue` |
-| `Discriminant` / 其他 | `Impacted(deps)` + `unsupported_rvalue` |
+| `Aggregate(Tuple/Adt)` | 逐操作数写 `dst.i`（enum 带 Downcast）；数组/闭包 → `Depend(deps)` + `unsupported_rvalue` |
+| `Discriminant` / 其他 | `Depend(deps)` + `unsupported_rvalue` |
 
 轻量化简（不改变语义）：双常量折叠（wrapping；除零不折叠）、
 `Add(x,0)`/`Sub(x,0)`/`Mul(x,1)`/`Div(x,1)` → x、`Mul(0,_)`/`BitAnd(0,_)` →
 `Const(0)`、`BitOr/BitXor(x,0)` → x。
 
-运算遇到 `Impacted` 操作数：结果 `Impacted(双方 deps 并集)`。
+运算遇到 `Depend` 操作数：结果 `Depend(双方 deps 并集)`。
 候选数超 `MAX_CANDIDATES` 或深度超 `MAX_EXPR_DEPTH` → `widened`，`impact = deps`。
 
 ## Call terminator
@@ -319,17 +319,17 @@ else:
    - `Place(p)`：取 `k = p.local`。`k ∈ 1..=args.len()` 时，对第 k 个实参的每个
      值候选：
      - `Place(q)` → `Place(q ++ p.projection)`（投影帽）；
-     - `AddrOf{place:q}` → 投影为空时保留，否则 `Impacted(deps)`；
-     - `Const(n)` → 投影为空时 `Const(n)`，否则 `Impacted`；
-     - `Impacted(d)` → `Impacted(d)`；
-     - `Binary/Len/...` → 投影为空时原样，否则 `Impacted(deps)`。
+     - `AddrOf{place:q}` → 投影为空时保留，否则 `Depend(deps)`；
+     - `Const(n)` → 投影为空时 `Const(n)`，否则 `Depend`；
+     - `Depend(d)` → `Depend(d)`；
+     - `Binary/Len/...` → 投影为空时原样，否则 `Depend(deps)`。
      `k > args.len()`（caller local）→ 原样保留。
    - `AddrOf{place: p, kind}`：按写目标同样的解析取实参 place（不用值候选）。
      若 `p.projection` 以 Deref 开头，则对实参 place 做 `resolve_place` 得到签名
      place，构造 `AddrOf(签名 place, kind)`；否则 `AddrOf(实参 place ++ p.projection)`。
-     无法解析 → `Impacted(deps)`。
+     无法解析 → `Depend(deps)`。
    - `Const/SizeOf/AlignOf/Len/Binary`：递归替换；Binary 做候选笛卡尔积（cap）。
-   - `Impacted(places)`：逐个按 place 替换，合并为 `Impacted`。
+   - `Depend(places)`：逐个按 place 替换，合并为 `Depend`。
    - 替换结果超 cap → `widened`。
 4. **ret_derives**：保留表模板代入；另外从 `S.values[_0]` 的精确候选自动推导：
    - `Place(q)` 且 q 指针型 → `pointee(q)`（`q ++ [Deref]`，按实参替换后解析）；
@@ -340,7 +340,7 @@ else:
    投影含 Deref 的键置
    `ValueSet::unknown(deps(旧值) ∪ 实参 deps)`。表命中 callee 的 flags 恒空，
    不触发。该规则只改写 store 中的值，不新增事实键。
-6. 间接调用：destination 置 `Impacted(实参 deps)`；执行第 5 步；`indirect_call` flag。
+6. 间接调用：destination 置 `Depend(实参 deps)`；执行第 5 步；`indirect_call` flag。
 
 ## 提取（`run_body_dataflow`）
 
@@ -383,7 +383,7 @@ pub(crate) enum ValueTemplate {
     WrappedValue(usize),     // pointee 沿透明包装 value 链
     AddrOfPointee(usize),    // AddrOf(*arg_base)
     AddrOfWrappedValue(usize), // AddrOf(pointee + value 链)
-    Impacted(Vec<PlaceTemplate>),
+    Depend(Vec<PlaceTemplate>),
 }
 
 pub(crate) struct TableEntry {
@@ -394,9 +394,9 @@ pub(crate) struct TableEntry {
 ```
 
 实例化：每个 `ValueTemplate` 转为 `ValueSet`。每个 `writes` 模板若没有显式 value，
-产出 `Impacted({target} ∪ 该条目模板涉及的参数 place)`。
+产出 `Depend({target} ∪ 该条目模板涉及的参数 place)`。
 
-首批新增关系（其余行保持“写集合不变、关系退化为 Impacted”）：
+首批新增关系（其余行保持“写集合不变、关系退化为 Depend”）：
 
 | 条目 | 终值关系 |
 |---|---|
@@ -405,12 +405,12 @@ pub(crate) struct TableEntry {
 | `ptr::{write, write_volatile}` | `*arg0 = Arg(1)` |
 | `ptr::swap` / `mem::swap` | `*arg0 = Pointee(1)`、`*arg1 = Pointee(0)` |
 | `mem::replace` | `*arg0 = Arg(1)`、`ret = Pointee(0)` |
-| `ptr::{copy, copy_nonoverlapping}` | `*arg1 = Impacted([*arg0, *arg1])` |
+| `ptr::{copy, copy_nonoverlapping}` | `*arg1 = Depend([*arg0, *arg1])` |
 | 原子 `store` | `*arg0 = Arg(1)` |
-| 原子 `swap/fetch_*`（含并发不确定性） | `*arg0 = Impacted([*arg0, Arg(1)])` |
+| 原子 `swap/fetch_*`（含并发不确定性） | `*arg0 = Depend([*arg0, Arg(1)])` |
 | `Cell::as_ptr`、`UnsafeCell::get`、`Cell/RefCell::get_mut` | `ret = AddrOfWrappedValue(0)` |
 | `Rc/Arc::{make_mut, get_mut}` | `ret = AddrOfPointee(0)` |
-| `RefCell::{borrow, borrow_mut}`、索引/Deref trait fallback | `ret = Impacted([*arg0])` |
+| `RefCell::{borrow, borrow_mut}`、索引/Deref trait fallback | `ret = Depend([*arg0])` |
 
 `ret_derives` 行保持不变（guard/pointee 语义不变）。
 
@@ -428,7 +428,7 @@ API: my::S::new:
 API: my::S::field_ptr:          // fn field_ptr(&mut self) -> &mut u32
   returns: ret = &mut self.a  (S::a)
 API: my::borrow_mut:            // fn borrow_mut(&self) -> RefMut<'_, i32>
-  returns: ret = Impacted([self])
+  returns: ret = Depend([self])
   returns: ret -> self.value  (Cell::value)
 API: my::inc:
   mutates: *p = *p + 1
@@ -437,7 +437,7 @@ API: my::inc:
 - `mutates:` 只输出参数写（`local >= 1`）；`returns:` 输出 ret 值事实。
 - **AddrOf 隐含 pointee**：若某个 ret 值候选是 `AddrOf(p)`，则 p 就是 pointee，
   不再重复输出 `ret -> p`。只有 pointee 无法由任何值候选的 `AddrOf` 表达时
-  （guard 结构体、`Impacted` 值、Index 截断等）才输出 `ret -> p`。
+  （guard 结构体、`Depend` 值、Index 截断等）才输出 `ret -> p`。
   `ret -> P` 的含义是“`*ret`（指针 deref 或 `Deref` impl）可能到达 P”，
   对 guard 来说不是“结构体自身指向 P”。
   `ret_derives` 内部始终保留——call 处的写目标解析需要 place 集合，不能只靠
@@ -446,12 +446,12 @@ API: my::inc:
 - 表达式渲染复用 mutation 自己的 `render_place`（参数名、透明包装折叠、指针包裹折叠）。
 - 运算符渲染：`+ - * / % & | ^ << >>`，`min/max` 为函数形式，括号按优先级补全。
 - `AddrOf`：`&place` / `&mut place` / `&raw const place` / `&raw mut place`。
-- `Impacted`：`Impacted([p1, p2])`；空列表渲染为 `Impacted([])`。
+- `Depend`：`Depend([p1, p2])`；空列表渲染为 `Depend([])`。
 
 ### 吸收
 
 - 参数写与 ret 事实分别应用“父 place 吸收严格子 place”。
-- 仅当父事实 `is_precise()` 时吸收；父事实为 `Impacted`/`widened` 时保留子事实
+- 仅当父事实 `is_precise()` 时吸收；父事实为 `Depend`/`widened` 时保留子事实
   （避免丢失字段级精度）。
 
 ### 排序
@@ -507,7 +507,7 @@ API: my::inc:
   可观察写语义不变（同 block 内被父写覆盖的子键不再单独成事实，但父事实已覆盖其范围）。
 - **std 内部可变性**：表优先于 MIR、`ret_derives`、逃逸 marker（I2）、透明包装
   显示折叠、`core::cell::get` 按 self 类型消歧、Index/Deref trait fallback 全部保留。
-  新增的只是值维度；未配置 value 的表行退化为 `Impacted`，不改变写集合。
+  新增的只是值维度；未配置 value 的表行退化为 `Depend`，不改变写集合。
 - **保守 call 失效**：仅在“callee flags 指示未知写 + 存在指针型实参（或间接调用）”
   时执行，避免 `S::new`/`Rc::new` 这类无指针实参的 allocator 路径污染 caller 精度。
 - **表达式叶子**：报告中的 place 一律按入口值解释；临时 local 叶子被丢弃。
@@ -531,7 +531,7 @@ fixture `rapx/tests/analyze/mutation_simple/` + `rapx/tests/suites/analyze.rs`�
 | `S::new(a)` | `returns: ret.a = arg0`、`ret.b = 0` |
 | `c.set(v)`（Cell） | `mutates: self.value = arg1` |
 | `*c.borrow_mut() = 1`（RefCell） | `mutates: self.value = 1`，且 guard 的 `returns: ret -> self.value` |
-| 不支持运算 / 循环 / 无 MIR callee | `Impacted([...])` + 对应 flag |
+| 不支持运算 / 循环 / 无 MIR callee | `Depend([...])` + 对应 flag |
 | 跨函数传递关系（`caller → set_from`） | 关系代入后仍是 `self.a = other.b` |
 
 同步更新：
@@ -544,10 +544,10 @@ fixture `rapx/tests/analyze/mutation_simple/` + `rapx/tests/suites/analyze.rs`�
 
 ## 非目标
 
-- 控制依赖：`Impacted` 只含数据依赖，不含分支条件。
-- 数组/索引元素级表达式：维持容器级截断，元素写以容器的 `Impacted` 表示。
+- 控制依赖：`Depend` 只含数据依赖，不含分支条件。
+- 数组/索引元素级表达式：维持容器级截断，元素写以容器的 `Depend` 表示。
 - 地址算术（`BinOp::Offset`）、比较运算（`Eq/Ne/Lt/Le/Gt/Ge`）、`UnOp::Not`：
-  本次不建模，归为 `Impacted` + `unsupported_rvalue`。
+  本次不建模，归为 `Depend` + `unsupported_rvalue`。
 - 全局变量、静态内存、线程局部状态。
 - 完整 points-to / 堆内容建模；derivation 语义不变。
 - 循环归纳变量求值（超限即 `widened`）。
@@ -556,7 +556,7 @@ fixture `rapx/tests/analyze/mutation_simple/` + `rapx/tests/suites/analyze.rs`�
 
 | 文件 | 改动 |
 |---|---|
-| `analysis/api_contracts/contract.rs` | `CNumExpr` 增加 `AddrOf`/`Impacted`；`render_expr` 补分支 |
+| `analysis/api_contracts/contract.rs` | `CNumExpr` 增加 `AddrOf`/`Depend`；`render_expr` 补分支 |
 | `analysis/api_contracts/dataflow.rs` | 6 处 `match CNumExpr` 递归处理新变体 |
 | `verify/contract/types.rs` | `NumericBinOp` 增加 `Shl`/`Shr` |
 | `analysis/mutation/summary.rs` | `ValueSet`、合并后的 `MutationSummary`、`read`/`read_direct`/`write_concrete`/`join`/`sanitize` |
