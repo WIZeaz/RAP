@@ -1682,7 +1682,7 @@ pub(crate) fn run_body_dataflow<'tcx>(
     // signature places `*ret` may reach. Only precise candidates (`exprs`,
     // not the materialized `Depend`) carry that information, and only
     // signature-rooted targets are meaningful outside this body.
-    for (p, v) in out.values.clone() {
+    for (p, v) in &out.values {
         if p.local.as_usize() != 0 {
             continue;
         }

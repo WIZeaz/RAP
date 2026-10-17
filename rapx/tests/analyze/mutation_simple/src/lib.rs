@@ -37,13 +37,15 @@ impl S {
         self.a = 1;
     }
 
-    /// Task 2: by-value param writes are callee-local, not reported.
+    /// By-value param writes are callee-local (`mutates:` absent); the
+    /// returned value is reported field-wise (`returns: ret.a = 1`).
     pub fn by_value_param(mut x: S) -> S {
         x.a = 1;
         x
     }
 
-    /// Task 2: constructor writes to _0 are not reported.
+    /// Constructor writes to `_0` are ret facts (`returns:`), not parameter
+    /// writes (`mutates:`).
     pub fn new() -> S {
         S {
             a: 0,
@@ -216,8 +218,7 @@ impl S {
         Pair { x: self.a, y: 0 }
     }
 
-    /// ret + write in one API (Task 2 JSON coverage; ret-only APIs are still
-    /// skipped by the old inclusion rule until Task 3).
+    /// ret + write in one API: reports both `mutates:` and `returns:`.
     pub fn set_and_return(&mut self, v: i32) -> i32 {
         self.a = v;
         v

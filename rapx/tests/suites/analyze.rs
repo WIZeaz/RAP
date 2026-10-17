@@ -727,12 +727,13 @@ fn mutation_direct_field_write() {
 
 #[test]
 fn mutation_by_value_param_now_reports_ret() {
-    // By-value parameter writes stay callee-local (`mutates:` must be absent),
-    // but the return value is now reported: `x` after `x.a = 1` is a field
-    // fact (or a Depend when only field keys exist).
+    // By-value parameter writes stay callee-local (`mutates:` must be absent).
+    // Returning the whole local after `x.a = 1` distributes the tracked field
+    // fact onto the return place (controller-blessed; more precise than a
+    // whole-`ret` Depend).
     let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
     let block = mutation_block(&output, "S::by_value_param");
-    assert_contain(block, "returns:");
+    assert_contain(block, "returns: ret.a = 1  (S::a)");
     assert_not_contain(block, "mutates:");
 }
 
@@ -740,8 +741,8 @@ fn mutation_by_value_param_now_reports_ret() {
 fn mutation_constructor_reports_ret_fields() {
     let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
     let block = mutation_block(&output, "S::new");
-    assert_contain(block, "returns: ret.a = 0");
-    assert_contain(block, "returns: ret.b = 0");
+    assert_contain(block, "returns: ret.a = 0  (S::a)");
+    assert_contain(block, "returns: ret.b = 0  (S::b)");
     assert_not_contain(block, "mutates:");
 }
 
@@ -886,9 +887,8 @@ fn mutation_json_fields() {
 fn mutation_aggregate_write_is_field_sensitive() {
     let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
     let block = mutation_block(&output, "whole_and_field");
-    // Task 2 keeps the text report unchanged (values are JSON-only until
-    // Task 3), so only the field fact is asserted here. Aggregate literals
-    // decompose into field facts, so no whole-place key exists.
+    // Aggregate literals decompose into field facts, so no whole-place key
+    // exists; the assertion below checks the field fact's value is rendered.
     assert_contain(block, "mutates: *p.x");
     assert_not_contain(block, "mutates: *p\n");
 }
@@ -915,15 +915,17 @@ fn mutation_ret_values_and_pointees() {
     let block = mutation_block(&output, "identity");
     assert_contain(block, "returns: ret = x");
     let block = mutation_block(&output, "S::make_pair");
-    assert_contain(block, "returns: ret.x = self.a");
-    assert_contain(block, "returns: ret.y = 0");
+    assert_contain(block, "returns: ret.x = self.a  (Pair::x)");
+    assert_contain(block, "returns: ret.y = 0  (Pair::y)");
 }
 
 #[test]
 fn mutation_field_ptr_addr_of() {
     let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
     let block = mutation_block(&output, "S::field_ptr");
-    assert_contain(block, "returns: ret = &mut self.a");
+    // Whole `ret` has no type chain of its own: the suffix comes from the
+    // single distinct AddrOf target.
+    assert_contain(block, "returns: ret = &mut self.a  (S::a)");
     assert_not_contain(block, "ret -> self.a");
 }
 

@@ -296,6 +296,29 @@ impl<'tcx> MutationAnalyzer<'tcx> {
         )
     }
 
+    /// Field-chain suffix for a ret value line: normally the fact place's own
+    /// chain. A whole-`ret` fact has no chain of its own, so it borrows the
+    /// chain of its single distinct `AddrOf` target; with multiple distinct
+    /// targets the suffix is ambiguous and omitted.
+    fn ret_value_suffix(&self, api: DefId, place: &Place<'tcx>, value: &ValueSet<'tcx>) -> String {
+        let suffix = self.chain_suffix(api, place);
+        if !suffix.is_empty() || !place.projection.is_empty() {
+            return suffix;
+        }
+        let mut targets: FxHashSet<Place<'tcx>> = FxHashSet::default();
+        for e in value.candidates() {
+            if let CNumExpr::AddrOf { place, .. } = e {
+                targets.insert(place);
+            }
+        }
+        if targets.len() == 1 {
+            let target = targets.into_iter().next().expect("one target");
+            self.chain_suffix(api, &target)
+        } else {
+            String::new()
+        }
+    }
+
     fn emit_text(&self) {
         let mut out = String::from("Mutation Report:\n");
         for (api, summary) in &self.report {
@@ -331,9 +354,10 @@ impl<'tcx> MutationAnalyzer<'tcx> {
                 .collect();
             for (p, v) in &rets {
                 out.push_str(&format!(
-                    "  returns: {} = {}\n",
+                    "  returns: {} = {}{}\n",
                     self.render_place(*api, p),
-                    self.render_value(*api, v)
+                    self.render_value(*api, v),
+                    self.ret_value_suffix(*api, p, v)
                 ));
             }
             // Pointee lines only for ret-derives not implied by an AddrOf
