@@ -112,6 +112,8 @@ pub(crate) enum NumericBinOp {
     BitAnd,
     BitOr,
     BitXor,
+    Shl,
+    Shr,
 }
 
 #[derive(Clone, Copy, Debug)]
