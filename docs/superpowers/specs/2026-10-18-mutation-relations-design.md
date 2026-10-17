@@ -53,6 +53,8 @@ pub(crate) enum CNumExpr<'tcx> {
     /// 无法给出精确值表达式；列表是该值的数据依赖入口 place。
     /// 规范化：先用 FxHashSet 去重，再按 (local, 投影 Debug 串) 稳定排序；
     /// 空列表 = 完全未知。
+    /// `Depend` 只在输出物化时由 `ValueSet.impact` 构造，不参与 dataflow
+    /// 热路径。
     Depend(Vec<Place<'tcx>>),
 }
 
