@@ -59,11 +59,29 @@ impl Drop for LockGuard {
 }
 
 #[inline(always)]
-fn run_with_args(dir: &str, args: &[&str]) -> String {
+fn run_with_env(dir: &str, args: &[&str], env: &[(&str, &str)]) -> String {
     let project_path = project_path(dir);
     let _lock = LockGuard::new(project_path.join(".rapx-test.lock"));
 
+    // Cargo's fingerprint does not include the rapx binary itself; touch the
+    // fixture source so the analysis actually reruns instead of silently
+    // hitting a fresh cache and producing no output.
+    for src in ["src/lib.rs", "src/main.rs"] {
+        let src = project_path.join(src);
+        if src.exists() {
+            std::fs::File::options()
+                .write(true)
+                .open(&src)
+                .expect("open fixture src failed")
+                .set_modified(std::time::SystemTime::now())
+                .expect("touch fixture src failed");
+        }
+    }
+
     let mut command = cargo_rapx_command();
+    for (key, value) in env {
+        command.env(key, value);
+    }
     let output = command
         .args(args)
         .current_dir(&project_path)
@@ -73,6 +91,11 @@ fn run_with_args(dir: &str, args: &[&str]) -> String {
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     assert_no_parse_error(&stderr);
     stderr
+}
+
+#[inline(always)]
+fn run_with_args(dir: &str, args: &[&str]) -> String {
+    run_with_env(dir, args, &[])
 }
 
 /// Every test case runs through `run_with_args`; a RAPx attribute that fails to
@@ -243,8 +266,7 @@ const CMD_ANALYZE_CONTRACT_GLOB: &[&str] = &["analyze", "contract", "--glob", "*
 const CMD_ANALYZE_CONTRACT_DUMP: &[&str] = &["analyze", "contract", "--dump", "api_contracts.json"];
 const CMD_ANALYZE_MUTATION: &[&str] = &["analyze", "mutation"];
 const CMD_ANALYZE_MUTATION_GLOB: &[&str] = &["analyze", "mutation", "--glob", "*direct*"];
-const CMD_ANALYZE_MUTATION_DUMP: &[&str] =
-    &["analyze", "mutation", "--dump", "api_mutations.json"];
+const CMD_ANALYZE_MUTATION_DUMP: &[&str] = &["analyze", "mutation", "--dump", "api_mutations.json"];
 const CMD_VERIFY_SCAN: &[&str] = &["verify", "--mode", "scan"];
 
 // ── Verify backend ──────────────────────────────────────────────
@@ -464,4 +486,39 @@ fn test_lifesonar_opaque_type() {
 fn test_lifesonar_reexport() {
     let _ = run_with_args("testgen/reexport", TESTGEN_CMD);
     assert_lifesonar_result(project_path("testgen/reexport"));
+}
+
+/// Mutation tracking: field-sensitive records distinguish `.a` from `.b`, and
+/// the return value of `make` is recorded as the origin of the whole variable.
+#[test]
+fn test_testgen_mutation_info_fields() {
+    let output = run_with_env(
+        "testgen/mutation-info",
+        TESTGEN_CMD,
+        &[(
+            "RAPX_TESTGEN_SCRIPT",
+            "let v0 = make(); set_a(v0); set_b(v0)",
+        )],
+    );
+    assert_contain(
+        &output,
+        "[mutation-info] v1: [] => make@ret, [0] => set_a@arg1, [1] => set_b@arg1",
+    );
+}
+
+/// Mutation tracking: a whole-pointee write overwrites all field-level records
+/// under it (parent write absorbs child records).
+#[test]
+fn test_testgen_mutation_info_overwrite() {
+    let output = run_with_env(
+        "testgen/mutation-info",
+        TESTGEN_CMD,
+        &[(
+            "RAPX_TESTGEN_SCRIPT",
+            "let v0 = make(); set_a(v0); set_b(v0); set_whole(v0)",
+        )],
+    );
+    assert_contain(&output, "[mutation-info] v1: [] => set_whole@arg1");
+    assert_not_contain(&output, "set_a@arg1");
+    assert_not_contain(&output, "make@ret");
 }
