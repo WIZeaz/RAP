@@ -1442,7 +1442,8 @@ fn mutation_relation_text() {
     let block = mutation_block(&output, "S::choose");
     assert_contain(block, "mutates: self.a = src.x | src.y");
     let block = mutation_block(&output, "S::maybe_write");
-    assert_contain(block, "mutates: self.a = self.a | 1");
+    // render_value sorts rendered candidates, so the constant precedes the place.
+    assert_contain(block, "mutates: self.a = 1 | self.a");
 }
 
 #[test]
