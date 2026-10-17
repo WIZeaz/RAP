@@ -8,19 +8,36 @@ use rustc_middle::ty::TyCtxt;
 use crate::analysis::alias::adt_from_ty;
 use crate::helpers::name::get_cleaned_def_path_name;
 
-/// A template place: start from parameter `base` (0-indexed), optionally
-/// deref once, then optionally descend the transparent-wrapper `value` chain.
+/// A template place: start from parameter `base` (0-indexed) or the return
+/// place (`ret`), optionally deref once, then optionally descend the
+/// transparent-wrapper `value` chain.
 ///
 /// `value_chain` targets the *wrapped value* (`T`), not a fixed field index:
 /// from the current ADT it repeatedly follows the `value` field through
 /// `Cell` / `RefCell` / `UnsafeCell` until the type is no longer a wrapper.
 /// This keeps the target on the innermost `T` regardless of the wrappers'
 /// internal field layout (e.g. `RefCell`'s `value` is field 1, not 0).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PlaceTemplate {
     pub base: usize,
+    pub ret: bool,
     pub deref: bool,
     pub value_chain: bool,
+}
+
+/// Value relation template attached to a write or to the return place.
+#[derive(Clone, Debug)]
+pub(crate) enum ValueTemplate {
+    /// The value of parameter `k` (0-indexed) as-is.
+    Arg(usize),
+    /// `*arg_k` — the pointee of parameter `k`.
+    Pointee(usize),
+    /// The transparently wrapped value of `arg_k` (e.g. `(*arg_k).value`).
+    WrappedValue(usize),
+    /// A pointer to the transparently wrapped value of `arg_k`.
+    AddrOfWrappedValue(usize),
+    /// Dependency set built from template places.
+    Depend(Vec<PlaceTemplate>),
 }
 
 /// Hand-written summary template for one known function.
@@ -28,11 +45,22 @@ pub(crate) struct PlaceTemplate {
 pub(crate) struct TableEntry {
     pub writes: Vec<PlaceTemplate>,
     pub ret_derives: Vec<PlaceTemplate>,
+    pub values: Vec<(PlaceTemplate, ValueTemplate)>,
 }
 
 const fn t(base: usize, deref: bool, value_chain: bool) -> PlaceTemplate {
     PlaceTemplate {
         base,
+        ret: false,
+        deref,
+        value_chain,
+    }
+}
+
+const fn tr(deref: bool, value_chain: bool) -> PlaceTemplate {
+    PlaceTemplate {
+        base: 0,
+        ret: true,
         deref,
         value_chain,
     }
@@ -52,9 +80,18 @@ const W_VALUE01: &[PlaceTemplate] = &[t(0, true, true), t(1, true, true)];
 const W_POINTEE1: &[PlaceTemplate] = &[t(1, true, false)];
 
 fn entry(writes: &'static [PlaceTemplate], ret_derives: &'static [PlaceTemplate]) -> TableEntry {
+    entry_v(writes, ret_derives, Vec::new())
+}
+
+fn entry_v(
+    writes: &'static [PlaceTemplate],
+    ret_derives: &'static [PlaceTemplate],
+    values: Vec<(PlaceTemplate, ValueTemplate)>,
+) -> TableEntry {
     TableEntry {
         writes: writes.to_vec(),
         ret_derives: ret_derives.to_vec(),
+        values,
     }
 }
 
@@ -83,40 +120,130 @@ fn path_candidates(path: &str) -> Vec<String> {
 /// 抹掉类型段），两者的语义不同，故不在此处理，见 `lookup` 的按 self 类型区分。
 fn exact_entry(path: &str) -> Option<TableEntry> {
     Some(match path {
-        // 内部可变性写（Cell::replace 与 RefCell::replace 模板相同）
-        "core::cell::set" | "core::cell::replace" => entry(W_VALUE0, &[]),
+        // 内部可变性写：`set` 只写入；`replace` 还返回旧值。
+        // `replace` 另在 alloc 路径下出现（cleaned path 的归一化变体）。
+        "core::cell::set" => entry_v(
+            W_VALUE0,
+            &[],
+            vec![(t(0, true, true), ValueTemplate::Arg(1))],
+        ),
+        "core::cell::replace" | "alloc::cell::replace" => entry_v(
+            W_VALUE0,
+            &[],
+            vec![
+                (t(0, true, true), ValueTemplate::Arg(1)),
+                (tr(false, false), ValueTemplate::WrappedValue(0)),
+            ],
+        ),
         // Cell::swap 与 RefCell::swap 模板相同：两个 cell 的值互换
-        "core::cell::swap" => entry(W_VALUE01, &[]),
+        "core::cell::swap" => entry_v(
+            W_VALUE01,
+            &[],
+            vec![
+                (t(0, true, true), ValueTemplate::WrappedValue(1)),
+                (t(1, true, true), ValueTemplate::WrappedValue(0)),
+            ],
+        ),
         // 内部可变性访问器（返回指向被包裹值 T 的指针）
-        "core::cell::as_ptr" => entry(&[], R_VALUE0), // Cell::as_ptr
-        "core::cell::get_mut" => entry(&[], R_VALUE0), // Cell::get_mut / RefCell::get_mut
-        "core::cell::borrow" | "core::cell::borrow_mut" => entry(&[], R_VALUE0),
-        "alloc::rc::make_mut" | "alloc::rc::get_mut" => entry(&[], R_POINTEE0),
-        "alloc::sync::make_mut" | "alloc::sync::get_mut" => entry(&[], R_POINTEE0),
+        "core::cell::as_ptr" => entry_v(
+            &[],
+            R_VALUE0, // Cell::as_ptr
+            vec![(tr(false, false), ValueTemplate::AddrOfWrappedValue(0))],
+        ),
+        "core::cell::get_mut" => entry_v(
+            &[],
+            R_VALUE0, // Cell::get_mut / RefCell::get_mut
+            vec![(tr(false, false), ValueTemplate::AddrOfWrappedValue(0))],
+        ),
+        // guard 结构体仅知指向容器（索引/内部布局未知）
+        "core::cell::borrow" | "core::cell::borrow_mut" => entry_v(
+            &[],
+            R_VALUE0,
+            vec![(
+                tr(false, false),
+                ValueTemplate::Depend(vec![t(0, true, false)]),
+            )],
+        ),
+        // Rc/Arc: 引用指向 Rc 堆内容，地址不是 `&(*arg0)`；get_mut 还返回 Option
+        "alloc::rc::make_mut" | "alloc::rc::get_mut" => entry_v(
+            &[],
+            R_POINTEE0,
+            vec![(
+                tr(false, false),
+                ValueTemplate::Depend(vec![t(0, true, false)]),
+            )],
+        ),
+        "alloc::sync::make_mut" | "alloc::sync::get_mut" => entry_v(
+            &[],
+            R_POINTEE0,
+            vec![(
+                tr(false, false),
+                ValueTemplate::Depend(vec![t(0, true, false)]),
+            )],
+        ),
         // 裸写/交换原语
-        "core::ptr::write" | "core::ptr::mut_ptr::write" => entry(W_POINTEE0, &[]),
-        "core::ptr::write_volatile" | "core::ptr::mut_ptr::write_volatile" => {
-            entry(W_POINTEE0, &[])
-        }
-        "core::ptr::swap" | "core::ptr::mut_ptr::swap" | "core::mem::swap" => {
-            entry(W_POINTEE01, &[])
-        }
-        "core::ptr::copy" | "core::ptr::copy_nonoverlapping" => entry(W_POINTEE1, &[]),
-        "core::mem::replace" => entry(W_POINTEE0, &[]),
+        "core::ptr::write" | "core::ptr::mut_ptr::write" => entry_v(
+            W_POINTEE0,
+            &[],
+            vec![(t(0, true, false), ValueTemplate::Arg(1))],
+        ),
+        "core::ptr::write_volatile" | "core::ptr::mut_ptr::write_volatile" => entry_v(
+            W_POINTEE0,
+            &[],
+            vec![(t(0, true, false), ValueTemplate::Arg(1))],
+        ),
+        "core::ptr::swap" | "core::ptr::mut_ptr::swap" | "core::mem::swap" => entry_v(
+            W_POINTEE01,
+            &[],
+            vec![
+                (t(0, true, false), ValueTemplate::Pointee(1)),
+                (t(1, true, false), ValueTemplate::Pointee(0)),
+            ],
+        ),
+        "core::ptr::copy" | "core::ptr::copy_nonoverlapping" => entry_v(
+            W_POINTEE1,
+            &[],
+            vec![(
+                t(1, true, false),
+                ValueTemplate::Depend(vec![t(0, true, false), t(1, true, false)]),
+            )],
+        ),
+        "core::mem::replace" => entry_v(
+            W_POINTEE0,
+            &[],
+            vec![
+                (t(0, true, false), ValueTemplate::Arg(1)),
+                (tr(false, false), ValueTemplate::Pointee(0)),
+            ],
+        ),
         // 索引访问器（配合截断近似）：返回指向 *arg0（切片/容器）元素的指针。
         // `[T]::get_mut`/`get_unchecked_mut`/`first_mut`/`last_mut` 的 impl 段在
         // cleaned path 里被 c2/c3 归一化抹掉；`Vec::get_unchecked_mut` 同理。
+        // 返回 `Option`，且索引未知：只知指向容器。
         "core::slice::get_mut"
         | "core::slice::get_unchecked_mut"
         | "core::slice::first_mut"
         | "core::slice::last_mut"
-        | "alloc::vec::get_unchecked_mut" => entry(&[], R_POINTEE0),
+        | "alloc::vec::get_unchecked_mut" => entry_v(
+            &[],
+            R_POINTEE0,
+            vec![(
+                tr(false, false),
+                ValueTemplate::Depend(vec![t(0, true, false)]),
+            )],
+        ),
         // 原子操作（C2(b)）：Atomic*::{store, swap, fetch_*, compare_exchange*}。
-        // 全部只写 `*arg0`（自身内存）；c3 归一化抹掉类型段，所有 Atomic*
-        // 类型折叠为同一键（与 core::cell::* 行同理）。free fn
-        // `atomic_store`/`atomic_swap`（core 私有原语）同模板。
-        "core::sync::atomic::store"
-        | "core::sync::atomic::swap"
+        // c3 归一化抹掉类型段，所有 Atomic* 类型折叠为同一键（与
+        // core::cell::* 行同理）。free fn `atomic_store`/`atomic_swap`
+        // （core 私有原语）同模板。
+        // store 写入参数值；swap/fetch/compare_exchange 保守地依赖自身内存
+        // （返回旧值，且 compare_exchange 可能不写）。
+        "core::sync::atomic::store" | "core::sync::atomic::atomic_store" => entry_v(
+            W_POINTEE0,
+            &[],
+            vec![(t(0, true, false), ValueTemplate::Arg(1))],
+        ),
+        "core::sync::atomic::swap"
         | "core::sync::atomic::fetch_add"
         | "core::sync::atomic::fetch_sub"
         | "core::sync::atomic::fetch_and"
@@ -124,8 +251,14 @@ fn exact_entry(path: &str) -> Option<TableEntry> {
         | "core::sync::atomic::fetch_xor"
         | "core::sync::atomic::compare_exchange"
         | "core::sync::atomic::compare_exchange_weak"
-        | "core::sync::atomic::atomic_store"
-        | "core::sync::atomic::atomic_swap" => entry(W_POINTEE0, &[]),
+        | "core::sync::atomic::atomic_swap" => entry_v(
+            W_POINTEE0,
+            &[],
+            vec![(
+                t(0, true, false),
+                ValueTemplate::Depend(vec![t(0, true, false)]),
+            )],
+        ),
         _ => return None,
     })
 }
@@ -140,7 +273,11 @@ pub(crate) fn lookup(tcx: TyCtxt<'_>, def_id: DefId) -> Option<TableEntry> {
         // 落到 MIR（纯读，不产生 writes），避免把 copy 的写入误判为 self.cell。
         if cand == "core::cell::get" {
             if impl_self_is(tcx, def_id, "core::cell::UnsafeCell") {
-                return Some(entry(&[], R_VALUE0));
+                return Some(entry_v(
+                    &[],
+                    R_VALUE0,
+                    vec![(tr(false, false), ValueTemplate::AddrOfWrappedValue(0))],
+                ));
             }
             continue;
         }
@@ -196,7 +333,15 @@ fn trait_fallback(tcx: TyCtxt<'_>, def_id: DefId) -> Option<TableEntry> {
     }
     let name = tcx.item_name(def_id);
     if matches!(name.as_str(), "index" | "index_mut" | "deref" | "deref_mut") {
-        Some(entry(&[], R_POINTEE0))
+        // 索引未知：只知道返回值指向容器（*arg0）。
+        Some(entry_v(
+            &[],
+            R_POINTEE0,
+            vec![(
+                tr(false, false),
+                ValueTemplate::Depend(vec![t(0, true, false)]),
+            )],
+        ))
     } else {
         None
     }

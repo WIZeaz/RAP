@@ -4,12 +4,12 @@ use rustc_abi::FieldIdx;
 use rustc_hash::{FxHashMap, FxHashSet};
 use rustc_hir::def_id::DefId;
 use rustc_middle::mir::{Local, Place, PlaceElem};
-use rustc_middle::ty::{GenericArgsRef, Ty, TyCtxt, TyKind};
+use rustc_middle::ty::{GenericArgsRef, Mutability, Ty, TyCtxt, TyKind};
 use serde::Serialize;
 
-use super::table::{PlaceTemplate, TableEntry};
+use super::table::{PlaceTemplate, TableEntry, ValueTemplate};
 use crate::analysis::alias::adt_from_ty;
-use crate::analysis::api_contracts::contract::CNumExpr;
+use crate::analysis::api_contracts::contract::{AddrKind, CNumExpr};
 
 #[cfg(not(rapx_has_skip_norm_wip))]
 use crate::compat::SkipNormWip;
@@ -379,6 +379,30 @@ pub(crate) fn is_transparent_wrapper(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
     )
 }
 
+/// 从给定 local 与起始类型出发，构建模板的投影链（Deref + 透明包装值链）。
+fn template_place<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    local: Local,
+    mut ty: Ty<'tcx>,
+    deref: bool,
+    value_chain: bool,
+) -> Option<Place<'tcx>> {
+    let mut elems: Vec<PlaceElem<'tcx>> = Vec::new();
+    if deref {
+        ty = peel_ptr(ty)?;
+        elems.push(PlaceElem::Deref);
+    }
+    if value_chain {
+        // 沿透明包装的 `value` 字段逐层下降，落到内部 T；非包装类型正常止步；
+        // 包装上缺 `value` 字段则模板实例化失败（unresolved_place）。
+        elems.extend(value_chain_elems(tcx, ty)?);
+    }
+    Some(Place {
+        local,
+        projection: tcx.mk_place_elems(&elems),
+    })
+}
+
 /// 把模板实例化为 callee frame 的 Place（Field 投影需要真实 Ty）。
 fn instantiate_template<'tcx>(
     tcx: TyCtxt<'tcx>,
@@ -393,29 +417,99 @@ fn instantiate_template<'tcx>(
         .fn_sig(callee)
         .instantiate(tcx, callee_args)
         .skip_norm_wip();
-    let inputs = sig.inputs().skip_binder();
-    let mut ty = *inputs.get(t.base)?;
-    let mut elems: Vec<PlaceElem<'tcx>> = Vec::new();
-    if t.deref {
-        ty = peel_ptr(ty)?;
-        elems.push(PlaceElem::Deref);
+    // `ret` 模板从返回类型出发、落在 `_0`；其余从第 `base` 个入参出发。
+    let (local, ty) = if t.ret {
+        (Local::from_usize(0), sig.output().skip_binder())
+    } else {
+        (
+            Local::from_usize(t.base + 1),
+            *sig.inputs().skip_binder().get(t.base)?,
+        )
+    };
+    template_place(tcx, local, ty, t.deref, t.value_chain)
+}
+
+/// 透明包装的 `value` 字段逐层下降投影（不含 Deref）。
+fn value_chain_elems<'tcx>(tcx: TyCtxt<'tcx>, mut ty: Ty<'tcx>) -> Option<Vec<PlaceElem<'tcx>>> {
+    let mut elems = Vec::new();
+    while let Some((adt_did, _)) = adt_from_ty(ty) {
+        if !is_transparent_wrapper(tcx, adt_did) {
+            break;
+        }
+        let (idx, fty) = transparent_value_field(tcx, ty)?;
+        elems.push(PlaceElem::Field(idx, fty));
+        ty = fty;
     }
-    if t.value_chain {
-        // 沿透明包装的 `value` 字段逐层下降，落到内部 T；非包装类型正常止步；
-        // 包装上缺 `value` 字段则模板实例化失败（unresolved_place）。
-        while let Some((adt_did, _)) = adt_from_ty(ty) {
-            if !is_transparent_wrapper(tcx, adt_did) {
-                break;
+    Some(elems)
+}
+
+/// 由入参类型解出透明包装值链上的完整投影（含首个 Deref）：
+/// `arg_k -> *arg_k -> (*arg_k).value...`。
+fn wrapped_value_elems<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Vec<PlaceElem<'tcx>>> {
+    let ty = peel_ptr(ty)?;
+    let mut elems = vec![PlaceElem::Deref];
+    elems.extend(value_chain_elems(tcx, ty)?);
+    Some(elems)
+}
+
+/// 地址种类取自 callee 返回类型。
+fn addr_kind(out: Ty<'_>) -> AddrKind {
+    match out.kind() {
+        TyKind::RawPtr(_, Mutability::Mut) => AddrKind::RawMut,
+        TyKind::RawPtr(_, _) => AddrKind::RawConst,
+        TyKind::Ref(_, _, Mutability::Mut) => AddrKind::Mut,
+        _ => AddrKind::Shared,
+    }
+}
+
+/// 实例化值模板：结果是 callee frame 中代表该关系的 `ValueSet`。
+fn instantiate_value<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    callee: DefId,
+    callee_args: GenericArgsRef<'tcx>,
+    v: &ValueTemplate,
+) -> Option<ValueSet<'tcx>> {
+    let sig = tcx
+        .fn_sig(callee)
+        .instantiate(tcx, callee_args)
+        .skip_norm_wip();
+    match v {
+        ValueTemplate::Arg(k) => Some(ValueSet::from_place(Place {
+            local: Local::from_usize(k + 1),
+            projection: tcx.mk_place_elems(&[]),
+        })),
+        ValueTemplate::Pointee(k) => Some(ValueSet::from_place(Place {
+            local: Local::from_usize(k + 1),
+            projection: tcx.mk_place_elems(&[PlaceElem::Deref]),
+        })),
+        ValueTemplate::WrappedValue(k) => {
+            let ty = *sig.inputs().skip_binder().get(*k)?;
+            let elems = wrapped_value_elems(tcx, ty)?;
+            Some(ValueSet::from_place(Place {
+                local: Local::from_usize(k + 1),
+                projection: tcx.mk_place_elems(&elems),
+            }))
+        }
+        ValueTemplate::AddrOfWrappedValue(k) => {
+            let ty = *sig.inputs().skip_binder().get(*k)?;
+            let elems = wrapped_value_elems(tcx, ty)?;
+            let place = Place {
+                local: Local::from_usize(k + 1),
+                projection: tcx.mk_place_elems(&elems),
+            };
+            Some(ValueSet::from_expr(CNumExpr::AddrOf {
+                place,
+                kind: addr_kind(sig.output().skip_binder()),
+            }))
+        }
+        ValueTemplate::Depend(ts) => {
+            let mut places = Vec::new();
+            for t in ts {
+                places.push(instantiate_template(tcx, callee, callee_args, t)?);
             }
-            let (idx, fty) = transparent_value_field(tcx, ty)?;
-            elems.push(PlaceElem::Field(idx, fty));
-            ty = fty;
+            Some(ValueSet::unknown(FxHashSet::from_iter(places)))
         }
     }
-    Some(Place {
-        local: Local::from_usize(t.base + 1),
-        projection: tcx.mk_place_elems(&elems),
-    })
 }
 
 /// 表条目 → callee frame 的 MutationSummary。
@@ -427,10 +521,38 @@ pub(crate) fn instantiate_templates<'tcx>(
 ) -> MutationSummary<'tcx> {
     let mut out = MutationSummary::default();
     for t in &entry.writes {
-        match instantiate_template(tcx, callee, callee_args, t) {
-            Some(p) => {
-                out.values
-                    .insert(p, ValueSet::unknown(FxHashSet::from_iter([p])));
+        let Some(p) = instantiate_template(tcx, callee, callee_args, t) else {
+            out.flags.unresolved_place = true;
+            continue;
+        };
+        // 显式值模板优先；无模板时退化为“写入目标依赖自身”。
+        let value = match entry.values.iter().find(|(pt, _)| pt == t) {
+            Some((_, vt)) => match instantiate_value(tcx, callee, callee_args, vt) {
+                Some(v) => v,
+                None => {
+                    out.flags.unresolved_place = true;
+                    ValueSet::unknown(FxHashSet::from_iter([p]))
+                }
+            },
+            None => ValueSet::unknown(FxHashSet::from_iter([p])),
+        };
+        out.values.insert(p, value);
+    }
+    // ret 模板的值落在 `_0`（返回 place）。
+    for (pt, vt) in &entry.values {
+        if !pt.ret {
+            continue;
+        }
+        let place = match instantiate_template(tcx, callee, callee_args, pt) {
+            Some(p) => p,
+            None => {
+                out.flags.unresolved_place = true;
+                continue;
+            }
+        };
+        match instantiate_value(tcx, callee, callee_args, vt) {
+            Some(v) => {
+                out.values.insert(place, v);
             }
             None => out.flags.unresolved_place = true,
         }

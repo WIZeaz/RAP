@@ -801,21 +801,46 @@ fn mutation_dump_json_creates_file() {
 fn mutation_cell_set_via_table() {
     let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
     let block = mutation_block(&output, "S::cell_set");
-    assert_contain(block, "mutates: self.cell");
+    assert_contain(block, "mutates: self.cell = 1");
 }
 
 #[test]
 fn mutation_refcell_write_via_table() {
     let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
     let block = mutation_block(&output, "S::refcell_write");
-    assert_contain(block, "mutates: self.refcell");
+    assert_contain(block, "mutates: self.refcell = 1");
 }
 
 #[test]
 fn mutation_cell_as_ptr_write() {
     let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
     let block = mutation_block(&output, "S::cell_as_ptr_write");
-    assert_contain(block, "mutates: self.cell");
+    assert_contain(block, "mutates: self.cell = 1");
+}
+
+#[test]
+fn mutation_table_value_relations() {
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    assert_contain(
+        mutation_block(&output, "S::cell_set"),
+        "mutates: self.cell = 1",
+    );
+    assert_contain(
+        mutation_block(&output, "S::refcell_write"),
+        "mutates: self.refcell = 1",
+    );
+    assert_contain(
+        mutation_block(&output, "S::cell_as_ptr_write"),
+        "mutates: self.cell = 1",
+    );
+    assert_contain(
+        mutation_block(&output, "atomic_store_api"),
+        "mutates: *a = 1",
+    );
+    assert_contain(
+        mutation_block(&output, "atomic_swap_api"),
+        "mutates: *a = Depend([*a])",
+    );
 }
 
 #[test]
@@ -863,10 +888,7 @@ fn mutation_type_level_chain_text() {
     assert_contain(block, "mutates: self.a = 1  (S::a)");
     // Cell 字段的 UnsafeCell 尾跳被折叠：不出现 self.cell.value
     let cell_block = mutation_block(&output, "S::cell_set");
-    assert_contain(
-        cell_block,
-        "mutates: self.cell = Depend([self.cell])  (S::cell)",
-    );
+    assert_contain(cell_block, "mutates: self.cell = 1  (S::cell)");
     assert_not_contain(cell_block, ".value");
 }
 
@@ -1066,14 +1088,14 @@ fn mutation_atomic_store_via_table() {
     // report a write to `*a` (not silently no-op).
     let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
     let block = mutation_block(&output, "atomic_store_api");
-    assert_contain(block, "mutates: *a");
+    assert_contain(block, "mutates: *a = 1");
 }
 
 #[test]
 fn mutation_atomic_swap_via_table() {
     let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
     let block = mutation_block(&output, "atomic_swap_api");
-    assert_contain(block, "mutates: *a");
+    assert_contain(block, "mutates: *a = Depend([*a])");
 }
 
 #[test]

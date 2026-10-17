@@ -84,7 +84,7 @@
         "unknown_callee": false,
         "unresolved_place": false,
         "unsupported_rvalue": false,
-        "widened": true
+        "widened": false
       },
       "mutations": [
         {
@@ -96,7 +96,7 @@
               "index": 2
             }
           ],
-          "value": "Depend([self.cell])"
+          "value": "1"
         }
       ],
       "returns": []
@@ -885,13 +885,13 @@
         "unknown_callee": false,
         "unresolved_place": false,
         "unsupported_rvalue": false,
-        "widened": true
+        "widened": false
       },
       "mutations": [
         {
           "place": "*a",
           "fields": [],
-          "value": "Depend([*a])"
+          "value": "1"
         }
       ],
       "returns": []

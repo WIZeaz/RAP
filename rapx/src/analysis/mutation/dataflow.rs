@@ -308,9 +308,12 @@ impl<'tcx> Analysis<'tcx> for MutationDataflow<'_, 'tcx> {
 
         // Argument value relations in the caller frame. Read before the
         // destination is invalidated (an argument may name the destination).
+        // Constant operands keep their value too: table templates such as
+        // `ValueTemplate::Arg(k)` must propagate a literal to the callee write
+        // (`Cell::set(1)` -> `mutates: self.cell = 1`).
         let actual_values: Vec<Option<ValueSet<'tcx>>> = args
             .iter()
-            .map(|a| a.node.place().map(|p| self.read(state, &p)))
+            .map(|a| Some(self.eval_operand(state, &a.node)))
             .collect();
         let actual_places: Vec<Option<Place<'tcx>>> = args.iter().map(|a| a.node.place()).collect();
         let arg_deps: FxHashSet<Place<'tcx>> = actual_values
