@@ -130,8 +130,9 @@ call 处的写目标解析只对 Deref-leading place 使用该集合（`*ret`、
     `MAX_EXPR_DEPTH = 8`：丢弃 `exprs`，把被丢弃候选的叶子 place 并入 `impact`，
     置 `widened = true`。
   - 一旦 `widened`，后续不再恢复精确候选（单调、防振荡）。
-- 输出候选：`exprs`；若 `widened` 或 `exprs` 为空，再追加
-  `CNumExpr::Depend(impact 哈希去重 + 稳定排序)`。
+- 输出候选：`exprs`；若 `widened`、`exprs` 为空，或 `impact` 非空，再追加
+  `CNumExpr::Depend(impact 哈希去重 + 稳定排序)`（精确候选与依赖集并存时两者都输出，
+  保证依赖信息不被丢弃）。
 - `is_precise()`（输出层吸收判定）= `!widened && !exprs.is_empty() && impact.is_empty()`。
 
 ### 叶子与依赖
@@ -245,6 +246,7 @@ fn rebind(mut p: &mut u32, q: &mut u32) { p = q; *p = 1; }
 1. store 精确命中 → 该值。
 2. 无精确键时按同 local 最长前缀键投影（规则同 `read_direct`）。
 3. 同 local 仅有更长键 → `Depend(这些键的 deps ∪ {place})`（有部分信息但整体不可表达）。
+   例外：更长键的后缀含 `Deref` 时跳过（它描述指针的 pointee，不约束指针本身的值）。
 4. 投影**不含 Deref** 且 `local ∈ 1..=arg_count` → identity `{ Place(place) }`。
 5. 投影**含首个 Deref**：设 `base = place[..i]`、`rest = place[i+1..]`，
    `bv = read(base)`，对每个候选：
@@ -371,7 +373,9 @@ else:
    - 对每个 `(P, V)`，`values[P] = sanitize(V)`；
    - 整体 local 的 move/copy（如 `_0 = move x`）若源仅有字段事实，按字段复制到
      目标（`copy_field_facts`）；这是对聚合临时变量 lowering 的精确化，读规则 3
-     仅在源无字段事实时回退为 `Depend`。
+     仅在源无字段事实时回退为 `Depend`。该路径同样适用于 deref destination
+     （如 `(*p) = move x`）；解析到空 `Places`（逃逸 marker）时置
+     `unresolved_place`。
 4. **生存规则** `sanitize(V)`：
    - 精确候选的 `leaves` 必须全部是签名根（`local ∈ 1..=arg_count`）；
      否则丢弃该候选，并把其后缀根 place 并入 `impact`；
@@ -381,6 +385,8 @@ else:
      `ValueSet::unknown([])`（保证每个事实至少有一个候选）。
 5. `ret_derives`：
    - 表/调用链传入的集合（summary 组装时由 query 层带入）；
+   - 并入 `joined.derivation[Local::ZERO]`（call transfer 代入到返回值的 pointee），
+     这是 guard wrapper 的 `returns: ret -> ...` 来源；
    - 对本函数 ret 事实中的精确候选 `Place(q)`（指针型）加入 `pointee(q)`；
      `AddrOf{place:q}` 加入 `q`；
    - 投影帽 `MAX_PROJ_LEN` 同样适用。
@@ -461,7 +467,8 @@ API: my::inc:
   （如 `ret = &mut self.a  (S::a)`）；多个不同 `AddrOf` 目标时不补后缀。
 - 多个候选用 ` | ` 连接。
 - 表达式渲染复用 mutation 自己的 `render_place`（参数名、透明包装折叠、指针包裹折叠）。
-- 运算符渲染：`+ - * / % & | ^ << >>`，`min/max` 为函数形式，括号按优先级补全。
+- 运算符渲染：`+ - * / % & | ^ << >>`；嵌套 `Binary` 操作数保守加括号
+  （如 `(a + 1) * 2`、`0 - (a + b)`），避免歧义。
 - `AddrOf`：`&place` / `&mut place` / `&raw const place` / `&raw mut place`。
 - `Depend`：`Depend([p1, p2])`；空列表渲染为 `Depend([])`。
 
