@@ -31,7 +31,7 @@
 | 表达式层位置 | mutation 模块内部，与 derivation/store 同一个 fixpoint |
 | `writes` / `write_values` | summary 合并为 `values`；domain 不再单独维护 `writes`，写集合由 store 键推导 |
 | ret | `values` 中 local==0 的键；单独输出为 `returns:` 段 |
-| `ret_derives` | 保留（pointee/alias 目标集），输出在 `returns` 段 |
+| `ret_derives` | 保留（`*ret` 的 Deref 目标集），输出在 `returns` 段 |
 | 影响集 | 仅数据依赖，不含控制依赖 |
 | 非 SSA | 流敏感 kill+重新播种；新增 `rebound` 修复参数重赋值的目标解析 |
 | Shl/Shr | 本次一并支持 |
@@ -84,7 +84,8 @@ pub(crate) struct MutationSummary<'tcx> {
     /// - local ∈ 1..=arg_count 且投影含 Deref → 参数写（原 writes）
     /// - local == 0 → 返回值（ret 整体或 ret 字段）
     pub values: FxHashMap<Place<'tcx>, ValueSet<'tcx>>,
-    /// 返回指针可能指向的签名 place（alias/pointee 目标集）。
+    /// 返回值**解引用**（`*ret`：指针 deref 或类型的 `Deref` impl）可能
+    /// 到达的签名 place。不是“返回值本身保存的地址”。
     pub ret_derives: FxHashSet<Place<'tcx>>,
     pub flags: Incompleteness,
 }
@@ -98,6 +99,23 @@ fn ret_values(&self) -> impl Iterator<Item = (&Place<'tcx>, &ValueSet<'tcx>)>; /
 ```
 
 `Incompleteness` 增加 `widened: bool`（参与 `or_assign` 与 JSON 序列化）。
+
+### `ret_derives` 的语义
+
+`ret_derives` 是**解引用目标集**，不是“返回值本身的地址”：
+
+- 返回 `&mut T` / `*mut T` 时，`ret` 的值就是地址，`*ret` 是它指向的内存；
+- 返回 guard（`Ref`/`RefMut`）时，`ret` 的值是结构体，`*ret` 是它的
+  `Deref` impl 目标（如 `(*self).value`）；
+- 返回普通结构体（无 Deref impl）时，`ret_derives` 为空。
+
+call 处的写目标解析只对 Deref-leading place 使用该集合（`*ret`、`(*ret).field`），
+因此“guard 的 ret 不是指针”不会造成错误归因；但输出 `ret -> P` 必须按
+“`*ret` 可能为 P” 理解，而不是“ret 保存了指向 P 的地址”。
+
+当前实现中 `ret_derives` 仅由手工表填充（内部可变性访问器、Rc/Arc、索引
+访问器、Index/Deref trait fallback）。本设计新增：从 ret 值中的精确
+`Place(q)`（指针型）与 `AddrOf(q)` 候选自动推导 `*ret` 目标。
 
 ### ValueSet 规则
 
@@ -420,6 +438,8 @@ API: my::inc:
 - **AddrOf 隐含 pointee**：若某个 ret 值候选是 `AddrOf(p)`，则 p 就是 pointee，
   不再重复输出 `ret -> p`。只有 pointee 无法由任何值候选的 `AddrOf` 表达时
   （guard 结构体、`Impacted` 值、Index 截断等）才输出 `ret -> p`。
+  `ret -> P` 的含义是“`*ret`（指针 deref 或 `Deref` impl）可能到达 P”，
+  对 guard 来说不是“结构体自身指向 P”。
   `ret_derives` 内部始终保留——call 处的写目标解析需要 place 集合，不能只靠
   表达式字符串反推。
 - 多个候选用 ` | ` 连接。
