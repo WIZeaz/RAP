@@ -147,12 +147,20 @@ fn deps(vs: &ValueSet) -> FxHashSet<Place>; // leaves(exprs) ∪ impact
 
 ```rust
 pub(crate) struct MutationDomain<'tcx> {
+    pub(crate) tcx: TyCtxt<'tcx>,                // join 时构造 place，比较时忽略
+    pub(crate) arg_count: usize,                 // 常量上下文，比较时忽略
     pub(crate) derivation: FxHashMap<Local, FxHashSet<Place<'tcx>>>,
     pub(crate) store: FxHashMap<Place<'tcx>, ValueSet<'tcx>>,
     pub(crate) rebound: FxHashSet<Local>,        // 参数被重赋值（单调）
+    pub(crate) is_bottom: bool,                  // lattice bottom 单位元标记
     pub(crate) flags: Incompleteness,
 }
 ```
+
+`is_bottom` 只用于 lattice bottom：数据流框架会把 `bottom_value` 并入每个 block，
+若把 bottom 当作普通状态，每个汇合点都会注入参数的入口 identity。bottom 仅作为
+join 单位元（`join(bottom, S) = S`）；入口 block 的状态显式置为非 bottom，它不参与
+值/依赖累积，也不进入 summary。
 
 ### 写集合的来源
 
@@ -289,13 +297,12 @@ else:
 |---|---|
 | `Use(op)` | `read(operand place)`；常量走 Const |
 | `CopyForDeref(p)` | `read(p)` |
-| `Ref(_, kind, p)` | `{ AddrOf { place: p, kind } }` |
-| `RawPtr(mutbl, p)` | `{ AddrOf { place: p, kind: RawConst/RawMut } }` |
+| `Ref(_, kind, p)` | place 先经 `resolve_place`（穿透 reborrow 临时变量）解析；每个签名 place 生成 `AddrOf`，失败时保留原 place |
+| `RawPtr(RawPtrKind, p)` | 同上；kind 由 `Mut` -> RawMut、`Const`/`FakeForPtrMetadata` -> RawConst 映射 |
 | `Cast(_, op, _)` | 数值/指针转换：透传 operand 值；其他 → `Depend(deps)` |
-| `BinaryOp(op, a, b)` | Add/Sub/Mul/Div/Rem/BitAnd/BitOr/BitXor/Shl/Shr（含带溢出变体归并）→ 候选笛卡尔积 + 化简；比较/Offset → `Depend(deps)` + `unsupported_rvalue` |
-| `CheckedBinaryOp(op, a, b)` | `dst.0` 为结果；`dst.1` 不建键 |
+| `BinaryOp(op, a, b)` | Add/Sub/Mul/Div/Rem/BitAnd/BitOr/BitXor/Shl/Shr（`*Unchecked` 归并；`*WithOverflow` 写 `dst.0` 为结果、`dst.1` 为 `Depend(deps)`）→ 候选笛卡尔积 + 化简；比较/Offset → `Depend(deps)` + `unsupported_rvalue` |
 | `UnaryOp::Neg(x)` | `Sub(Const(0), x)`；`Not` → `Depend(deps)` |
-| `Len(p)` | `Len(Place(p))`；若 p 的读取非精确 → `Depend(deps)` |
+| `Len(p)` | 本工具链无 `Rvalue::Len`（`UnOp::PtrMetadata` 走不支持分支 → `Depend` + flag）；保留该规则供未来工具链 |
 | `NullOp::SizeOf/AlignOf` | `SizeOf(ty)` / `AlignOf(ty)`（当前泛型实例化） |
 | `Aggregate(Tuple/Adt)` | 逐操作数写 `dst.i`（enum 带 Downcast）；数组/闭包 → `Depend(deps)` + `unsupported_rvalue` |
 | `Discriminant` / 其他 | `Depend(deps)` + `unsupported_rvalue` |
@@ -314,7 +321,9 @@ else:
 
 1. `flags ∪= S.flags`。
 2. **回放 values（取代原 `writes` 单遍代入）**：对 `S.values` 中每个 `(W, V)`：
-   - `W.local == 0`：`value = subst(V)`，`write_concrete(destination, value)`。
+   - `W.local == 0`：`value = subst(V)`；目标为
+     `append_projection(destination, &W.projection)`（字段敏感的返回事实不能整体
+     覆盖 destination），失败 → `unresolved_place`。
    - 否则：按现有单遍规则把 `W` 映射到 caller 目标 place 集合
      （`actuals[W.local-1]` 每项 `++ W.projection[1..]`）；`value = subst(V)`；
      对每个目标 `write_concrete`。目标为空/未知 → `unresolved_place`。
@@ -359,7 +368,10 @@ else:
    - 否则（只在非返回路径上写过）：`values[W] = ValueSet::unknown([])`。
 3. ret 事实：`return_joined.store` 中 `local == 0` 的键：
    - 跳过 unit 返回类型；
-   - 对每个 `(P, V)`，`values[P] = sanitize(V)`。
+   - 对每个 `(P, V)`，`values[P] = sanitize(V)`；
+   - 整体 local 的 move/copy（如 `_0 = move x`）若源仅有字段事实，按字段复制到
+     目标（`copy_field_facts`）；这是对聚合临时变量 lowering 的精确化，读规则 3
+     仅在源无字段事实时回退为 `Depend`。
 4. **生存规则** `sanitize(V)`：
    - 精确候选的 `leaves` 必须全部是签名根（`local ∈ 1..=arg_count`）；
      否则丢弃该候选，并把其后缀根 place 并入 `impact`；
@@ -444,6 +456,9 @@ API: my::inc:
   对 guard 来说不是“结构体自身指向 P”。
   `ret_derives` 内部始终保留——call 处的写目标解析需要 place 集合，不能只靠
   表达式字符串反推。
+- 值行同样输出 fact place 的类型链后缀；若 fact place 是整体 `ret` 且自身链为空、
+  值候选恰有一个不同的 `AddrOf` 目标，则用该目标的链
+  （如 `ret = &mut self.a  (S::a)`）；多个不同 `AddrOf` 目标时不补后缀。
 - 多个候选用 ` | ` 连接。
 - 表达式渲染复用 mutation 自己的 `render_place`（参数名、透明包装折叠、指针包裹折叠）。
 - 运算符渲染：`+ - * / % & | ^ << >>`，`min/max` 为函数形式，括号按优先级补全。
