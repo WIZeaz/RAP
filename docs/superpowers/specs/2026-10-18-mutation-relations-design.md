@@ -407,18 +407,21 @@ API: my::S::set_from:
 API: my::S::new:
   returns: ret.a = arg0  (S::a)
   returns: ret.b = 0     (S::b)
-API: my::S::field_ptr:
+API: my::S::field_ptr:          // fn field_ptr(&mut self) -> &mut u32
   returns: ret = &mut self.a  (S::a)
-  returns: ret -> self.a      (S::a)
-API: my::get:
+API: my::borrow_mut:            // fn borrow_mut(&self) -> RefMut<'_, i32>
   returns: ret = Impacted([self])
   returns: ret -> self.value  (Cell::value)
 API: my::inc:
   mutates: *p = *p + 1
 ```
 
-- `mutates:` 只输出参数写（`local >= 1`）；`returns:` 输出 ret 值事实与
-  `ret -> pointee`（`ret_derives`）。
+- `mutates:` 只输出参数写（`local >= 1`）；`returns:` 输出 ret 值事实。
+- **AddrOf 隐含 pointee**：若某个 ret 值候选是 `AddrOf(p)`，则 p 就是 pointee，
+  不再重复输出 `ret -> p`。只有 pointee 无法由任何值候选的 `AddrOf` 表达时
+  （guard 结构体、`Impacted` 值、Index 截断等）才输出 `ret -> p`。
+  `ret_derives` 内部始终保留——call 处的写目标解析需要 place 集合，不能只靠
+  表达式字符串反推。
 - 多个候选用 ` | ` 连接。
 - 表达式渲染复用 mutation 自己的 `render_place`（参数名、透明包装折叠、指针包裹折叠）。
 - 运算符渲染：`+ - * / % & | ^ << >>`，`min/max` 为函数形式，括号按优先级补全。
@@ -435,7 +438,8 @@ API: my::inc:
 
 - API 按 `def_path_str`（现有行为）。
 - `mutates` 按渲染 place 排序，再按 value 字符串。
-- `returns` 值事实按 place 渲染排序；pointee 事实按 `points_to` 渲染排序。
+- `returns` 值事实按 place 渲染排序；未被 AddrOf 隐含的 pointee 事实按
+  `points_to` 渲染排序。
 
 ### JSON
 
@@ -451,9 +455,9 @@ API: my::inc:
          "value": "other.b"}
       ],
       "returns": [
-        {"kind": "value", "place": "ret", "fields": [], "value": "&mut self.a"},
-        {"kind": "pointee", "place": "ret", "points_to": "self.a",
-         "fields": [{"ty": "my::S", "field": "a", "index": 0}]}
+        {"kind": "value", "place": "ret", "fields": [],
+         "value": "&mut self.a", "pointee": "self.a",
+         "pointee_fields": [{"ty": "my::S", "field": "a", "index": 0}]}
       ]
     }
   ]
@@ -462,6 +466,9 @@ API: my::inc:
 
 - `mutations[].value` 与 `returns[].value` 均为渲染字符串。
 - `returns[].kind` 为 `"value"`（ret 终值）或 `"pointee"`（`ret_derives`）。
+- 值候选为 `AddrOf(p)` 时，`kind:"value"` 条目附带 `pointee` / `pointee_fields`，
+  不再另发重复的 `kind:"pointee"` 条目；guard 等无法表达地址的值才单独输出
+  `kind:"pointee"`。
 - `flags` 增加 `widened`。
 
 ## 递归、终止性与单调性
@@ -498,7 +505,8 @@ fixture `rapx/tests/analyze/mutation_simple/` + `rapx/tests/suites/analyze.rs`�
 | `if c { *p = *q } else { *p = 7 }` | `mutates: *p = *q \| 7` |
 | `if c { *p = 1 }`（另一路径不写） | `mutates: *p = *p \| 1` |
 | `p = q; *p = 1`（参数重赋值） | `mutates: *q = 1`，无 `*p = 1` |
-| `fn field_ptr(&mut self) -> *mut u32 { &mut self.a }` | `returns: ret = &mut self.a` + `returns: ret -> self.a` |
+| `fn field_ptr(&mut self) -> &mut u32 { &mut self.a }` | `returns: ret = &mut self.a`（pointee 由 AddrOf 隐含） |
+| `fn field_ptr_raw(&mut self) -> *mut u32 { &mut self.a }` | `returns: ret = &raw mut self.a` |
 | `fn id(x: u32) -> u32 { x }` | `returns: ret = arg0` |
 | `S::new(a)` | `returns: ret.a = arg0`、`ret.b = 0` |
 | `c.set(v)`（Cell） | `mutates: self.value = arg1` |
