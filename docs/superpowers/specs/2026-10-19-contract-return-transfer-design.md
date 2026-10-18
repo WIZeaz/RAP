@@ -175,7 +175,7 @@ normalize ICE。
 | 占位形态 | `Place(q)` | `AddrOf{q}` | `Const`/`Binary`/`Len`/`SizeOf`/`AlignOf` |
 |---|---|---|---|
 | `Place(dst ++ proj)` | `Place(q ++ proj)` | `proj` 以 `Deref` 开头 → `Place(q ++ proj[1..])`；`proj` 空 → `AddrOf{q}`；否则失败 | `proj` 空 → 原样；否则失败 |
-| `AddrOf{place: dst ++ proj}` | `AddrOf{place: q ++ proj}` | 失败 | 失败 |
+| `AddrOf{place: dst ++ proj}` | `proj` 以 `Deref` 开头 → `AddrOf{place: q ++ proj}`；否则失败（值相等只蕴含指针 pointee 的内存同一性） | 失败 | 失败 |
 | `Len/Binary` 内嵌的上述占位 | 按行 1 规则递归 | 同左 | 递归 |
 
 - 某个值身份无法代入 → 该身份的所有 occurrence 降级为 `InternalLocal`；
@@ -184,9 +184,13 @@ normalize ICE。
   防御性遇到时降级为 `InternalLocal`。
 - 每个成功组合产出一条新 `ApiContract`，保留原 `origin` 与 `provenance`
   （v1 不追加 call edge，与现有 `ret_expr_table` 穿透一致）。
-- 输出前先经 `inst_expr(callee_args, ..)`，再经 `instantiate_args` 把 callee
-  参数替换成调用点实参；callee 实参代入失败的位置同样降级为 `InternalLocal`。
-  例外：callee contract 引用 `Local(0)` 时整条丢弃（见“不变行为”）。
+- **候选表达式单独实例化**：先经 `inst_expr(callee_args, ..)`，再经
+  `instantiate_expr_args` 把 callee 参数替换成调用点实参；随后才把实例化后的
+  候选代回 caller-frame contract。绝不能对整条 caller contract 调用
+  `instantiate_args`——它会把 contract 中其他 caller local（索引碰巧落在
+  callee 参数范围内）误当成 callee 参数替换。
+- 某个值身份的任一候选实例化失败 → 该值身份整体降级为 `InternalLocal`
+  （不能只保留成功的候选，否则候选集不穷尽）。
 
 ## flags 与输出
 
