@@ -13,8 +13,17 @@
 
 #![deny(missing_debug_implementations)]
 
-pub unsafe fn consume_and_write<T: IntoIterator<Item = bool>>(t: T, p: *mut u8) {
+fn return_ptr_after<I>(_it: I, p: *mut u8) -> *mut u8 {
+    p
+}
+
+pub unsafe fn consume_and_write<T: IntoIterator<Item = bool>>(
+    t: T,
+    t2: T,
+    p: *mut u8,
+) {
     t.into_iter().for_each(|_b| {});
-    unsafe { core::ptr::write(p, 0) };
+    let q = return_ptr_after(t2.into_iter(), p);
+    unsafe { core::ptr::write(q, 0) };
 }
 

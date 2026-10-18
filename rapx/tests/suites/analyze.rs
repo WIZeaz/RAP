@@ -540,15 +540,14 @@ fn contract_dump_json() {
     assert_contain(&json, "contract");
     assert_contain(&json, "provenances");
     // Compound-expanded properties are rendered as primitives with their
-    // compound origin annotated, never folded: `ValidPtr(data, T, len)`
-    // appears only as an origin annotation on the surviving `NonNull(data)`,
-    // exactly once per API record reaching from_raw_parts (make_slice,
-    // make_slice_via_helper, rec_slice, slice_const_len, bar_nonnull,
-    // bar_vec).
-    let count = json.matches("ValidPtr(data, T, len)").count();
+    // compound origin annotated, never folded. Check per API: multi-candidate
+    // return transfers may legitimately repeat the origin on each candidate.
+    assert_contain(&json, "ValidPtr(data, T, len)");
+    let block = json_api_block(&json, "make_slice_via_helper");
     assert_eq!(
-        count, 6,
-        "expected one ValidPtr origin annotation per API record reaching from_raw_parts, got {count}:\n{json}"
+        block.matches("ValidPtr(data, T, len)").count(),
+        1,
+        "expected one ValidPtr origin annotation on make_slice_via_helper:\n{json}"
     );
 }
 
@@ -597,14 +596,13 @@ fn contract_generic_api() {
 fn contract_call_destination_overwrite() {
     let output = run_with_args("analyze/contract_simple", CMD_ANALYZE_CONTRACT);
     // `p = identity_ptr(p)` overwrites the parameter: the ptr::write contracts
-    // constrain the post-call value and must be killed at the call edge, not
-    // flow onto the entry parameter.
+    // constrain the post-call value, but mutation's return relation transfers
+    // them back through the call onto the entry parameter.
     assert_contain(&output, "API: overwrite_param:");
     let block = contract_block(&output, "overwrite_param");
-    assert_not_contain(block, "NonNull(p)");
-    assert_not_contain(block, "  contract: ");
-    // The kill at the call-destination write must be flagged.
-    assert_contain(block, "unsupported_assign: true");
+    assert_contain(block, "Align(p, u8)");
+    assert_contain(block, "NonNull(p)");
+    assert_not_contain(block, "unsupported_assign: true");
 }
 
 #[test]
@@ -628,8 +626,9 @@ fn contract_dump_json_flags() {
     // Every API record carries its incompleteness flags, including APIs whose
     // contracts were all killed (they are reported for the flags alone).
     assert_contain(&json, "\"flags\"");
-    assert_contain(&json, "\"api\": \"overwrite_param\"");
-    assert_contain(&json, "\"unsupported_assign\": true");
+    let block = json_api_block(&json, "overwrite_param");
+    assert_contain(block, "\"partial\": false");
+    assert_not_contain(block, "\"unsupported_assign\": true");
     assert_contain(&json, "\"recursion\": true");
 }
 
@@ -722,6 +721,25 @@ fn contract_dump_json_partial_marker() {
             .expect("read api_contracts.json fail");
     assert_contain(&json, "\"partial\": true");
     assert_contain(&json, "\"partial_contract\": true");
+}
+
+#[test]
+fn contract_ret_transfer_multi_candidate() {
+    let output = run_with_args("analyze/contract_simple", CMD_ANALYZE_CONTRACT);
+    let block = contract_block(&output, "use_pick");
+    assert_contain(block, "NonNull(a)");
+    assert_contain(block, "NonNull(b)");
+    assert_contain(block, "Align(a, u8)");
+    assert_contain(block, "Align(b, u8)");
+}
+
+#[test]
+fn contract_ret_transfer_keeps_caller_locals() {
+    let output = run_with_args("analyze/contract_simple", CMD_ANALYZE_CONTRACT);
+    let block = contract_block(&output, "use_pick_len");
+    assert_contain(block, "Init(b, u8, len)");
+    assert_contain(block, "Init(a, u8, len)");
+    assert_not_contain(block, "Init(b, u8, a)");
 }
 
 // ===============Mutation Analysis Tests==============

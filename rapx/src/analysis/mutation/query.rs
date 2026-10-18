@@ -5,7 +5,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use rustc_hir::def_id::DefId;
-use rustc_middle::ty::{GenericArgsRef, TyCtxt};
+use rustc_middle::ty::{GenericArgsRef, TyCtxt, TypingEnv};
 
 use super::summary::{Incompleteness, MutationSummary};
 use crate::compat::{FxHashMap, FxHashSet};
@@ -34,10 +34,28 @@ impl<'tcx> MutationQuery<'tcx> {
         }
     }
 
+    /// Entry point for fresh (non-recursive) queries: derives the typing env
+    /// from `def_id` itself.
     pub(crate) fn query_mutations(
         &self,
         def_id: DefId,
         generic_args: GenericArgsRef<'tcx>,
+    ) -> Rc<MutationSummary<'tcx>> {
+        let typing_env = TypingEnv::post_analysis(self.tcx, def_id);
+        self.query_mutations_in(def_id, generic_args, typing_env)
+    }
+
+    /// Recursive query with an explicit typing env.
+    ///
+    /// `typing_env` must be the env in which `generic_args` are well-formed:
+    /// when called from contract analysis, that is the ROOT caller's env (the
+    /// args may mention its type parameters behind projections), not
+    /// `def_id`'s own env. Normalizing them in the callee's env ICEs.
+    pub(crate) fn query_mutations_in(
+        &self,
+        def_id: DefId,
+        generic_args: GenericArgsRef<'tcx>,
+        typing_env: TypingEnv<'tcx>,
     ) -> Rc<MutationSummary<'tcx>> {
         let key = (def_id, generic_args);
         if let Some(hit) = self.cache.borrow().get(&key) {
@@ -105,7 +123,8 @@ impl<'tcx> MutationQuery<'tcx> {
         self.depth.set(self.depth.get() + 1);
         let result = loop {
             let outer_hit = self.hit_in_progress.replace(false);
-            let mut new = super::dataflow::run_body_dataflow(self, def_id, generic_args);
+            let mut new =
+                super::dataflow::run_body_dataflow(self, def_id, generic_args, typing_env);
             let hit = self.hit_in_progress.get();
             self.hit_in_progress.set(outer_hit);
             // Augment BEFORE the convergence comparison: the compared value must

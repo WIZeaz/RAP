@@ -12,6 +12,7 @@ use rustc_hir::def_id::DefId;
 use rustc_middle::ty::{GenericArgsRef, TyCtxt, TypingEnv};
 
 use super::contract::{ApiContracts, Incompleteness, contracts_from_property};
+use crate::analysis::mutation::query::MutationQuery;
 use crate::compat::{FxHashMap, FxHashSet};
 use crate::helpers::mir_utils::is_std_crate_def_id;
 use crate::verify::contract::json::query_json_contracts;
@@ -27,6 +28,8 @@ pub(crate) struct ContractQuery<'tcx> {
     /// Set when a query reads an in-progress entry (i.e. is on a cycle).
     hit_in_progress: Cell<bool>,
     depth: Cell<usize>,
+    /// Shared mutation summaries used to transfer call results backward.
+    mutation: MutationQuery<'tcx>,
 }
 
 impl<'tcx> ContractQuery<'tcx> {
@@ -37,7 +40,13 @@ impl<'tcx> ContractQuery<'tcx> {
             in_progress: RefCell::new(FxHashSet::default()),
             hit_in_progress: Cell::new(false),
             depth: Cell::new(0),
+            mutation: MutationQuery::new(tcx),
         }
+    }
+
+    /// The shared mutation query (cached per analyzer).
+    pub(crate) fn mutation(&self) -> &MutationQuery<'tcx> {
+        &self.mutation
     }
 
     /// Entry point for fresh (non-recursive) queries. The typing env is

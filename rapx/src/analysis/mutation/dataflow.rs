@@ -1647,10 +1647,10 @@ pub(crate) fn run_body_dataflow<'tcx>(
     query: &MutationQuery<'tcx>,
     def_id: DefId,
     generic_args: GenericArgsRef<'tcx>,
+    typing_env: TypingEnv<'tcx>,
 ) -> MutationSummary<'tcx> {
     let tcx = query.tcx;
     let body = tcx.optimized_mir(def_id);
-    let typing_env = TypingEnv::post_analysis(tcx, def_id);
     let arg_count = body.arg_count;
     let analysis = MutationDataflow {
         tcx,

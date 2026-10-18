@@ -10,14 +10,19 @@ use rustc_middle::ty::{self, EarlyBinder, GenericArgsRef, TyCtxt, TypingEnv};
 use rustc_mir_dataflow::fmt::DebugWithContext;
 use rustc_mir_dataflow::{Analysis, Backward, JoinSemiLattice};
 
-use super::contract::{ApiContract, ApiContracts, CNumExpr, Incompleteness};
+use super::contract::{ApiContract, ApiContractKind, ApiContracts, CNumExpr, Incompleteness};
 use super::query::ContractQuery;
 use super::ret_expr_table;
+use crate::analysis::mutation::summary::{MutationSummary, ValueSet};
 
 /// Cap on projection-chain length after substitution: bounds the contract
 /// universe so loop-carried substitution (`_3=_4; _4=_3`) cannot diverge.
 /// (Approximates the spec's "substitution depth 8".)
 pub(crate) const MAX_PROJ_LEN: usize = 8;
+
+/// Cap on the Cartesian product of multi-valued destination projections
+/// expanded into contracts for one call.
+pub(crate) const MAX_TRANSFER_COMBOS: usize = 64;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ContractDomain<'tcx> {
@@ -378,30 +383,118 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
         let Some((callee, callee_args)) = self.resolve_callee(func) else {
             return false;
         };
-        let Some(template) = ret_expr_table::return_expr_for(self.tcx, callee) else {
+        // Partial writes are not transferred; the kill path degrades them.
+        if !destination.projection.is_empty() {
             return false;
-        };
-        // Instantiate types embedded in the template (e.g. Field projection
-        // types mention the callee's generic params).
-        let template = self.inst_expr(callee_args, &template);
+        }
+        // Gate: only query mutation when a contract constrains the
+        // destination value. The kill path is a no-op otherwise.
+        if !state
+            .set
+            .iter()
+            .any(|c| contract_mentions_local(&c.kind, destination.local))
+        {
+            return true;
+        }
         let operands: Vec<Option<CNumExpr<'tcx>>> =
             args.iter().map(|a| operand_to_cexpr(&a.node)).collect();
-        let Some(expr) = instantiate_expr_args(self.tcx, &template, &operands) else {
-            return false;
-        };
-        if destination.projection.is_empty() {
+
+        // Fast path: whitelisted getters with one exact return expression.
+        if let Some(template) = ret_expr_table::return_expr_for(self.tcx, callee) {
+            // Instantiate types embedded in the template (e.g. Field
+            // projection types mention the callee's generic params).
+            let template = self.inst_expr(callee_args, &template);
+            let Some(expr) = instantiate_expr_args(self.tcx, &template, &operands) else {
+                return false;
+            };
             let replacement = match expr {
                 CNumExpr::Place(p) => Replacement::Place(p),
                 CNumExpr::Const(n) => Replacement::Const(n),
                 _ => return false,
             };
             self.subst_or_drop(state, destination.local, &replacement);
-        } else {
-            // Projected destination: the write is partial; penetrating a
-            // whole-value expression into it is wrong, so keep the kill.
-            self.kill_overwritten(state, destination);
+            return true;
         }
+
+        // Mutation-driven transfer. Build the replacement set first: if any
+        // affected contract cannot be transferred, leave `state` untouched
+        // and let the kill path degrade it.
+        let summary = self.query.mutation().query_mutations_in(
+            callee,
+            callee_args,
+            self.typing_env,
+        );
+        let mut new_set = FxHashSet::default();
+        for c in state.set.iter() {
+            if !contract_mentions_local(&c.kind, destination.local) {
+                new_set.insert(c.clone());
+                continue;
+            }
+            let Some(transferred) = self.transfer_contract(
+                c,
+                destination.local,
+                &summary,
+                &operands,
+                callee_args,
+            ) else {
+                return false;
+            };
+            new_set.extend(transferred);
+        }
+        state.set = new_set;
         true
+    }
+
+    /// Transfer one contract across a call using the callee's precise return
+    /// relation. `None` = not expressible; the caller falls back to the
+    /// kill/degrade path.
+    fn transfer_contract(
+        &self,
+        c: &ApiContract<'tcx>,
+        dst: Local,
+        summary: &MutationSummary<'tcx>,
+        operands: &[Option<CNumExpr<'tcx>>],
+        callee_args: GenericArgsRef<'tcx>,
+    ) -> Option<Vec<ApiContract<'tcx>>> {
+        let mut identities: Vec<Place<'tcx>> = Vec::new();
+        let mut has_addrof = false;
+        c.kind
+            .for_each_expr(&mut |e| collect_dst_places(e, dst, &mut identities, &mut has_addrof));
+        if identities.is_empty() {
+            return Some(vec![c.clone()]);
+        }
+        // Whole-destination values only in this task; projections and
+        // address-of places are handled later.
+        if has_addrof || identities.iter().any(|p| !p.projection.is_empty()) {
+            return None;
+        }
+        let value = ret_value_for(self.tcx, summary, &[])?;
+        let mut candidates: Vec<CNumExpr<'tcx>> = value.exprs.iter().cloned().collect();
+        candidates.sort_by_cached_key(|e| format!("{e:?}"));
+        if candidates.len() > MAX_TRANSFER_COMBOS {
+            return None;
+        }
+        let mut instantiated = Vec::with_capacity(candidates.len());
+        for cand in candidates {
+            let cand = self.inst_expr(callee_args, &cand);
+            // Instantiate the CANDIDATE only (callee params -> call
+            // operands). Never run this over the whole caller contract.
+            let cand = instantiate_expr_args(self.tcx, &cand, operands)?;
+            instantiated.push(cand);
+        }
+        let mut out = Vec::with_capacity(instantiated.len());
+        for cand in instantiated {
+            let kind = c
+                .kind
+                .map_exprs_tys(&mut |e| Some(subst_dst_expr(e, dst, &cand)), &mut |t| t)
+                .expect("ret substitution never drops an expression");
+            out.push(ApiContract {
+                kind,
+                origin: c.origin.clone(),
+                provenance: c.provenance.clone(),
+            });
+        }
+        Some(out)
     }
 
     /// Substitute every contract place rooted at `dst_local` with `expr`;
@@ -630,6 +723,92 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
             CNumExpr::Const(n) => CNumExpr::Const(*n),
             CNumExpr::InternalLocal => CNumExpr::InternalLocal,
         }
+    }
+}
+
+/// The precise value of `_0 ++ proj`, or `None`. This task supports only the
+/// whole return value; Task 3 adds prefix/projection lookup.
+fn ret_value_for<'tcx>(
+    _tcx: TyCtxt<'tcx>,
+    summary: &MutationSummary<'tcx>,
+    proj: &[PlaceElem<'tcx>],
+) -> Option<ValueSet<'tcx>> {
+    if !proj.is_empty() {
+        return None;
+    }
+    summary
+        .values
+        .iter()
+        .find(|(p, _)| p.local == Local::ZERO && p.projection.is_empty())
+        .map(|(_, v)| v)
+        .filter(|v| v.is_precise())
+        .cloned()
+}
+
+/// Collect destination-rooted value identities (places). `has_addrof` marks
+/// an occurrence inside an `AddrOf` place, which needs place-level transfer.
+fn collect_dst_places<'tcx>(
+    e: &CNumExpr<'tcx>,
+    dst: Local,
+    out: &mut Vec<Place<'tcx>>,
+    has_addrof: &mut bool,
+) {
+    match e {
+        CNumExpr::Place(p) if p.local == dst => {
+            if !out.contains(p) {
+                out.push(*p);
+            }
+        }
+        CNumExpr::AddrOf { place, .. } if place.local == dst => {
+            *has_addrof = true;
+        }
+        CNumExpr::Len(inner) => collect_dst_places(inner, dst, out, has_addrof),
+        CNumExpr::Binary { lhs, rhs, .. } => {
+            collect_dst_places(lhs, dst, out, has_addrof);
+            collect_dst_places(rhs, dst, out, has_addrof);
+        }
+        _ => {}
+    }
+}
+
+fn contract_mentions_local(kind: &ApiContractKind<'_>, local: Local) -> bool {
+    let mut mentions = false;
+    kind.for_each_expr(&mut |e| mentions |= expr_mentions_local(e, local));
+    mentions
+}
+
+fn expr_mentions_local(e: &CNumExpr<'_>, local: Local) -> bool {
+    match e {
+        CNumExpr::Place(p) => p.local == local,
+        CNumExpr::AddrOf { place, .. } => place.local == local,
+        CNumExpr::Depend(places) => places.iter().any(|p| p.local == local),
+        CNumExpr::Len(inner) => expr_mentions_local(inner, local),
+        CNumExpr::Binary { lhs, rhs, .. } => {
+            expr_mentions_local(lhs, local) || expr_mentions_local(rhs, local)
+        }
+        _ => false,
+    }
+}
+
+/// Replace every `Place(dst)` occurrence with the same candidate (one
+/// candidate per value identity in this task, i.e. simultaneous choice).
+fn subst_dst_expr<'tcx>(
+    e: &CNumExpr<'tcx>,
+    dst: Local,
+    candidate: &CNumExpr<'tcx>,
+) -> CNumExpr<'tcx> {
+    match e {
+        CNumExpr::Place(p) if p.local == dst => candidate.clone(),
+        CNumExpr::AddrOf { place, .. } if place.local == dst => CNumExpr::InternalLocal,
+        CNumExpr::Len(inner) => {
+            CNumExpr::Len(Box::new(subst_dst_expr(inner, dst, candidate)))
+        }
+        CNumExpr::Binary { op, lhs, rhs } => CNumExpr::Binary {
+            op: *op,
+            lhs: Box::new(subst_dst_expr(lhs, dst, candidate)),
+            rhs: Box::new(subst_dst_expr(rhs, dst, candidate)),
+        },
+        _ => e.clone(),
     }
 }
 

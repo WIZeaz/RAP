@@ -102,3 +102,24 @@ pub unsafe fn internalized_after_int_arith(q: *const u8, len: usize) {
         core::slice::from_raw_parts(p, len);
     }
 }
+
+pub fn pick_ptr(a: *mut u8, b: *mut u8, c: bool) -> *mut u8 {
+    if c { a } else { b }
+}
+
+pub unsafe fn use_pick(a: *mut u8, b: *mut u8, c: bool) {
+    let q = pick_ptr(a, b, c);
+    unsafe { core::ptr::write(q, 0) };
+}
+
+/// Permuted operands make a whole-contract `instantiate_args` observably
+/// wrong: caller `len` is Local(2) and collides with callee arg 2.
+pub unsafe fn use_pick_len<'a>(
+    a: *mut u8,
+    len: usize,
+    b: *mut u8,
+    c: bool,
+) -> &'a [u8] {
+    let q = pick_ptr(b, a, c);
+    unsafe { core::slice::from_raw_parts(q, len) }
+}
