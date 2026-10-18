@@ -139,11 +139,16 @@ normalize ICE。
    `Downcast` 按原语义）。mutation summary 的 MIR place 可能携带 callee 泛型
    参数，而 contract 侧是 caller 语境，直接按 `Place` 相等匹配会漏。
 2. **精确键**：存在 `_0 ++ proj` 的事实 → 取该 `ValueSet`。
-3. **前缀键**：取 `_0 ++ proj` 的最长前缀事实 `_0 ++ P`（`P` 可为空）：
-   - 候选是 `Place(q)` → 拼上后缀得到 `Place(q ++ (proj \ P))`，受
-     `MAX_PROJ_LEN` 限制；
-   - 候选是 `AddrOf{..}` 且后缀为空 → 原样；
-   - 其他 → 不可精确表达。
+3. **前缀键**：取 `_0 ++ proj` 的最长前缀事实 `_0 ++ P`（`P` 可为空），
+   对候选表达式施加后缀 `S = proj \ P`：
+   - `S` 为空 → 候选原样；
+   - 候选是 `Place(q)` → `Place(q ++ S)`，受 `MAX_PROJ_LEN` 限制；
+   - 候选是 `AddrOf{place: q, ..}` 且 `S` 以 `Deref` 开头 →
+     `Place(q ++ S[1..])`；
+   - 其他（含 `AddrOf` 后接 Field/Downcast）→ 不可精确表达。
+
+   该投影规则与“代入代数”中的规则相同；实现上共用一个
+   `project_expr(candidate, suffix)`，避免两处语义分叉。
 4. **只有更长键**（例如只有 `_0.field`、contract 要整个 `_0`）→ 不可精确表达。
 5. 取到的 `ValueSet` 必须 `is_precise()`（`!widened && !exprs.is_empty() &&
    impact.is_empty()`）；否则不可转移。
