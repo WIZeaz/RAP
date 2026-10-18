@@ -445,6 +445,146 @@
       ]
     },
     {
+      "api": "use_id_pair",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unresolved_local": false,
+        "unsupported_assign": false,
+        "unknown_return": false,
+        "partial_contract": false
+      },
+      "contracts": [
+        {
+          "contract": "Align(s.a, u8)",
+          "origin": null,
+          "provenances": [
+            "use_id_pair@bb1 -> std::ptr::write"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "NonNull(s.a)",
+          "origin": "ValidPtr(dst, T, 1)",
+          "provenances": [
+            "use_id_pair@bb1 -> std::ptr::write"
+          ],
+          "partial": false
+        }
+      ]
+    },
+    {
+      "api": "use_inc",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unresolved_local": false,
+        "unsupported_assign": false,
+        "unknown_return": false,
+        "partial_contract": false
+      },
+      "contracts": [
+        {
+          "contract": "Align(p, u8)",
+          "origin": null,
+          "provenances": [
+            "use_inc@bb1 -> std::slice::from_raw_parts"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "Init(p, u8, n Add 1)",
+          "origin": null,
+          "provenances": [
+            "use_inc@bb1 -> std::slice::from_raw_parts"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "NonNull(p)",
+          "origin": null,
+          "provenances": [
+            "use_inc@bb1 -> std::slice::from_raw_parts"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "NonNull(p)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "use_inc@bb1 -> std::slice::from_raw_parts"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "ValidNum(size_of(u8) Mul n Add 1 Le 9223372036854775807)",
+          "origin": null,
+          "provenances": [
+            "use_inc@bb1 -> std::slice::from_raw_parts"
+          ],
+          "partial": false
+        }
+      ]
+    },
+    {
+      "api": "use_node_ptr",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unresolved_local": false,
+        "unsupported_assign": false,
+        "unknown_return": false,
+        "partial_contract": false
+      },
+      "contracts": [
+        {
+          "contract": "Align(*(n).ptr, u8)",
+          "origin": null,
+          "provenances": [
+            "use_node_ptr@bb1 -> std::ptr::write"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "NonNull(*(n).ptr)",
+          "origin": "ValidPtr(dst, T, 1)",
+          "provenances": [
+            "use_node_ptr@bb1 -> std::ptr::write"
+          ],
+          "partial": false
+        }
+      ]
+    },
+    {
+      "api": "use_node_val_ref",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unresolved_local": false,
+        "unsupported_assign": false,
+        "unknown_return": false,
+        "partial_contract": false
+      },
+      "contracts": [
+        {
+          "contract": "Align(&mut *(n).val, u8)",
+          "origin": null,
+          "provenances": [
+            "use_node_val_ref@bb1 -> std::ptr::write"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "NonNull(&mut *(n).val)",
+          "origin": "ValidPtr(dst, T, 1)",
+          "provenances": [
+            "use_node_val_ref@bb1 -> std::ptr::write"
+          ],
+          "partial": false
+        }
+      ]
+    },
+    {
       "api": "use_pick",
       "flags": {
         "recursion": false,
@@ -569,6 +709,59 @@
           "origin": null,
           "provenances": [
             "use_pick_len@bb1 -> std::slice::from_raw_parts"
+          ],
+          "partial": false
+        }
+      ]
+    },
+    {
+      "api": "use_wrap",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unresolved_local": false,
+        "unsupported_assign": false,
+        "unknown_return": false,
+        "partial_contract": false
+      },
+      "contracts": [
+        {
+          "contract": "Align(p, T)",
+          "origin": null,
+          "provenances": [
+            "use_wrap@bb1 -> std::slice::from_raw_parts"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "Init(p, T, len)",
+          "origin": null,
+          "provenances": [
+            "use_wrap@bb1 -> std::slice::from_raw_parts"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "NonNull(p)",
+          "origin": null,
+          "provenances": [
+            "use_wrap@bb1 -> std::slice::from_raw_parts"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "NonNull(p)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "use_wrap@bb1 -> std::slice::from_raw_parts"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "ValidNum(size_of(T) Mul len Le 9223372036854775807)",
+          "origin": null,
+          "provenances": [
+            "use_wrap@bb1 -> std::slice::from_raw_parts"
           ],
           "partial": false
         }

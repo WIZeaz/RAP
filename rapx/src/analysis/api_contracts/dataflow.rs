@@ -122,9 +122,20 @@ fn subst_place_local<'tcx>(
         Replacement::BorrowOf(src) => match p.projection.split_first() {
             // `*(&X).rest` ≡ `X.rest`: cancel one leading Deref.
             Some((PlaceElem::Deref, rest)) => (src.projection, rest),
-            // Address-of convention: the borrow's address value is
-            // the referent's address.
-            None => (src.projection, &[]),
+            // Address-of convention: the borrow's address value is the
+            // referent's address. For a bare deref, `&raw mut (*q)` is
+            // exactly the value stored in `q`; keep the pointer value rather
+            // than the deref place (which conflates address and pointee and
+            // blocks call-result transfer).
+            None => {
+                if src.projection.len() == 1
+                    && matches!(src.projection.first(), Some(PlaceElem::Deref))
+                {
+                    (&src.projection[..0], &[])
+                } else {
+                    (src.projection, &[])
+                }
+            }
             // A field/variant of the reference value itself: not
             // expressible.
             Some(_) => return None,
@@ -457,37 +468,54 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
         callee_args: GenericArgsRef<'tcx>,
     ) -> Option<Vec<ApiContract<'tcx>>> {
         let mut identities: Vec<Place<'tcx>> = Vec::new();
-        let mut has_addrof = false;
-        c.kind
-            .for_each_expr(&mut |e| collect_dst_places(e, dst, &mut identities, &mut has_addrof));
-        if identities.is_empty() {
+        let mut addrof_places: Vec<Place<'tcx>> = Vec::new();
+        c.kind.for_each_expr(&mut |e| {
+            collect_dst_places(e, dst, &mut identities, &mut addrof_places)
+        });
+        if identities.is_empty() && addrof_places.is_empty() {
             return Some(vec![c.clone()]);
         }
-        // Whole-destination values only in this task; projections and
-        // address-of places are handled later.
-        if has_addrof || identities.iter().any(|p| !p.projection.is_empty()) {
+        // Address-of places need the destination value itself (empty
+        // projection) to compose the pointer value into the place chain.
+        if !addrof_places.is_empty()
+            && !identities.iter().any(|p| p.projection.is_empty())
+        {
+            identities.push(Place::from(dst));
+        }
+
+        // Resolve a precise candidate list per value identity. Candidates
+        // are instantiated alone (callee params -> call operands), never the
+        // whole caller contract.
+        let mut groups: Vec<(Place<'tcx>, Vec<CNumExpr<'tcx>>)> = Vec::new();
+        for identity in &identities {
+            let value = ret_value_for(self.tcx, summary, &identity.projection)?;
+            let mut candidates: Vec<CNumExpr<'tcx>> = value.exprs.iter().cloned().collect();
+            candidates.sort_by_cached_key(|e| format!("{e:?}"));
+            let mut instantiated = Vec::with_capacity(candidates.len());
+            for cand in candidates {
+                let cand = self.inst_expr(callee_args, &cand);
+                instantiated.push(instantiate_expr_args(self.tcx, &cand, operands)?);
+            }
+            groups.push((*identity, instantiated));
+        }
+
+        let mut combos: usize = 1;
+        for (_, candidates) in &groups {
+            combos = combos.saturating_mul(candidates.len());
+        }
+        if combos > MAX_TRANSFER_COMBOS {
             return None;
         }
-        let value = ret_value_for(self.tcx, summary, &[])?;
-        let mut candidates: Vec<CNumExpr<'tcx>> = value.exprs.iter().cloned().collect();
-        candidates.sort_by_cached_key(|e| format!("{e:?}"));
-        if candidates.len() > MAX_TRANSFER_COMBOS {
-            return None;
-        }
-        let mut instantiated = Vec::with_capacity(candidates.len());
-        for cand in candidates {
-            let cand = self.inst_expr(callee_args, &cand);
-            // Instantiate the CANDIDATE only (callee params -> call
-            // operands). Never run this over the whole caller contract.
-            let cand = instantiate_expr_args(self.tcx, &cand, operands)?;
-            instantiated.push(cand);
-        }
-        let mut out = Vec::with_capacity(instantiated.len());
-        for cand in instantiated {
-            let kind = c
-                .kind
-                .map_exprs_tys(&mut |e| Some(subst_dst_expr(e, dst, &cand)), &mut |t| t)
-                .expect("ret substitution never drops an expression");
+        let mut assignments = Vec::new();
+        let mut current = Vec::new();
+        enumerate_assignments(&groups, 0, &mut current, &mut assignments);
+
+        let mut out = Vec::with_capacity(assignments.len());
+        for assignment in assignments {
+            let kind = c.kind.map_exprs_tys(
+                &mut |e| subst_dst_expr(self.tcx, e, dst, &assignment),
+                &mut |t| t,
+            )?;
             out.push(ApiContract {
                 kind,
                 origin: c.origin.clone(),
@@ -726,46 +754,152 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
     }
 }
 
-/// The precise value of `_0 ++ proj`, or `None`. This task supports only the
-/// whole return value; Task 3 adds prefix/projection lookup.
+/// The precise value of `_0 ++ proj`, or `None`.
+///
+/// Exact fact keys win. Otherwise the longest strict projection prefix is
+/// projected by the remaining suffix (`project_expr`). `Field` types are
+/// ignored when matching: mutation facts live in the callee's generic frame,
+/// the query in the caller's.
 fn ret_value_for<'tcx>(
-    _tcx: TyCtxt<'tcx>,
+    tcx: TyCtxt<'tcx>,
     summary: &MutationSummary<'tcx>,
     proj: &[PlaceElem<'tcx>],
 ) -> Option<ValueSet<'tcx>> {
-    if !proj.is_empty() {
+    for (p, v) in &summary.values {
+        if p.local != Local::ZERO {
+            continue;
+        }
+        let fact = &p.projection[..];
+        if fact.len() == proj.len()
+            && fact
+                .iter()
+                .zip(proj.iter())
+                .all(|(a, b)| elem_eq_ignore_ty(a, b))
+            && v.is_precise()
+        {
+            return Some(v.clone());
+        }
+    }
+
+    let mut best: Option<usize> = None;
+    for (p, _) in &summary.values {
+        if p.local != Local::ZERO {
+            continue;
+        }
+        if let Some(len) = proj_prefix_len(&p.projection[..], proj) {
+            if len < proj.len() && best.map_or(true, |b| len > b) {
+                best = Some(len);
+            }
+        }
+    }
+    let len = best?;
+    let value = summary.values.iter().find_map(|(p, v)| {
+        (p.local == Local::ZERO && proj_prefix_len(&p.projection[..], proj) == Some(len))
+            .then_some(v)
+    })?;
+    if !value.is_precise() {
         return None;
     }
-    summary
-        .values
-        .iter()
-        .find(|(p, _)| p.local == Local::ZERO && p.projection.is_empty())
-        .map(|(_, v)| v)
-        .filter(|v| v.is_precise())
-        .cloned()
+    let suffix = &proj[len..];
+    let mut exprs = FxHashSet::default();
+    for candidate in &value.exprs {
+        exprs.insert(project_expr(tcx, candidate, suffix)?);
+    }
+    Some(ValueSet {
+        exprs,
+        impact: FxHashSet::default(),
+        widened: false,
+    })
 }
 
-/// Collect destination-rooted value identities (places). `has_addrof` marks
-/// an occurrence inside an `AddrOf` place, which needs place-level transfer.
+fn elem_eq_ignore_ty(a: &PlaceElem<'_>, b: &PlaceElem<'_>) -> bool {
+    match (a, b) {
+        (PlaceElem::Deref, PlaceElem::Deref) => true,
+        (PlaceElem::Field(i, _), PlaceElem::Field(j, _)) => i == j,
+        (PlaceElem::Downcast(_, v), PlaceElem::Downcast(_, w)) => v == w,
+        _ => false,
+    }
+}
+
+/// Is `a` a prefix of `b` (ignoring `Field` Ty)? Returns `a.len()`.
+fn proj_prefix_len(a: &[PlaceElem<'_>], b: &[PlaceElem<'_>]) -> Option<usize> {
+    if a.len() > b.len() {
+        return None;
+    }
+    a.iter()
+        .zip(b.iter())
+        .all(|(x, y)| elem_eq_ignore_ty(x, y))
+        .then_some(a.len())
+}
+
+/// Apply a projection suffix to a candidate value expression.
+fn project_expr<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    candidate: &CNumExpr<'tcx>,
+    suffix: &[PlaceElem<'tcx>],
+) -> Option<CNumExpr<'tcx>> {
+    if suffix.is_empty() {
+        return Some(candidate.clone());
+    }
+    match candidate {
+        CNumExpr::Place(q) => {
+            if q.projection.len() + suffix.len() > MAX_PROJ_LEN {
+                return None;
+            }
+            let elems: Vec<PlaceElem<'tcx>> = q
+                .projection
+                .iter()
+                .chain(suffix.iter().copied())
+                .collect();
+            Some(CNumExpr::Place(Place {
+                local: q.local,
+                projection: tcx.mk_place_elems(&elems),
+            }))
+        }
+        // `*(&q).rest` is `q.rest`: one leading Deref cancels the address.
+        CNumExpr::AddrOf { place: q, .. }
+            if matches!(suffix.first(), Some(PlaceElem::Deref)) =>
+        {
+            let rest = &suffix[1..];
+            if q.projection.len() + rest.len() > MAX_PROJ_LEN {
+                return None;
+            }
+            let elems: Vec<PlaceElem<'tcx>> = q
+                .projection
+                .iter()
+                .chain(rest.iter().copied())
+                .collect();
+            Some(CNumExpr::Place(Place {
+                local: q.local,
+                projection: tcx.mk_place_elems(&elems),
+            }))
+        }
+        _ => None,
+    }
+}
+
+/// Collect destination-rooted value identities and address-of places.
 fn collect_dst_places<'tcx>(
     e: &CNumExpr<'tcx>,
     dst: Local,
-    out: &mut Vec<Place<'tcx>>,
-    has_addrof: &mut bool,
+    identities: &mut Vec<Place<'tcx>>,
+    addrof_places: &mut Vec<Place<'tcx>>,
 ) {
     match e {
         CNumExpr::Place(p) if p.local == dst => {
-            if !out.contains(p) {
-                out.push(*p);
+            if !identities.contains(p) {
+                identities.push(*p);
             }
         }
         CNumExpr::AddrOf { place, .. } if place.local == dst => {
-            *has_addrof = true;
+            if !addrof_places.contains(place) {
+                addrof_places.push(*place);
+            }
         }
-        CNumExpr::Len(inner) => collect_dst_places(inner, dst, out, has_addrof),
+        CNumExpr::Len(inner) => collect_dst_places(inner, dst, identities, addrof_places),
         CNumExpr::Binary { lhs, rhs, .. } => {
-            collect_dst_places(lhs, dst, out, has_addrof);
-            collect_dst_places(rhs, dst, out, has_addrof);
+            collect_dst_places(lhs, dst, identities, addrof_places);
+            collect_dst_places(rhs, dst, identities, addrof_places);
         }
         _ => {}
     }
@@ -790,26 +924,78 @@ fn expr_mentions_local(e: &CNumExpr<'_>, local: Local) -> bool {
     }
 }
 
-/// Replace every `Place(dst)` occurrence with the same candidate (one
-/// candidate per value identity in this task, i.e. simultaneous choice).
+/// Enumerate every candidate assignment (Cartesian product). The caller has
+/// already bounded the product by `MAX_TRANSFER_COMBOS`.
+fn enumerate_assignments<'tcx>(
+    groups: &[(Place<'tcx>, Vec<CNumExpr<'tcx>>)],
+    index: usize,
+    current: &mut Vec<(Place<'tcx>, CNumExpr<'tcx>)>,
+    out: &mut Vec<Vec<(Place<'tcx>, CNumExpr<'tcx>)>>,
+) {
+    if index == groups.len() {
+        out.push(current.clone());
+        return;
+    }
+    let (place, candidates) = &groups[index];
+    for candidate in candidates {
+        current.push((*place, candidate.clone()));
+        enumerate_assignments(groups, index + 1, current, out);
+        current.pop();
+    }
+}
+
+/// Substitute destination occurrences with the chosen candidates. All
+/// occurrences of one identity share the same candidate; different
+/// identities were combined by the caller.
 fn subst_dst_expr<'tcx>(
+    tcx: TyCtxt<'tcx>,
     e: &CNumExpr<'tcx>,
     dst: Local,
-    candidate: &CNumExpr<'tcx>,
-) -> CNumExpr<'tcx> {
-    match e {
-        CNumExpr::Place(p) if p.local == dst => candidate.clone(),
-        CNumExpr::AddrOf { place, .. } if place.local == dst => CNumExpr::InternalLocal,
+    assignment: &[(Place<'tcx>, CNumExpr<'tcx>)],
+) -> Option<CNumExpr<'tcx>> {
+    Some(match e {
+        CNumExpr::Place(p) if p.local == dst => assignment
+            .iter()
+            .find(|(identity, _)| identity == p)
+            .map(|(_, candidate)| candidate.clone())?,
+        CNumExpr::AddrOf { place, kind } if place.local == dst => {
+            // Value equality only implies memory identity through a pointer
+            // deref: require a leading Deref and a Place candidate.
+            if !matches!(place.projection.first(), Some(PlaceElem::Deref)) {
+                return None;
+            }
+            let candidate = assignment
+                .iter()
+                .find(|(identity, _)| {
+                    identity.local == dst && identity.projection.is_empty()
+                })
+                .map(|(_, candidate)| candidate)?;
+            let CNumExpr::Place(q) = candidate else {
+                return None;
+            };
+            if q.projection.len() + place.projection.len() > MAX_PROJ_LEN {
+                return None;
+            }
+            let elems: Vec<PlaceElem<'tcx>> =
+                q.projection.iter().chain(place.projection.iter()).collect();
+            CNumExpr::AddrOf {
+                place: Place {
+                    local: q.local,
+                    projection: tcx.mk_place_elems(&elems),
+                },
+                kind: *kind,
+            }
+        }
         CNumExpr::Len(inner) => {
-            CNumExpr::Len(Box::new(subst_dst_expr(inner, dst, candidate)))
+            CNumExpr::Len(Box::new(subst_dst_expr(tcx, inner, dst, assignment)?))
         }
         CNumExpr::Binary { op, lhs, rhs } => CNumExpr::Binary {
             op: *op,
-            lhs: Box::new(subst_dst_expr(lhs, dst, candidate)),
-            rhs: Box::new(subst_dst_expr(rhs, dst, candidate)),
+            lhs: Box::new(subst_dst_expr(tcx, lhs, dst, assignment)?),
+            rhs: Box::new(subst_dst_expr(tcx, rhs, dst, assignment)?),
         },
         _ => e.clone(),
-    }
+    })
 }
 
 /// Prefix compatibility: one projection is a prefix of the other. `Field`

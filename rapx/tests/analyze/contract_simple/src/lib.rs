@@ -123,3 +123,57 @@ pub unsafe fn use_pick_len<'a>(
     let q = pick_ptr(b, a, c);
     unsafe { core::slice::from_raw_parts(q, len) }
 }
+
+pub struct Node {
+    pub val: u8,
+    pub ptr: *mut u8,
+}
+
+pub fn node_val_ref(n: &mut Node) -> &mut u8 {
+    &mut n.val
+}
+
+pub unsafe fn use_node_val_ref(n: &mut Node) {
+    let r = node_val_ref(n);
+    unsafe { core::ptr::write(r, 0) };
+}
+
+pub fn node_ptr(n: &mut Node) -> *mut u8 {
+    n.ptr
+}
+
+pub unsafe fn use_node_ptr(n: &mut Node) {
+    let p = node_ptr(n);
+    unsafe { core::ptr::write(p, 0) };
+}
+
+pub fn id_pair(s: Pair) -> Pair {
+    s
+}
+
+pub unsafe fn use_id_pair(s: Pair) {
+    let mut q = id_pair(s);
+    unsafe { core::ptr::write(core::ptr::addr_of_mut!(q.a), 0u8) };
+}
+
+pub fn inc_len(n: usize) -> usize {
+    n + 1
+}
+
+pub unsafe fn use_inc<'a>(p: *const u8, n: usize) -> &'a [u8] {
+    let m = inc_len(n);
+    unsafe { core::slice::from_raw_parts(p, m) }
+}
+
+pub struct Wrap<T> {
+    pub p: *const T,
+}
+
+pub fn wrap_pair<T>(p: *const T) -> Wrap<T> {
+    Wrap { p }
+}
+
+pub unsafe fn use_wrap<'a, T>(p: *const T, len: usize) -> &'a [T] {
+    let w = wrap_pair(p);
+    unsafe { core::slice::from_raw_parts(w.p, len) }
+}

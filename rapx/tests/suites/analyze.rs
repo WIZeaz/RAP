@@ -742,6 +742,43 @@ fn contract_ret_transfer_keeps_caller_locals() {
     assert_not_contain(block, "Init(b, u8, a)");
 }
 
+#[test]
+fn contract_ret_transfer_addr_of() {
+    let output = run_with_args("analyze/contract_simple", CMD_ANALYZE_CONTRACT);
+    let block = contract_block(&output, "use_node_val_ref");
+    assert_contain(block, "NonNull(&mut *(n).val)");
+}
+
+#[test]
+fn contract_ret_transfer_field_value() {
+    let output = run_with_args("analyze/contract_simple", CMD_ANALYZE_CONTRACT);
+    let block = contract_block(&output, "use_node_ptr");
+    assert_contain(block, "NonNull(*(n).ptr)");
+}
+
+#[test]
+fn contract_ret_transfer_prefix_projection() {
+    let output = run_with_args("analyze/contract_simple", CMD_ANALYZE_CONTRACT);
+    let block = contract_block(&output, "use_id_pair");
+    assert_contain(block, "NonNull(s.a)");
+    assert_contain(block, "Align(s.a, u8)");
+}
+
+#[test]
+fn contract_ret_transfer_binary_candidate() {
+    let output = run_with_args("analyze/contract_simple", CMD_ANALYZE_CONTRACT);
+    let block = contract_block(&output, "use_inc");
+    assert_contain(block, "Init(p, u8, n Add 1)");
+}
+
+#[test]
+fn contract_ret_transfer_generic_field() {
+    let output = run_with_args("analyze/contract_simple", CMD_ANALYZE_CONTRACT);
+    let block = contract_block(&output, "use_wrap");
+    assert_contain(block, "Init(p, T, len)");
+    assert_contain(block, "NonNull(p)");
+}
+
 // ===============Mutation Analysis Tests==============
 
 /// Extract the report block for one API: from its `API: <api>:` header to the
