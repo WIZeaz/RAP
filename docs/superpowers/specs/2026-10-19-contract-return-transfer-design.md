@@ -73,13 +73,13 @@ contract 集合是 **And** 关系（见 contract 设计）。若 call destinatio
 ### InternalLocal 与 partial contract
 
 ```rust
-CNumExpr::InternalLocal {
-    /// 原始 caller-frame place，仅用于调试/渲染（渲染为 `?`）。
-    place: Place<'tcx>,
-}
+CNumExpr::InternalLocal,
 ```
 
 - 表示“该值不是 API 签名可表达的（非 arg/ret local，或已被写覆盖/无法归约）”。
+- 无 payload：不记录原始 local。溯源信息属于 contract 的 provenance，不应放进
+  每个未知表达式；unit variant 也让只差“哪个内部值未知”的 partial contract
+  自然去重。
 - **opaque**：不参与后续代入、不算 kill 的 overlap、不作为签名 place 计数。
 - 带 `InternalLocal` 的 contract 是 partial contract：它仍然表达其余签名 place
   上的结构，但由于存在未知操作数，**不再是 caller 可检查的前置条件**。
@@ -200,7 +200,7 @@ pub partial_contract: bool,   // 至少一条 contract 含 InternalLocal
 
 - 文本：`contract: Allocated(?, u8, n)  (partial)`；
 - JSON：`JsonContract` 增加 `"partial": true/false`；
-- 渲染：`InternalLocal` 统一渲染为 `?`（其 `place` 不进入输出）。
+- 渲染：`InternalLocal` 统一渲染为 `?`。
 
 `unknown_return` 只表示“某处 ret 关系不可精确表达”，与 `unsupported_assign`
 （不支持赋值/部分写）区分；`partial_contract` 表示输出中至少有一条不可检查的
