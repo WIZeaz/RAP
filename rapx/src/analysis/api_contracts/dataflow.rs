@@ -436,23 +436,24 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
             self.typing_env,
         );
         let mut new_set = FxHashSet::default();
+        let mut unknown_return = false;
         for c in state.set.iter() {
             if !contract_mentions_local(&c.kind, destination.local) {
                 new_set.insert(c.clone());
                 continue;
             }
-            let Some(transferred) = self.transfer_contract(
+            let (transferred, unknown) = self.transfer_contract(
                 c,
                 destination.local,
                 &summary,
                 &operands,
                 callee_args,
-            ) else {
-                return false;
-            };
+            );
             new_set.extend(transferred);
+            unknown_return |= unknown;
         }
         state.set = new_set;
+        state.flags.unknown_return |= unknown_return;
         true
     }
 
@@ -466,14 +467,14 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
         summary: &MutationSummary<'tcx>,
         operands: &[Option<CNumExpr<'tcx>>],
         callee_args: GenericArgsRef<'tcx>,
-    ) -> Option<Vec<ApiContract<'tcx>>> {
+    ) -> (Vec<ApiContract<'tcx>>, bool) {
         let mut identities: Vec<Place<'tcx>> = Vec::new();
         let mut addrof_places: Vec<Place<'tcx>> = Vec::new();
         c.kind.for_each_expr(&mut |e| {
             collect_dst_places(e, dst, &mut identities, &mut addrof_places)
         });
         if identities.is_empty() && addrof_places.is_empty() {
-            return Some(vec![c.clone()]);
+            return (vec![c.clone()], false);
         }
         // Address-of places need the destination value itself (empty
         // projection) to compose the pointer value into the place chain.
@@ -483,20 +484,49 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
             identities.push(Place::from(dst));
         }
 
-        // Resolve a precise candidate list per value identity. Candidates
-        // are instantiated alone (callee params -> call operands), never the
-        // whole caller contract.
+        // Resolve a precise candidate list per value identity. An identity
+        // that cannot be resolved precisely degrades to `InternalLocal`; the
+        // contract keeps its other operands.
+        let mut failed = false;
         let mut groups: Vec<(Place<'tcx>, Vec<CNumExpr<'tcx>>)> = Vec::new();
         for identity in &identities {
-            let value = ret_value_for(self.tcx, summary, &identity.projection)?;
-            let mut candidates: Vec<CNumExpr<'tcx>> = value.exprs.iter().cloned().collect();
-            candidates.sort_by_cached_key(|e| format!("{e:?}"));
-            let mut instantiated = Vec::with_capacity(candidates.len());
-            for cand in candidates {
-                let cand = self.inst_expr(callee_args, &cand);
-                instantiated.push(instantiate_expr_args(self.tcx, &cand, operands)?);
+            let mut candidates = match ret_value_for(self.tcx, summary, &identity.projection) {
+                Some(value) => {
+                    let mut candidates: Vec<CNumExpr<'tcx>> =
+                        value.exprs.iter().cloned().collect();
+                    candidates.sort_by_cached_key(|e| format!("{e:?}"));
+                    candidates
+                }
+                None => {
+                    failed = true;
+                    vec![CNumExpr::InternalLocal]
+                }
+            };
+            if !matches!(candidates.as_slice(), [CNumExpr::InternalLocal]) {
+                // Candidates are instantiated alone (callee params -> call
+                // operands), never the whole caller contract. Any candidate
+                // that cannot be expressed invalidates the whole set (the
+                // remaining candidates would not be exhaustive).
+                let mut instantiated = Vec::with_capacity(candidates.len());
+                let mut ok = true;
+                for cand in candidates {
+                    let cand = self.inst_expr(callee_args, &cand);
+                    match instantiate_expr_args(self.tcx, &cand, operands) {
+                        Some(cand) => instantiated.push(cand),
+                        None => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                candidates = if ok {
+                    instantiated
+                } else {
+                    failed = true;
+                    vec![CNumExpr::InternalLocal]
+                };
             }
-            groups.push((*identity, instantiated));
+            groups.push((*identity, candidates));
         }
 
         let mut combos: usize = 1;
@@ -504,7 +534,10 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
             combos = combos.saturating_mul(candidates.len());
         }
         if combos > MAX_TRANSFER_COMBOS {
-            return None;
+            failed = true;
+            for (_, candidates) in &mut groups {
+                *candidates = vec![CNumExpr::InternalLocal];
+            }
         }
         let mut assignments = Vec::new();
         let mut current = Vec::new();
@@ -512,17 +545,26 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
 
         let mut out = Vec::with_capacity(assignments.len());
         for assignment in assignments {
-            let kind = c.kind.map_exprs_tys(
-                &mut |e| subst_dst_expr(self.tcx, e, dst, &assignment),
-                &mut |t| t,
-            )?;
+            let mut subst_failed = false;
+            let kind = c
+                .kind
+                .map_exprs_tys(
+                    &mut |e| Some(subst_dst_expr(self.tcx, e, dst, &assignment, &mut subst_failed)),
+                    &mut |t| t,
+                )
+                .expect("substitution is infallible");
+            failed |= subst_failed;
+            // Keep the contract even if it currently has no signature place:
+            // earlier statements in this block may still substitute caller
+            // temps. Extraction internalizes/drops it once the fixpoint is
+            // reached.
             out.push(ApiContract {
                 kind,
                 origin: c.origin.clone(),
                 provenance: c.provenance.clone(),
             });
         }
-        Some(out)
+        (out, failed)
     }
 
     /// Substitute every contract place rooted at `dst_local` with `expr`;
@@ -952,29 +994,42 @@ fn subst_dst_expr<'tcx>(
     e: &CNumExpr<'tcx>,
     dst: Local,
     assignment: &[(Place<'tcx>, CNumExpr<'tcx>)],
-) -> Option<CNumExpr<'tcx>> {
-    Some(match e {
-        CNumExpr::Place(p) if p.local == dst => assignment
-            .iter()
-            .find(|(identity, _)| identity == p)
-            .map(|(_, candidate)| candidate.clone())?,
+    failed: &mut bool,
+) -> CNumExpr<'tcx> {
+    match e {
+        CNumExpr::Place(p) if p.local == dst => {
+            match assignment.iter().find(|(identity, _)| identity == p) {
+                Some((_, candidate)) => candidate.clone(),
+                None => {
+                    *failed = true;
+                    CNumExpr::InternalLocal
+                }
+            }
+        }
         CNumExpr::AddrOf { place, kind } if place.local == dst => {
             // Value equality only implies memory identity through a pointer
             // deref: require a leading Deref and a Place candidate.
             if !matches!(place.projection.first(), Some(PlaceElem::Deref)) {
-                return None;
+                *failed = true;
+                return CNumExpr::InternalLocal;
             }
             let candidate = assignment
                 .iter()
                 .find(|(identity, _)| {
                     identity.local == dst && identity.projection.is_empty()
                 })
-                .map(|(_, candidate)| candidate)?;
+                .map(|(_, candidate)| candidate);
+            let Some(candidate) = candidate else {
+                *failed = true;
+                return CNumExpr::InternalLocal;
+            };
             let CNumExpr::Place(q) = candidate else {
-                return None;
+                *failed = true;
+                return CNumExpr::InternalLocal;
             };
             if q.projection.len() + place.projection.len() > MAX_PROJ_LEN {
-                return None;
+                *failed = true;
+                return CNumExpr::InternalLocal;
             }
             let elems: Vec<PlaceElem<'tcx>> =
                 q.projection.iter().chain(place.projection.iter()).collect();
@@ -987,15 +1042,15 @@ fn subst_dst_expr<'tcx>(
             }
         }
         CNumExpr::Len(inner) => {
-            CNumExpr::Len(Box::new(subst_dst_expr(tcx, inner, dst, assignment)?))
+            CNumExpr::Len(Box::new(subst_dst_expr(tcx, inner, dst, assignment, failed)))
         }
         CNumExpr::Binary { op, lhs, rhs } => CNumExpr::Binary {
             op: *op,
-            lhs: Box::new(subst_dst_expr(tcx, lhs, dst, assignment)?),
-            rhs: Box::new(subst_dst_expr(tcx, rhs, dst, assignment)?),
+            lhs: Box::new(subst_dst_expr(tcx, lhs, dst, assignment, failed)),
+            rhs: Box::new(subst_dst_expr(tcx, rhs, dst, assignment, failed)),
         },
         _ => e.clone(),
-    })
+    }
 }
 
 /// Prefix compatibility: one projection is a prefix of the other. `Field`

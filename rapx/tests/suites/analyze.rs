@@ -779,6 +779,28 @@ fn contract_ret_transfer_generic_field() {
     assert_contain(block, "NonNull(p)");
 }
 
+#[test]
+fn contract_ret_transfer_imprecise_degrades() {
+    let output = run_with_args("analyze/contract_simple", CMD_ANALYZE_CONTRACT);
+    let block = contract_block(&output, "use_offset_ptr");
+    assert_contain(block, "Init(?, u8, len)");
+    assert_contain(block, "(partial)");
+    assert_contain(block, "unknown_return: true");
+    assert_contain(block, "partial_contract: true");
+    assert_not_contain(block, "NonNull(?");
+}
+
+#[test]
+fn contract_dump_json_unknown_return() {
+    let _ = run_with_args("analyze/contract_simple", CMD_ANALYZE_CONTRACT_DUMP);
+    let json =
+        std::fs::read_to_string(project_path("analyze/contract_simple").join("api_contracts.json"))
+            .expect("read api_contracts.json fail");
+    let block = json_api_block(&json, "use_offset_ptr");
+    assert_contain(block, "\"unknown_return\": true");
+    assert_contain(block, "\"partial\": true");
+}
+
 // ===============Mutation Analysis Tests==============
 
 /// Extract the report block for one API: from its `API: <api>:` header to the

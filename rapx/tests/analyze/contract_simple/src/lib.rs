@@ -177,3 +177,12 @@ pub unsafe fn use_wrap<'a, T>(p: *const T, len: usize) -> &'a [T] {
     let w = wrap_pair(p);
     unsafe { core::slice::from_raw_parts(w.p, len) }
 }
+
+pub fn offset_len_ptr(q: *const u8) -> *const u8 {
+    q.wrapping_add(1)
+}
+
+pub unsafe fn use_offset_ptr<'a>(q: *const u8, len: usize) -> &'a [u8] {
+    let p = offset_len_ptr(q);
+    unsafe { core::slice::from_raw_parts(p, len) }
+}

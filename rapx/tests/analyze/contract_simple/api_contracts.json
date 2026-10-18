@@ -585,6 +585,35 @@
       ]
     },
     {
+      "api": "use_offset_ptr",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unresolved_local": true,
+        "unsupported_assign": false,
+        "unknown_return": true,
+        "partial_contract": true
+      },
+      "contracts": [
+        {
+          "contract": "Init(?, u8, len)",
+          "origin": null,
+          "provenances": [
+            "use_offset_ptr@bb1 -> std::slice::from_raw_parts"
+          ],
+          "partial": true
+        },
+        {
+          "contract": "ValidNum(size_of(u8) Mul len Le 9223372036854775807)",
+          "origin": null,
+          "provenances": [
+            "use_offset_ptr@bb1 -> std::slice::from_raw_parts"
+          ],
+          "partial": false
+        }
+      ]
+    },
+    {
       "api": "use_pick",
       "flags": {
         "recursion": false,
