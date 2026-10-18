@@ -408,3 +408,13 @@ pub fn intrinsic_atomic_store_api(p: *mut i32) {
         )
     };
 }
+
+/// Table row: raw slice constructors. The returned reference points into
+/// `*ptr`; both the data pointer and the length influence the result.
+pub fn from_raw_parts_api<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
+    unsafe { std::slice::from_raw_parts(ptr, len) }
+}
+
+pub fn from_raw_parts_mut_api<'a>(ptr: *mut u8, len: usize) -> &'a mut [u8] {
+    unsafe { std::slice::from_raw_parts_mut(ptr, len) }
+}

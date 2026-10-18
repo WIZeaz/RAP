@@ -299,7 +299,7 @@ else:
 |---|---|
 | `Use(op)` | `read(operand place)`；常量走 Const |
 | `CopyForDeref(p)` | `read(p)` |
-| `Ref(_, kind, p)` | place 先经 `resolve_place`（穿透 reborrow 临时变量）解析；每个签名 place 生成 `AddrOf`，失败时保留原 place |
+| `Ref(_, kind, p)` | place 先经 `resolve_place`（穿透 reborrow 临时变量）解析；每个签名 place 生成 `AddrOf`，失败时保留原 place，并携带被借用表达式的数据依赖（输出 `Depend` 候补） |
 | `RawPtr(RawPtrKind, p)` | 同上；kind 由 `Mut` -> RawMut、`Const`/`FakeForPtrMetadata` -> RawConst 映射 |
 | `Cast(_, op, _)` | 数值/指针转换：透传 operand 值；其他 → `Depend(deps)` |
 | `BinaryOp(op, a, b)` | Add/Sub/Mul/Div/Rem/BitAnd/BitOr/BitXor/Shl/Shr（`*Unchecked` 归并；`*WithOverflow` 写 `dst.0` 为结果、`dst.1` 为 `Depend(deps)`）→ 候选笛卡尔积 + 化简；比较/Offset → `Depend(deps)` + `unsupported_rvalue` |
@@ -426,6 +426,7 @@ pub(crate) struct TableEntry {
 | `ptr::swap` / `mem::swap` | `*arg0 = Pointee(1)`、`*arg1 = Pointee(0)` |
 | `mem::replace` | `*arg0 = Arg(1)`、`ret = Pointee(0)` |
 | `ptr::{copy, copy_nonoverlapping}` | `*arg1 = Depend([*arg0, *arg1])` |
+| `slice::{from_raw_parts, from_raw_parts_mut}`（含 `slice::raw::*` 归一化键） | r`{(*arg0)}`；`ret = Depend([arg0, arg1])`（地址与长度） |
 | 原子 `store` | `*arg0 = Arg(1)` |
 | 原子 `swap/fetch_*`（含并发不确定性） | `*arg0 = Depend([*arg0, Arg(1)])` |
 | `Cell::as_ptr`、`UnsafeCell::get`、`Cell/RefCell::get_mut` | `ret = AddrOfWrappedValue(0)` |

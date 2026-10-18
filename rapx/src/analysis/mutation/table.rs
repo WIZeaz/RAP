@@ -212,6 +212,19 @@ fn exact_entry(path: &str) -> Option<TableEntry> {
                 (tr(false, false), ValueTemplate::Pointee(0)),
             ],
         ),
+        // 裸 slice 构造：返回引用的地址来自数据指针，长度也影响 slice 元数据；
+        // pointee 是数据指针指向的内存。
+        "core::slice::from_raw_parts"
+        | "core::slice::raw::from_raw_parts"
+        | "core::slice::from_raw_parts_mut"
+        | "core::slice::raw::from_raw_parts_mut" => entry_v(
+            &[],
+            R_POINTEE0,
+            vec![(
+                tr(false, false),
+                ValueTemplate::Depend(vec![t(0, false, false), t(1, false, false)]),
+            )],
+        ),
         // 索引访问器（配合截断近似）：返回指向 *arg0（切片/容器）元素的指针。
         // `[T]::get_mut`/`get_unchecked_mut`/`first_mut`/`last_mut` 的 impl 段在
         // cleaned path 里被 c2/c3 归一化抹掉；`Vec::get_unchecked_mut` 同理。

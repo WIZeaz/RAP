@@ -1222,3 +1222,17 @@ fn mutation_depend_and_widening() {
     let block = mutation_block(&output, "S::raw_field_ptr");
     assert_contain(block, "returns: ret = &raw mut self.a");
 }
+
+#[test]
+fn mutation_from_raw_parts_table() {
+    // The table row gives the constructor a pointee derivation; the wrapper's
+    // `&(*tmp)` then resolves to the signature place, so the report is more
+    // precise than a Depend. The pointee is implied by AddrOf.
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    let block = mutation_block(&output, "from_raw_parts_api");
+    assert_contain(block, "returns: ret = &*ptr");
+    assert_not_contain(block, "ret -> *ptr");
+    let block = mutation_block(&output, "from_raw_parts_mut_api");
+    assert_contain(block, "returns: ret = &mut *ptr");
+    assert_not_contain(block, "ret -> *ptr");
+}

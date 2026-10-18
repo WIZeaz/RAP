@@ -1079,6 +1079,56 @@
       "returns": []
     },
     {
+      "api": "from_raw_parts_api",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unknown_callee": false,
+        "unresolved_place": false,
+        "unsupported_rvalue": false,
+        "widened": false
+      },
+      "mutations": [],
+      "returns": [
+        {
+          "kind": "value",
+          "place": "ret",
+          "value": "&*ptr",
+          "pointees": [
+            {
+              "place": "*ptr",
+              "fields": []
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "api": "from_raw_parts_mut_api",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unknown_callee": false,
+        "unresolved_place": false,
+        "unsupported_rvalue": false,
+        "widened": false
+      },
+      "mutations": [],
+      "returns": [
+        {
+          "kind": "value",
+          "place": "ret",
+          "value": "&mut *ptr",
+          "pointees": [
+            {
+              "place": "*ptr",
+              "fields": []
+            }
+          ]
+        }
+      ]
+    },
+    {
       "api": "identity",
       "flags": {
         "recursion": false,

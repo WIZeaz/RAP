@@ -18,9 +18,9 @@ use rustc_mir_dataflow::{Analysis, Forward, JoinSemiLattice};
 
 use super::query::MutationQuery;
 use super::summary::{
+    Incompleteness, MAX_CANDIDATES, MAX_EXPR_DEPTH, MutationSummary, ResolveOutcome, ValueSet,
     append_projection, canonical_depend, expr_depth, is_observable, is_ptr_like_ty,
-    is_ptr_wrapper_ty, resolve_place, visit_leaves, Incompleteness, MutationSummary,
-    ResolveOutcome, ValueSet, MAX_CANDIDATES, MAX_EXPR_DEPTH,
+    is_ptr_wrapper_ty, resolve_place, visit_leaves,
 };
 use crate::analysis::api_contracts::contract::{AddrKind, CNumExpr};
 use crate::verify::contract::types::NumericBinOp;
@@ -1046,11 +1046,27 @@ impl<'a, 'tcx> MutationDataflow<'a, 'tcx> {
                 }
                 out
             }
-            // Unknown/container/escape: keep the raw borrow place.
-            _ => ValueSet::from_expr(CNumExpr::AddrOf {
-                place: *place,
-                kind,
-            }),
+            // Unknown/container/escape: keep the raw borrow place, but carry
+            // the borrowed expression's data dependencies so an unresolved
+            // pointee does not collapse to `Depend([])`.
+            _ => {
+                let mut out = ValueSet::from_expr(CNumExpr::AddrOf {
+                    place: *place,
+                    kind,
+                });
+                // Only for deref-sourced borrows (`&(*tmp)`): reborrowing a
+                // value through an unresolved pointer is where the pointee's
+                // input dependencies would otherwise be lost. A plain
+                // `&temp` (e.g. an iterator's `&mut range`) must not leak its
+                // container inputs into unrelated invalidated keys.
+                if matches!(place.projection.first(), Some(PlaceElem::Deref)) {
+                    let deps = self.read(state, place).deps();
+                    if !deps.is_empty() {
+                        out.join(&ValueSet::unknown(deps));
+                    }
+                }
+                out
+            }
         }
     }
 
