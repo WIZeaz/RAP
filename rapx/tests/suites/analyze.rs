@@ -1021,7 +1021,8 @@ fn mutation_pointer_copy_not_pointee() {
     assert_contain(block, "\"place\": \"*out\"");
     assert_contain(block, "\"value\": \"p\"");
     // No fabricated deref-of-pointer return fact (`raw_id_after_write`).
-    assert_not_contain(block, "\"place\": \"*ret\"");
+    let raw_block = json_api_block(&json, "raw_id_after_write");
+    assert_not_contain(raw_block, "\"place\": \"*ret\"");
 }
 
 #[test]

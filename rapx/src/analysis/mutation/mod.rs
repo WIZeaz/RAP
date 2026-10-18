@@ -17,9 +17,9 @@ use rustc_middle::mir::Place;
 use rustc_middle::ty::TyCtxt;
 use serde::Serialize;
 
+use crate::analysis::Analysis;
 use crate::analysis::api_contracts::contract::{AddrKind, CNumExpr};
 use crate::analysis::api_dependency::is_def_id_public;
-use crate::analysis::Analysis;
 use crate::verify::contract::types::NumericBinOp;
 
 use query::MutationQuery;
@@ -276,7 +276,7 @@ impl<'tcx> MutationAnalyzer<'tcx> {
             CNumExpr::Const(n) => n.to_string(),
             CNumExpr::SizeOf(t) => format!("size_of({t})"),
             CNumExpr::AlignOf(t) => format!("align_of({t})"),
-            CNumExpr::Len(inner) => format!("len({})", self.render_operand(api, inner)),
+            CNumExpr::Len(inner) => format!("len({})", self.render_expr(api, inner)),
             CNumExpr::Binary { op, lhs, rhs } => format!(
                 "{} {} {}",
                 self.render_operand(api, lhs),
