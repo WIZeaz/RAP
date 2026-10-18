@@ -186,3 +186,29 @@ pub unsafe fn use_offset_ptr<'a>(q: *const u8, len: usize) -> &'a [u8] {
     let p = offset_len_ptr(q);
     unsafe { core::slice::from_raw_parts(p, len) }
 }
+
+/// The unsupported-rvalue kill must keep the degraded contract: its other
+/// operand is still a caller temp, later resolved by the `inc_len` call.
+pub unsafe fn kill_keeps_temp_operand<'a>(p: *const u8, len: usize) -> &'a [u8] {
+    let m = inc_len(len);
+    let mut p2 = p;
+    p2 = (p2 as usize + 8) as *const u8;
+    unsafe { core::slice::from_raw_parts(p2, m) }
+}
+
+/// Imprecise length relation: only the length operand degrades to `?`.
+pub fn opaque_len(n: usize) -> usize {
+    (n > 3) as usize
+}
+
+pub unsafe fn use_opaque_len<'a>(p: *const u8, n: usize) -> &'a [u8] {
+    let m = opaque_len(n);
+    unsafe { core::slice::from_raw_parts(p, m) }
+}
+
+/// The same destination value fills ptr and len; both occurrences must use
+/// the same candidate.
+pub unsafe fn use_same_place<'a>(a: *mut u8, b: *mut u8, c: bool) -> &'a [u8] {
+    let q = pick_ptr(b, a, c);
+    unsafe { core::slice::from_raw_parts(q, q as usize) }
+}

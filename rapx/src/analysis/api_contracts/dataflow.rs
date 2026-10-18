@@ -427,9 +427,8 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
             return true;
         }
 
-        // Mutation-driven transfer. Build the replacement set first: if any
-        // affected contract cannot be transferred, leave `state` untouched
-        // and let the kill path degrade it.
+        // Mutation-driven transfer. Untransferable value identities degrade
+        // to `InternalLocal` in place (never a may-set substitution).
         let summary = self.query.mutation().query_mutations_in(
             callee,
             callee_args,
@@ -458,8 +457,8 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
     }
 
     /// Transfer one contract across a call using the callee's precise return
-    /// relation. `None` = not expressible; the caller falls back to the
-    /// kill/degrade path.
+    /// relation. Returns `(contracts, any_degraded)`; unresolvable value
+    /// identities become `InternalLocal` and set `unknown_return`.
     fn transfer_contract(
         &self,
         c: &ApiContract<'tcx>,
@@ -589,11 +588,12 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
     }
 
     /// Degrade every place overlapping the just-overwritten `dst` to
-    /// `InternalLocal`; drop contracts that lose every signature place.
+    /// `InternalLocal`. Contracts are kept even if they currently have no
+    /// signature place: earlier statements in this block may still resolve
+    /// their caller temps. Extraction internalizes/drops what remains.
     /// Shared by partial-write statement effects, unsupported rvalues, and
     /// the call-return kill path.
     fn kill_overwritten(&self, state: &mut ContractDomain<'tcx>, dst: &Place<'tcx>) {
-        let arg_count = self.body.arg_count;
         let mut new_set = FxHashSet::default();
         let mut changed = false;
         let mut kept_partial = false;
@@ -615,14 +615,12 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
                 continue;
             }
             changed = true;
-            if kind.has_signature_place(arg_count) {
-                kept_partial |= kind.contains_internal_local();
-                new_set.insert(ApiContract {
-                    kind,
-                    origin: c.origin,
-                    provenance: c.provenance,
-                });
-            }
+            kept_partial |= kind.contains_internal_local();
+            new_set.insert(ApiContract {
+                kind,
+                origin: c.origin,
+                provenance: c.provenance,
+            });
         }
         state.set = new_set;
         if changed {

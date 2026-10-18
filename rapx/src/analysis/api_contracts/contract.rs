@@ -24,11 +24,13 @@ pub(crate) enum AddrKind {
 }
 
 /// Numeric/value expression: places, constants, size/align arithmetic, plus
-/// the mutation-only `AddrOf` (address of a place) and `Depend` (a value that
-/// cannot be expressed precisely, described by the places it data-depends on)
-/// variants. Place arguments and numeric exprs are one tree so WP substitution
-/// is a single recursive traversal. Contract analysis never constructs
-/// `AddrOf`/`Depend`; only the mutation module does.
+/// `AddrOf` (address of a place), `Depend` (a value that cannot be expressed
+/// precisely, described by the places it data-depends on), and opaque
+/// `InternalLocal` placeholders. Place arguments and numeric exprs are one
+/// tree so WP substitution is a single recursive traversal. Contract analysis
+/// constructs everything except `AddrOf`/`Depend`; `AddrOf` enters a contract
+/// through mutation-driven call-result transfer, while `Depend` stays
+/// mutation-output-only.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum CNumExpr<'tcx> {
     Place(Place<'tcx>),

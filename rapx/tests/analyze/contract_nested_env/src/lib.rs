@@ -27,3 +27,23 @@ pub unsafe fn consume_and_write<T: IntoIterator<Item = bool>>(
     unsafe { core::ptr::write(q, 0) };
 }
 
+// Nested MUTATION queries: analyzing `inner3` queries `inner4`, which queries
+// `leaf2` with `<I as Iterator>::Item` in the callee args. Each hop must keep
+// the ROOT caller's typing env; deriving the nested env would ICE.
+fn leaf2<I: Iterator, X>(_it: I, _x: Option<X>, p: *mut u8) -> *mut u8 {
+    p
+}
+
+fn inner4<I: Iterator>(it: I, p: *mut u8) -> *mut u8 {
+    leaf2::<I, <I as Iterator>::Item>(it, None, p)
+}
+
+fn inner3<I: Iterator>(it: I, p: *mut u8) -> *mut u8 {
+    inner4::<I>(it, p)
+}
+
+pub unsafe fn root2<T: IntoIterator<Item = bool>>(t: T, p: *mut u8) {
+    let q = inner3::<<T as IntoIterator>::IntoIter>(t.into_iter(), p);
+    unsafe { core::ptr::write(q, 0) };
+}
+

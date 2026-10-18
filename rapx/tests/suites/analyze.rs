@@ -526,6 +526,11 @@ fn contract_glob_filter() {
 
 #[test]
 fn contract_dump_json() {
+    // Delete first: a crashed analyzer must not leave the committed artifact
+    // behind to satisfy these assertions.
+    let _ = std::fs::remove_file(
+        project_path("analyze/contract_simple").join("api_contracts.json"),
+    );
     let output = run_with_args("analyze/contract_simple", CMD_ANALYZE_CONTRACT_DUMP);
     // With --dump, the contract report goes to the JSON file only,
     // not to stdout.
@@ -619,6 +624,9 @@ fn contract_partial_write() {
 
 #[test]
 fn contract_dump_json_flags() {
+    let _ = std::fs::remove_file(
+        project_path("analyze/contract_simple").join("api_contracts.json"),
+    );
     let _ = run_with_args("analyze/contract_simple", CMD_ANALYZE_CONTRACT_DUMP);
     let json =
         std::fs::read_to_string(project_path("analyze/contract_simple").join("api_contracts.json"))
@@ -676,6 +684,19 @@ fn contract_nested_generic_env() {
 }
 
 #[test]
+fn contract_nested_mutation_env() {
+    // Mutation analysis itself recurses: inner3 -> inner4 -> leaf2, with
+    // `<I as Iterator>::Item` in the nested callee args. Deriving the nested
+    // callee's own typing env ICEs ("Failed to normalize").
+    let output = run_with_args("analyze/contract_nested_env", CMD_ANALYZE_CONTRACT);
+    assert_contain(&output, "API: root2:");
+    let block = contract_block(&output, "root2");
+    assert_contain(block, "NonNull(p)");
+    assert_not_contain(&output, "Failed to normalize");
+    assert_not_contain(&output, "error:");
+}
+
+#[test]
 fn contract_mutual_recursion_terminates() {
     // `a <-> b` mutual recursion. The Kleene convergence comparison used to be
     // asymmetric (the cached value carried the informational `recursion` flag,
@@ -715,6 +736,9 @@ fn contract_internalized_unsupported_rvalue_keeps_len() {
 
 #[test]
 fn contract_dump_json_partial_marker() {
+    let _ = std::fs::remove_file(
+        project_path("analyze/contract_simple").join("api_contracts.json"),
+    );
     let _ = run_with_args("analyze/contract_simple", CMD_ANALYZE_CONTRACT_DUMP);
     let json =
         std::fs::read_to_string(project_path("analyze/contract_simple").join("api_contracts.json"))
@@ -792,6 +816,9 @@ fn contract_ret_transfer_imprecise_degrades() {
 
 #[test]
 fn contract_dump_json_unknown_return() {
+    let _ = std::fs::remove_file(
+        project_path("analyze/contract_simple").join("api_contracts.json"),
+    );
     let _ = run_with_args("analyze/contract_simple", CMD_ANALYZE_CONTRACT_DUMP);
     let json =
         std::fs::read_to_string(project_path("analyze/contract_simple").join("api_contracts.json"))
@@ -799,6 +826,38 @@ fn contract_dump_json_unknown_return() {
     let block = json_api_block(&json, "use_offset_ptr");
     assert_contain(block, "\"unknown_return\": true");
     assert_contain(block, "\"partial\": true");
+}
+
+#[test]
+fn contract_kill_keeps_resolvable_temp_operand() {
+    let output = run_with_args("analyze/contract_simple", CMD_ANALYZE_CONTRACT);
+    let block = contract_block(&output, "kill_keeps_temp_operand");
+    assert_contain(block, "Init(?, u8, len Add 1)");
+    assert_contain(block, "(partial)");
+    assert_contain(block, "unsupported_assign: true");
+}
+
+#[test]
+fn contract_ret_transfer_partial_operand() {
+    let output = run_with_args("analyze/contract_simple", CMD_ANALYZE_CONTRACT);
+    let block = contract_block(&output, "use_opaque_len");
+    // The pointer operand stays precise; only the length degrades.
+    assert_contain(block, "Init(p, u8, ?)");
+    assert_contain(block, "NonNull(p)");
+    assert_contain(block, "(partial)");
+    assert_contain(block, "unknown_return: true");
+}
+
+#[test]
+fn contract_ret_transfer_simultaneous_identity() {
+    let output = run_with_args("analyze/contract_simple", CMD_ANALYZE_CONTRACT);
+    let block = contract_block(&output, "use_same_place");
+    // `q` fills both ptr and len: each candidate must be used for BOTH
+    // occurrences, never cross-combined.
+    assert_contain(block, "Init(b, u8, b)");
+    assert_contain(block, "Init(a, u8, a)");
+    assert_not_contain(block, "Init(b, u8, a)");
+    assert_not_contain(block, "Init(a, u8, b)");
 }
 
 // ===============Mutation Analysis Tests==============
