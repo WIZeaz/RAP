@@ -84,3 +84,21 @@ pub unsafe fn bar_nonnull(ptr: std::ptr::NonNull<i32>) -> &'static [i32] {
 pub unsafe fn bar_vec(v: &Vec<i32>) -> &'static [i32] {
     unsafe { std::slice::from_raw_parts(v.as_ptr(), v.len()) }
 }
+
+/// Partial write: contracts on the overwritten field degrade to `?`; the
+/// independent len operand survives as a partial contract.
+pub unsafe fn internalized_after_field_write(p: *mut Pair, len: usize) {
+    unsafe {
+        (*p).a = 0;
+        core::slice::from_raw_parts(&raw const (*p).a, len);
+    }
+}
+
+/// Unsupported rvalue: the place holding the result cannot be reduced; it
+/// degrades to `?` while the len operand survives.
+pub unsafe fn internalized_after_int_arith(q: *const u8, len: usize) {
+    let p = (q as usize + 1) as *const u8;
+    unsafe {
+        core::slice::from_raw_parts(p, len);
+    }
+}

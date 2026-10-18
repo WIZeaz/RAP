@@ -1453,6 +1453,8 @@ impl<'a, 'tcx> MutationDataflow<'a, 'tcx> {
                 }
                 Some(ValueSet::from_expr(Depend(canonical_depend(all))))
             }
+            // Contract-only opaque marker: mutation never constructs it.
+            InternalLocal => Some(ValueSet::unknown(Default::default())),
         }
     }
 

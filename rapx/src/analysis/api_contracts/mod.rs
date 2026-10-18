@@ -109,10 +109,10 @@ impl<'tcx> ApiContractsAnalyzer<'tcx> {
         &self,
         api: DefId,
         contracts: &ApiContracts<'tcx>,
-    ) -> Vec<(String, Option<String>, Vec<String>)> {
+    ) -> Vec<(String, Option<String>, Vec<String>, bool)> {
         let names = self.param_names(api);
         let body = self.tcx.optimized_mir(api);
-        let mut out: Vec<(String, Option<String>, Vec<String>)> = Vec::new();
+        let mut out: Vec<(String, Option<String>, Vec<String>, bool)> = Vec::new();
         for c in &contracts.contracts {
             let text = render_contract(self.tcx, body, c, &names);
             let origin = c
@@ -120,13 +120,14 @@ impl<'tcx> ApiContractsAnalyzer<'tcx> {
                 .as_ref()
                 .map(|o| format!("{}({})", o.name, o.args.join(", ")));
             let prov = render_provenance(self.tcx, &c.provenance);
-            match out.iter_mut().find(|(t, o, _)| *t == text && *o == origin) {
-                Some((_, _, provs)) => {
+            let partial = c.kind.contains_internal_local();
+            match out.iter_mut().find(|(t, o, _, _)| *t == text && *o == origin) {
+                Some((_, _, provs, _)) => {
                     if !provs.contains(&prov) {
                         provs.push(prov);
                     }
                 }
-                None => out.push((text, origin, vec![prov])),
+                None => out.push((text, origin, vec![prov], partial)),
             }
         }
         out
@@ -140,11 +141,15 @@ impl<'tcx> ApiContractsAnalyzer<'tcx> {
             if flags != Default::default() {
                 out.push_str(&format!("  incomplete: {flags:?}\n"));
             }
-            for (text, origin, provs) in self.render_api_contracts(*api, contracts) {
+            for (text, origin, provs, partial) in self.render_api_contracts(*api, contracts) {
                 match origin {
-                    Some(o) => out.push_str(&format!("  contract: {text}  (from {o})\n")),
-                    None => out.push_str(&format!("  contract: {text}\n")),
+                    Some(o) => out.push_str(&format!("  contract: {text}  (from {o})")),
+                    None => out.push_str(&format!("  contract: {text}")),
                 }
+                if partial {
+                    out.push_str("  (partial)");
+                }
+                out.push('\n');
                 for prov in provs {
                     out.push_str(&format!("    from: {prov}\n"));
                 }
@@ -167,10 +172,11 @@ impl<'tcx> ApiContractsAnalyzer<'tcx> {
                     contracts: self
                         .render_api_contracts(*api, contracts)
                         .into_iter()
-                        .map(|(contract, origin, provenances)| JsonContract {
+                        .map(|(contract, origin, provenances, partial)| JsonContract {
                             contract,
                             origin,
                             provenances,
+                            partial,
                         })
                         .collect(),
                 })
@@ -205,4 +211,6 @@ struct JsonContract {
     /// Every call path through which this contract was witnessed
     /// (recursion can produce several variants of one contract).
     provenances: Vec<String>,
+    /// Contains `InternalLocal`: informational, not a checkable precondition.
+    partial: bool,
 }

@@ -190,6 +190,7 @@ pub(crate) fn expr_depth(e: &CNumExpr<'_>) -> usize {
         | CNumExpr::SizeOf(_)
         | CNumExpr::AlignOf(_)
         | CNumExpr::Depend(_)
+        | CNumExpr::InternalLocal
         | CNumExpr::AddrOf { .. } => 1,
         CNumExpr::Len(x) => 1 + expr_depth(x),
         CNumExpr::Binary { lhs, rhs, .. } => 1 + expr_depth(lhs).max(expr_depth(rhs)),
@@ -206,7 +207,10 @@ pub(crate) fn visit_leaves<'tcx>(e: &CNumExpr<'tcx>, f: &mut dyn FnMut(Place<'tc
             visit_leaves(lhs, f);
             visit_leaves(rhs, f);
         }
-        CNumExpr::Const(_) | CNumExpr::SizeOf(_) | CNumExpr::AlignOf(_) => {}
+        CNumExpr::Const(_)
+        | CNumExpr::SizeOf(_)
+        | CNumExpr::AlignOf(_)
+        | CNumExpr::InternalLocal => {}
     }
 }
 

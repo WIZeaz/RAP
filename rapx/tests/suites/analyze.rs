@@ -602,7 +602,7 @@ fn contract_call_destination_overwrite() {
     assert_contain(&output, "API: overwrite_param:");
     let block = contract_block(&output, "overwrite_param");
     assert_not_contain(block, "NonNull(p)");
-    assert_not_contain(block, "contract:");
+    assert_not_contain(block, "  contract: ");
     // The kill at the call-destination write must be flagged.
     assert_contain(block, "unsupported_assign: true");
 }
@@ -615,7 +615,7 @@ fn contract_partial_write() {
     assert_contain(&output, "API: partial_write:");
     let block = contract_block(&output, "partial_write");
     assert_not_contain(block, "*(p).0");
-    assert_not_contain(block, "contract:");
+    assert_not_contain(block, "  contract: ");
     assert_contain(block, "unsupported_assign: true");
 }
 
@@ -691,6 +691,37 @@ fn contract_mutual_recursion_terminates() {
     assert_contain(block, "NonNull(p)");
     assert_contain(block, "recursion: true");
     assert_contain(block, "std::ptr::write");
+}
+
+#[test]
+fn contract_internalized_partial_write_keeps_len() {
+    let output = run_with_args("analyze/contract_simple", CMD_ANALYZE_CONTRACT);
+    let block = contract_block(&output, "internalized_after_field_write");
+    assert_contain(block, "Init(?, u8, len)");
+    assert_contain(block, "(partial)");
+    assert_contain(block, "partial_contract: true");
+    assert_contain(block, "unsupported_assign: true");
+    assert_not_contain(block, "NonNull(?");
+}
+
+#[test]
+fn contract_internalized_unsupported_rvalue_keeps_len() {
+    let output = run_with_args("analyze/contract_simple", CMD_ANALYZE_CONTRACT);
+    let block = contract_block(&output, "internalized_after_int_arith");
+    assert_contain(block, "Init(?, u8, len)");
+    assert_contain(block, "(partial)");
+    assert_contain(block, "partial_contract: true");
+    assert_contain(block, "unsupported_assign: true");
+}
+
+#[test]
+fn contract_dump_json_partial_marker() {
+    let _ = run_with_args("analyze/contract_simple", CMD_ANALYZE_CONTRACT_DUMP);
+    let json =
+        std::fs::read_to_string(project_path("analyze/contract_simple").join("api_contracts.json"))
+            .expect("read api_contracts.json fail");
+    assert_contain(&json, "\"partial\": true");
+    assert_contain(&json, "\"partial_contract\": true");
 }
 
 // ===============Mutation Analysis Tests==============

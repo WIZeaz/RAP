@@ -283,6 +283,7 @@ impl<'tcx> MutationAnalyzer<'tcx> {
                 bin_op_str(*op),
                 self.render_operand(api, rhs)
             ),
+            CNumExpr::InternalLocal => "?".to_string(),
         }
     }
 

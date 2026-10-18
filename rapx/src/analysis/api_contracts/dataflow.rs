@@ -36,6 +36,8 @@ impl<'tcx> JoinSemiLattice for ContractDomain<'tcx> {
         self.flags.indirect_call |= other.flags.indirect_call;
         self.flags.unresolved_local |= other.flags.unresolved_local;
         self.flags.unsupported_assign |= other.flags.unsupported_assign;
+        self.flags.unknown_return |= other.flags.unknown_return;
+        self.flags.partial_contract |= other.flags.partial_contract;
         changed || self.flags != old
     }
 }
@@ -179,6 +181,7 @@ fn subst_expr_local<'tcx>(
             lhs: Box::new(subst_expr_local(tcx, lhs, target, replacement)?),
             rhs: Box::new(subst_expr_local(tcx, rhs, target, replacement)?),
         },
+        CNumExpr::InternalLocal => CNumExpr::InternalLocal,
     })
 }
 
@@ -274,6 +277,7 @@ fn instantiate_expr_args<'tcx>(
             lhs: Box::new(instantiate_expr_args(tcx, lhs, operands)?),
             rhs: Box::new(instantiate_expr_args(tcx, rhs, operands)?),
         },
+        CNumExpr::InternalLocal => CNumExpr::InternalLocal,
     })
 }
 
@@ -421,19 +425,48 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
         state.set = new_set;
     }
 
-    /// Kill every contract whose place overlaps the just-overwritten `dst`
-    /// (same local, projection-prefix-compatible); flag the kill. Shared by
-    /// the partial-write statement effect and the call-return effect.
+    /// Degrade every place overlapping the just-overwritten `dst` to
+    /// `InternalLocal`; drop contracts that lose every signature place.
+    /// Shared by partial-write statement effects, unsupported rvalues, and
+    /// the call-return kill path.
     fn kill_overwritten(&self, state: &mut ContractDomain<'tcx>, dst: &Place<'tcx>) {
-        let before = state.set.len();
-        state.set.retain(|c| {
-            let mut overlaps = false;
-            c.kind
-                .for_each_expr(&mut |e| overlaps |= expr_overlaps_place(e, dst));
-            !overlaps
-        });
-        if state.set.len() != before {
+        let arg_count = self.body.arg_count;
+        let mut new_set = FxHashSet::default();
+        let mut changed = false;
+        let mut kept_partial = false;
+        for c in state.set.drain() {
+            let mut internalized = false;
+            let kind = c
+                .kind
+                .map_exprs_tys(
+                    &mut |e| {
+                        let (new_e, changed_e) = internalize_overlapping(e, dst);
+                        internalized |= changed_e;
+                        Some(new_e)
+                    },
+                    &mut |t| t,
+                )
+                .expect("internalization never drops an expression");
+            if !internalized {
+                new_set.insert(c);
+                continue;
+            }
+            changed = true;
+            if kind.has_signature_place(arg_count) {
+                kept_partial |= kind.contains_internal_local();
+                new_set.insert(ApiContract {
+                    kind,
+                    origin: c.origin,
+                    provenance: c.provenance,
+                });
+            }
+        }
+        state.set = new_set;
+        if changed {
             state.flags.unsupported_assign = true;
+        }
+        if kept_partial {
+            state.flags.partial_contract = true;
         }
     }
 
@@ -483,17 +516,9 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
                 self.subst_or_drop(state, dst_local, &target_expr);
             }
             None => {
-                // Unsupported rvalue: kill contracts mentioning dst.
-                let before = state.set.len();
-                state.set.retain(|c| {
-                    let mut mentions = false;
-                    c.kind
-                        .for_each_expr(&mut |e| mentions |= expr_mentions_local(e, dst_local));
-                    !mentions
-                });
-                if state.set.len() != before {
-                    state.flags.unsupported_assign = true;
-                }
+                // Unsupported rvalue: degrade places rooted at dst instead of
+                // dropping the whole contract.
+                self.kill_overwritten(state, &Place::from(dst_local));
             }
         }
     }
@@ -519,6 +544,8 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
         state.flags.indirect_call |= callee_contracts.flags.indirect_call;
         state.flags.unresolved_local |= callee_contracts.flags.unresolved_local;
         state.flags.unsupported_assign |= callee_contracts.flags.unsupported_assign;
+        state.flags.unknown_return |= callee_contracts.flags.unknown_return;
+        state.flags.partial_contract |= callee_contracts.flags.partial_contract;
 
         let operands: Vec<Option<CNumExpr<'tcx>>> =
             args.iter().map(|a| operand_to_cexpr(&a.node)).collect();
@@ -601,41 +628,8 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
                 rhs: Box::new(self.inst_expr(args, rhs)),
             },
             CNumExpr::Const(n) => CNumExpr::Const(*n),
+            CNumExpr::InternalLocal => CNumExpr::InternalLocal,
         }
-    }
-}
-
-fn expr_mentions_local(e: &CNumExpr<'_>, local: Local) -> bool {
-    match e {
-        CNumExpr::Place(p) => p.local == local,
-        CNumExpr::AddrOf { place, .. } => place.local == local,
-        CNumExpr::Depend(places) => places.iter().any(|p| p.local == local),
-        CNumExpr::Len(inner) => expr_mentions_local(inner, local),
-        CNumExpr::Binary { lhs, rhs, .. } => {
-            expr_mentions_local(lhs, local) || expr_mentions_local(rhs, local)
-        }
-        _ => false,
-    }
-}
-
-/// Does the expression hold a place overlapping `dst` (same local and
-/// projection-prefix-compatible)?
-fn expr_overlaps_place(e: &CNumExpr<'_>, dst: &Place<'_>) -> bool {
-    match e {
-        CNumExpr::Place(p) => {
-            p.local == dst.local && projections_compatible(p.projection, dst.projection)
-        }
-        CNumExpr::AddrOf { place, .. } => {
-            place.local == dst.local && projections_compatible(place.projection, dst.projection)
-        }
-        CNumExpr::Depend(places) => places
-            .iter()
-            .any(|p| p.local == dst.local && projections_compatible(p.projection, dst.projection)),
-        CNumExpr::Len(inner) => expr_overlaps_place(inner, dst),
-        CNumExpr::Binary { lhs, rhs, .. } => {
-            expr_overlaps_place(lhs, dst) || expr_overlaps_place(rhs, dst)
-        }
-        _ => false,
     }
 }
 
@@ -665,10 +659,11 @@ fn projections_compatible(a: &[PlaceElem<'_>], b: &[PlaceElem<'_>]) -> bool {
 /// necessarily `def_id`'s own env; every instantiation/normalization below
 /// happens in it.
 ///
-/// Survival rule: every place in the contract must have `local <= arg_count`
-/// (Local(0)=return, Local(1..=arg_count)=parameters) and at least one place
-/// must exist; otherwise the contract constrains nothing at the API boundary
-/// and is dropped with `unresolved_local`.
+/// Survival rule: out-of-signature places (`local > arg_count`) become
+/// `InternalLocal`; the contract survives iff it still constrains at least
+/// one signature place (Local(0)=return, Local(1..=arg_count)=parameters).
+/// Surviving partial contracts are marked with `partial_contract`; contracts
+/// with no signature place are dropped with `unresolved_local`.
 pub(crate) fn run_body_dataflow<'tcx>(
     query: &ContractQuery<'tcx>,
     def_id: DefId,
@@ -695,40 +690,102 @@ pub(crate) fn run_body_dataflow<'tcx>(
     let mut flags = domain.flags;
     let mut contracts: Vec<ApiContract<'tcx>> = Vec::new();
     for c in domain.set {
-        let mut has_place = false;
-        let mut out_of_signature = false;
-        c.kind.for_each_expr(&mut |e| {
-            visit_expr_places(e, &mut |p| {
-                has_place = true;
-                if p.local.as_usize() > arg_count {
-                    out_of_signature = true;
-                }
-            })
-        });
-        if out_of_signature || !has_place {
+        let mut internalized = false;
+        let kind = c
+            .kind
+            .map_exprs_tys(
+                &mut |e| {
+                    let (new_e, changed) = internalize_out_of_signature(e, arg_count);
+                    internalized |= changed;
+                    Some(new_e)
+                },
+                &mut |t| t,
+            )
+            .expect("internalization never drops an expression");
+        if !kind.has_signature_place(arg_count) {
             flags.unresolved_local = true;
             continue;
         }
-        contracts.push(c);
+        if internalized || kind.contains_internal_local() {
+            flags.partial_contract = true;
+        }
+        contracts.push(ApiContract {
+            kind,
+            origin: c.origin,
+            provenance: c.provenance,
+        });
     }
     contracts.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
     ApiContracts { contracts, flags }
 }
 
-fn visit_expr_places<'tcx>(e: &CNumExpr<'tcx>, f: &mut dyn FnMut(&Place<'tcx>)) {
+/// Replace every place in `e` that may alias the overwritten `dst` with an
+/// opaque `InternalLocal`, preserving the surrounding expression structure.
+fn internalize_overlapping<'tcx>(
+    e: &CNumExpr<'tcx>,
+    dst: &Place<'tcx>,
+) -> (CNumExpr<'tcx>, bool) {
     match e {
-        CNumExpr::Place(p) => f(p),
-        CNumExpr::AddrOf { place, .. } => f(place),
-        CNumExpr::Depend(places) => {
-            for p in places {
-                f(p);
-            }
+        CNumExpr::Place(p)
+            if p.local == dst.local
+                && projections_compatible(p.projection, dst.projection) =>
+        {
+            (CNumExpr::InternalLocal, true)
         }
-        CNumExpr::Len(inner) => visit_expr_places(inner, f),
-        CNumExpr::Binary { lhs, rhs, .. } => {
-            visit_expr_places(lhs, f);
-            visit_expr_places(rhs, f);
+        CNumExpr::AddrOf { place, .. }
+            if place.local == dst.local
+                && projections_compatible(place.projection, dst.projection) =>
+        {
+            (CNumExpr::InternalLocal, true)
         }
-        _ => {}
+        CNumExpr::Len(inner) => {
+            let (inner, changed) = internalize_overlapping(inner, dst);
+            (CNumExpr::Len(Box::new(inner)), changed)
+        }
+        CNumExpr::Binary { op, lhs, rhs } => {
+            let (lhs, lhs_changed) = internalize_overlapping(lhs, dst);
+            let (rhs, rhs_changed) = internalize_overlapping(rhs, dst);
+            (
+                CNumExpr::Binary {
+                    op: *op,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                },
+                lhs_changed || rhs_changed,
+            )
+        }
+        _ => (e.clone(), false),
+    }
+}
+
+/// Replace out-of-signature places (`local > arg_count`) with `InternalLocal`.
+fn internalize_out_of_signature<'tcx>(
+    e: &CNumExpr<'tcx>,
+    arg_count: usize,
+) -> (CNumExpr<'tcx>, bool) {
+    match e {
+        CNumExpr::Place(p) if p.local.as_usize() > arg_count => {
+            (CNumExpr::InternalLocal, true)
+        }
+        CNumExpr::AddrOf { place, .. } if place.local.as_usize() > arg_count => {
+            (CNumExpr::InternalLocal, true)
+        }
+        CNumExpr::Len(inner) => {
+            let (inner, changed) = internalize_out_of_signature(inner, arg_count);
+            (CNumExpr::Len(Box::new(inner)), changed)
+        }
+        CNumExpr::Binary { op, lhs, rhs } => {
+            let (lhs, lhs_changed) = internalize_out_of_signature(lhs, arg_count);
+            let (rhs, rhs_changed) = internalize_out_of_signature(rhs, arg_count);
+            (
+                CNumExpr::Binary {
+                    op: *op,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                },
+                lhs_changed || rhs_changed,
+            )
+        }
+        _ => (e.clone(), false),
     }
 }

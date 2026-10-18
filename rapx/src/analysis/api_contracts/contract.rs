@@ -46,6 +46,12 @@ pub(crate) enum CNumExpr<'tcx> {
         kind: AddrKind,
     },
     Depend(Vec<Place<'tcx>>),
+    /// A value that cannot be expressed in the API signature: a non-arg/ret
+    /// local, or a place invalidated by a write / unresolvable reduction.
+    /// Opaque: never substituted, never counted as a signature place, and
+    /// rendered as `?`. Contract analysis is the only producer; a contract
+    /// containing it is a *partial* contract (not a checkable precondition).
+    InternalLocal,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -110,6 +116,22 @@ impl<'tcx> ApiContractKind<'tcx> {
                 }
             }
         }
+    }
+
+    /// Does this contract contain an `InternalLocal` (i.e. is it partial)?
+    pub fn contains_internal_local(&self) -> bool {
+        let mut found = false;
+        self.for_each_expr(&mut |e| found |= expr_contains_internal_local(e));
+        found
+    }
+
+    /// Does this contract constrain at least one signature place
+    /// (`Local(0)` or a parameter)? Constants-only and all-`InternalLocal`
+    /// contracts constrain nothing at the API boundary.
+    pub fn has_signature_place(&self, arg_count: usize) -> bool {
+        let mut found = false;
+        self.for_each_expr(&mut |e| found |= expr_has_signature_place(e, arg_count));
+        found
     }
 
     /// Map every expression (fe; None = drop the whole contract) and every
@@ -193,6 +215,11 @@ pub(crate) struct Incompleteness {
     pub indirect_call: bool,
     pub unresolved_local: bool,
     pub unsupported_assign: bool,
+    /// A contract needed a call's return-value relation that could not be
+    /// expressed precisely (degraded to `InternalLocal`).
+    pub unknown_return: bool,
+    /// At least one output contract contains `InternalLocal` (partial).
+    pub partial_contract: bool,
 }
 
 /// Contracts of one API instance: a flat, And-related set plus flags.
@@ -200,6 +227,41 @@ pub(crate) struct Incompleteness {
 pub(crate) struct ApiContracts<'tcx> {
     pub contracts: Vec<ApiContract<'tcx>>,
     pub flags: Incompleteness,
+}
+
+/// Does the expression contain an opaque `InternalLocal`?
+pub(crate) fn expr_contains_internal_local(e: &CNumExpr<'_>) -> bool {
+    match e {
+        CNumExpr::InternalLocal => true,
+        CNumExpr::Len(inner) => expr_contains_internal_local(inner),
+        CNumExpr::Binary { lhs, rhs, .. } => {
+            expr_contains_internal_local(lhs) || expr_contains_internal_local(rhs)
+        }
+        CNumExpr::Place(_)
+        | CNumExpr::Const(_)
+        | CNumExpr::SizeOf(_)
+        | CNumExpr::AlignOf(_)
+        | CNumExpr::AddrOf { .. }
+        | CNumExpr::Depend(_) => false,
+    }
+}
+
+/// Does the expression constrain a signature place (`local <= arg_count`,
+/// i.e. `Local(0)`/parameters)? `InternalLocal` deliberately does not count.
+pub(crate) fn expr_has_signature_place(e: &CNumExpr<'_>, arg_count: usize) -> bool {
+    match e {
+        CNumExpr::Place(p) => p.local.as_usize() <= arg_count,
+        CNumExpr::AddrOf { place, .. } => place.local.as_usize() <= arg_count,
+        CNumExpr::Len(inner) => expr_has_signature_place(inner, arg_count),
+        CNumExpr::Binary { lhs, rhs, .. } => {
+            expr_has_signature_place(lhs, arg_count) || expr_has_signature_place(rhs, arg_count)
+        }
+        CNumExpr::Const(_)
+        | CNumExpr::SizeOf(_)
+        | CNumExpr::AlignOf(_)
+        | CNumExpr::Depend(_)
+        | CNumExpr::InternalLocal => false,
+    }
 }
 
 /// ContractPlace -> mir::Place. None = drop the whole contract silently:
@@ -453,6 +515,7 @@ pub(crate) fn render_expr<'tcx>(
                 .collect();
             format!("Depend([{}])", parts.join(", "))
         }
+        CNumExpr::InternalLocal => "?".to_string(),
     }
 }
 
