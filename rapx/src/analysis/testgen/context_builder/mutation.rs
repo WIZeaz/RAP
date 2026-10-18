@@ -13,6 +13,7 @@ use itertools::Itertools;
 use rustc_abi::FieldIdx;
 use rustc_hir::def_id::DefId;
 use rustc_middle::mir::PlaceElem;
+use rustc_middle::ty::Ty;
 
 use super::ContextBuilder;
 use crate::analysis::testgen::context::{ApiCall, Var};
@@ -75,9 +76,19 @@ impl<'tcx, 'a> ContextBuilder<'tcx, 'a> {
     /// counts as a mutation of `ret_var` (source `Ret`), and every place in
     /// the callee's mutation summary is mapped back to the caller variable
     /// holding the written memory.
-    pub(crate) fn record_call_mutation(&mut self, call: &ApiCall<'tcx>, ret_var: Var) {
+    ///
+    /// Returns the records just written, sorted by (var, path), for the
+    /// per-call debug comment.
+    pub(crate) fn record_call_mutation(
+        &mut self,
+        call: &ApiCall<'tcx>,
+        ret_var: Var,
+    ) -> Vec<(Var, FieldPath, MutSource)> {
+        let mut records = Vec::new();
         if !ret_var.is_dummy() {
-            self.record_write(ret_var, Vec::new(), MutSource::Ret(call.fn_did));
+            let src = MutSource::Ret(call.fn_did);
+            self.record_write(ret_var, Vec::new(), src);
+            records.push((ret_var, Vec::new(), src));
         }
 
         let summary = self
@@ -111,8 +122,32 @@ impl<'tcx, 'a> ContextBuilder<'tcx, 'a> {
                     _ => break,
                 }
             }
-            self.record_write(target, path, MutSource::Arg(call.fn_did, arg_no));
+            let src = MutSource::Arg(call.fn_did, arg_no);
+            self.record_write(target, path.clone(), src);
+            records.push((target, path, src));
         }
+        // `summary.writes` is a hash set; sort for a deterministic comment.
+        records.sort_by(|(va, pa, _), (vb, pb, _)| (va.index(), pa).cmp(&(vb.index(), pb)));
+        records
+    }
+
+    /// One-line rendering of freshly recorded mutations, appended as a comment
+    /// after each call statement for debugging.
+    pub(crate) fn fmt_mutation_records(&self, records: &[(Var, FieldPath, MutSource)]) -> String {
+        if records.is_empty() {
+            return "mutation: none".to_owned();
+        }
+        let body = records
+            .iter()
+            .map(|(var, path, src)| {
+                format!(
+                    "{} => {}",
+                    [var.to_string(), self.fmt_path(*var, path)].join("."),
+                    self.fmt_source(src)
+                )
+            })
+            .join(", ");
+        format!("mutation: {body}")
     }
 
     /// Find the variable borrowed by `borrower`, if `borrower` was produced by
@@ -143,14 +178,60 @@ impl<'tcx, 'a> ContextBuilder<'tcx, 'a> {
             let body = info
                 .iter()
                 .sorted_by(|(a, _), (b, _)| a.cmp(b))
-                .map(|(path, src)| format!("{} => {}", self.fmt_path(path), self.fmt_source(src)))
+                .map(|(path, src)| {
+                    format!("{} => {}", self.fmt_path(var, path), self.fmt_source(src))
+                })
                 .join(", ");
             rap_info!("[mutation-info] {var}: {body}");
         }
     }
 
-    fn fmt_path(&self, path: &FieldPath) -> String {
-        format!("[{}]", path.iter().map(|f| f.index()).join(","))
+    fn fmt_path(&self, var: Var, path: &FieldPath) -> String {
+        let mut ty = Some(self.cx.type_of(var));
+        let segs: Vec<String> = path
+            .iter()
+            .map(|field| {
+                if let Some(t) = ty {
+                    match self.field_name_and_ty(t, *field) {
+                        Some((name, fty)) => {
+                            ty = Some(fty);
+                            return name;
+                        }
+                        // Unresolvable: render this and all deeper segments
+                        // as raw indices.
+                        None => ty = None,
+                    }
+                }
+                format!("{}", field.index())
+            })
+            .collect();
+
+        format!("{}", segs.join("."))
+    }
+
+    /// Resolve one field projection to (name, field type). Pointer layers are
+    /// peeled first: a stored path may silently cross a Deref (we don't record
+    /// derefs), e.g. when the arg wasn't a tracked borrow and the path applies
+    /// to its pointee. Tuples have no names, so the index is the name.
+    fn field_name_and_ty(&self, ty: Ty<'tcx>, field: FieldIdx) -> Option<(String, Ty<'tcx>)> {
+        use rustc_middle::ty::TyKind;
+        let mut ty = ty;
+        while let Some(inner) = crate::analysis::mutation::summary::peel_ptr(ty) {
+            ty = inner;
+        }
+        match ty.kind() {
+            TyKind::Adt(adt, args) if !adt.is_enum() => {
+                let fdef = adt.non_enum_variant().fields.get(field)?;
+                Some((
+                    fdef.name.to_string(),
+                    crate::helpers::mir_utils::field_ty(self.tcx, fdef, args),
+                ))
+            }
+            TyKind::Tuple(tys) => {
+                Some((field.index().to_string(), tys.get(field.index()).copied()?))
+            }
+            _ => None,
+        }
     }
 
     fn fmt_source(&self, src: &MutSource) -> String {

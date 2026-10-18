@@ -358,7 +358,7 @@ impl<'tcx, 'a, R: Rng> LtGen<'tcx, 'a, R> {
                     .contract_anaylzer
                     .query_contracts(fn_did, &generic_args);
                 // TODO: score the action based on safety contract
-                
+
                 let current_weights = current_actions.iter().map(|action| {
                     if uniform_dist {
                         return 1.0;

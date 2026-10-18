@@ -13,6 +13,7 @@ use crate::analysis::testgen::utils;
 use lifetime::visit_ty_region_with;
 use lifetime::{RegionGraph, Rid};
 use log::debug;
+pub use mutation::{MutSource, MutationInfo};
 use pattern::PatternProvider;
 use rustc_hir::def_id::DefId;
 use rustc_infer::infer::{InferCtxt, TyCtxtInferExt};
@@ -20,7 +21,6 @@ use rustc_middle::ty::{self, ParamEnv, Ty, TyCtxt, TypingMode};
 use rustc_trait_selection::infer::InferCtxtExt;
 use rustc_type_ir::TypeVisitableExt;
 use std::collections::HashMap;
-pub use mutation::{MutationInfo, MutSource};
 pub use var_state::VarState;
 
 pub fn is_ty_moved_on_call<'tcx>(ty: Ty<'tcx>, tcx: TyCtxt<'tcx>) -> bool {

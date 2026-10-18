@@ -19,7 +19,7 @@ use rustc_middle::ty::{GenericArgs, TyCtxt, TyKind};
 
 use crate::analysis::alias::FnAliasMap;
 use crate::analysis::mutation::query::MutationQuery;
-use crate::analysis::testgen::context::{ApiCall, DUMMY_INPUT_VAR, Var};
+use crate::analysis::testgen::context::{ApiCall, DUMMY_INPUT_VAR, StmtKind, Var};
 use crate::analysis::testgen::context_builder::ContextBuilder;
 use crate::analysis::testgen::utils;
 
@@ -38,6 +38,11 @@ pub fn run(tcx: TyCtxt<'_>, script: &str) -> Result<()> {
     }
 
     builder.dump_mutation_info();
+    for stmt in builder.cx().stmts() {
+        if let StmtKind::Comment(text) = stmt.kind() {
+            rap_info!("[stmt-comment] {text}");
+        }
+    }
     Ok(())
 }
 

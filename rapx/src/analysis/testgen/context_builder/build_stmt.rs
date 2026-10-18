@@ -324,7 +324,9 @@ impl<'tcx, 'a> ContextBuilder<'tcx, 'a> {
 
         // maintain context
         self.add_stmt(stmt);
-        self.record_call_mutation(&call, var);
+        let mutations = self.record_call_mutation(&call, var);
+        let comment = self.fmt_mutation_records(&mutations);
+        self.add_comment_stmt(comment);
         var
     }
 

@@ -502,8 +502,11 @@ fn test_testgen_mutation_info_fields() {
     );
     assert_contain(
         &output,
-        "[mutation-info] v1: [] => make@ret, [0] => set_a@arg1, [1] => set_b@arg1",
+        "[mutation-info] v1: [] => make@ret, [a] => set_a@arg1, [b] => set_b@arg1",
     );
+    assert_contain(&output, "[stmt-comment] mutation: v1[] => make@ret");
+    assert_contain(&output, "[stmt-comment] mutation: v1[a] => set_a@arg1");
+    assert_contain(&output, "[stmt-comment] mutation: v1[b] => set_b@arg1");
 }
 
 /// Mutation tracking: a whole-pointee write overwrites all field-level records
@@ -518,7 +521,16 @@ fn test_testgen_mutation_info_overwrite() {
             "let v0 = make(); set_a(v0); set_b(v0); set_whole(v0)",
         )],
     );
-    assert_contain(&output, "[mutation-info] v1: [] => set_whole@arg1");
-    assert_not_contain(&output, "set_a@arg1");
-    assert_not_contain(&output, "make@ret");
+    assert_contain(&output, "[stmt-comment] mutation: v1[] => set_whole@arg1");
+    // The final dump must have exactly one entry for v1 (the whole write
+    // absorbed the earlier field records); per-call comments above still
+    // legitimately mention the earlier APIs.
+    let dump_line = output
+        .lines()
+        .find(|l| l.contains("[mutation-info] v1:"))
+        .expect("missing v1 mutation dump");
+    assert!(
+        dump_line.ends_with("[mutation-info] v1: [] => set_whole@arg1"),
+        "unexpected v1 dump line: {dump_line}"
+    );
 }
