@@ -1032,6 +1032,21 @@ impl<'a, 'tcx> MutationDataflow<'a, 'tcx> {
         place: &Place<'tcx>,
         kind: AddrKind,
     ) -> ValueSet<'tcx> {
+        // A thin `AddrOf` captures only the data address. For unsized pointees
+        // (`&[T]`, `&str`, trait objects) the value also carries metadata
+        // (length/vtable); emitting `&*p` would silently drop the length
+        // dependency. Use the source reference's dependency set instead.
+        let place_ty = place.ty(&self.body.local_decls, self.tcx).ty;
+        if matches!(
+            place_ty.kind(),
+            TyKind::Slice(_) | TyKind::Str | TyKind::Dynamic(..)
+        ) {
+            let base = Place {
+                local: place.local,
+                projection: self.tcx.mk_place_elems(&[]),
+            };
+            return ValueSet::unknown(self.read(state, &base).deps());
+        }
         match resolve_place(
             self.tcx,
             &state.derivation,

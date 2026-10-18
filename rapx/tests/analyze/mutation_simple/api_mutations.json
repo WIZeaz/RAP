@@ -1086,20 +1086,19 @@
         "unknown_callee": false,
         "unresolved_place": false,
         "unsupported_rvalue": false,
-        "widened": false
+        "widened": true
       },
       "mutations": [],
       "returns": [
         {
           "kind": "value",
           "place": "ret",
-          "value": "&*ptr",
-          "pointees": [
-            {
-              "place": "*ptr",
-              "fields": []
-            }
-          ]
+          "value": "Depend([ptr, len])"
+        },
+        {
+          "kind": "pointee",
+          "place": "ret",
+          "points_to": "*ptr"
         }
       ]
     },
@@ -1111,20 +1110,19 @@
         "unknown_callee": false,
         "unresolved_place": false,
         "unsupported_rvalue": false,
-        "widened": false
+        "widened": true
       },
       "mutations": [],
       "returns": [
         {
           "kind": "value",
           "place": "ret",
-          "value": "&mut *ptr",
-          "pointees": [
-            {
-              "place": "*ptr",
-              "fields": []
-            }
-          ]
+          "value": "Depend([ptr, len])"
+        },
+        {
+          "kind": "pointee",
+          "place": "ret",
+          "points_to": "*ptr"
         }
       ]
     },

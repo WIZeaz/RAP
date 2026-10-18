@@ -1225,14 +1225,13 @@ fn mutation_depend_and_widening() {
 
 #[test]
 fn mutation_from_raw_parts_table() {
-    // The table row gives the constructor a pointee derivation; the wrapper's
-    // `&(*tmp)` then resolves to the signature place, so the report is more
-    // precise than a Depend. The pointee is implied by AddrOf.
+    // `&[u8]` is a fat pointer: a thin `AddrOf` would drop the length. The
+    // table row supplies the pointee derivation and the [ptr, len] dependency
+    // set, so the report uses Depend plus an explicit pointee line.
     let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
-    let block = mutation_block(&output, "from_raw_parts_api");
-    assert_contain(block, "returns: ret = &*ptr");
-    assert_not_contain(block, "ret -> *ptr");
-    let block = mutation_block(&output, "from_raw_parts_mut_api");
-    assert_contain(block, "returns: ret = &mut *ptr");
-    assert_not_contain(block, "ret -> *ptr");
+    for api in ["from_raw_parts_api", "from_raw_parts_mut_api"] {
+        let block = mutation_block(&output, api);
+        assert_contain(block, "returns: ret = Depend([ptr, len])");
+        assert_contain(block, "returns: ret -> *ptr");
+    }
 }

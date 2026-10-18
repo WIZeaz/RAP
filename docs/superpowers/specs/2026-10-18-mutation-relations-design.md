@@ -299,7 +299,7 @@ else:
 |---|---|
 | `Use(op)` | `read(operand place)`；常量走 Const |
 | `CopyForDeref(p)` | `read(p)` |
-| `Ref(_, kind, p)` | place 先经 `resolve_place`（穿透 reborrow 临时变量）解析；每个签名 place 生成 `AddrOf`，失败时保留原 place，并携带被借用表达式的数据依赖（输出 `Depend` 候补） |
+| `Ref(_, kind, p)` | place 先经 `resolve_place`（穿透 reborrow 临时变量）解析；每个签名 place 生成 `AddrOf`，失败时保留原 place，并携带被借用表达式的数据依赖（输出 `Depend` 候补）。pointee 为 unsized（slice/str/dyn）时不生成瘦 `AddrOf`，改用源引用的依赖集（`Depend`），因为胖指针还包含长度/vtable 元数据 |
 | `RawPtr(RawPtrKind, p)` | 同上；kind 由 `Mut` -> RawMut、`Const`/`FakeForPtrMetadata` -> RawConst 映射 |
 | `Cast(_, op, _)` | 数值/指针转换：透传 operand 值；其他 → `Depend(deps)` |
 | `BinaryOp(op, a, b)` | Add/Sub/Mul/Div/Rem/BitAnd/BitOr/BitXor/Shl/Shr（`*Unchecked` 归并；`*WithOverflow` 写 `dst.0` 为结果、`dst.1` 为 `Depend(deps)`）→ 候选笛卡尔积 + 化简；比较/Offset → `Depend(deps)` + `unsupported_rvalue` |
