@@ -101,6 +101,42 @@ fn subst_contract_local<'tcx>(
     })
 }
 
+fn subst_place_local<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    p: &Place<'tcx>,
+    target: Local,
+    replacement: &Replacement<'tcx>,
+) -> Option<Place<'tcx>> {
+    if p.local != target {
+        return Some(*p);
+    }
+    let (src_proj, rest): (&[PlaceElem<'tcx>], &[PlaceElem<'tcx>]) = match replacement {
+        Replacement::Place(src) => (src.projection, p.projection),
+        Replacement::BorrowOf(src) => match p.projection.split_first() {
+            // `*(&X).rest` ≡ `X.rest`: cancel one leading Deref.
+            Some((PlaceElem::Deref, rest)) => (src.projection, rest),
+            // Address-of convention: the borrow's address value is
+            // the referent's address.
+            None => (src.projection, &[]),
+            // A field/variant of the reference value itself: not
+            // expressible.
+            Some(_) => return None,
+        },
+        Replacement::Const(_) => return None,
+    };
+    if src_proj.len() + rest.len() > MAX_PROJ_LEN {
+        return None;
+    }
+    let elems: Vec<PlaceElem<'tcx>> = src_proj.iter().chain(rest.iter()).copied().collect();
+    Some(Place {
+        local: match replacement {
+            Replacement::Place(src) | Replacement::BorrowOf(src) => src.local,
+            Replacement::Const(_) => unreachable!(),
+        },
+        projection: tcx.mk_place_elems(&elems),
+    })
+}
+
 fn subst_expr_local<'tcx>(
     tcx: TyCtxt<'tcx>,
     expr: &CNumExpr<'tcx>,
@@ -108,41 +144,29 @@ fn subst_expr_local<'tcx>(
     replacement: &Replacement<'tcx>,
 ) -> Option<CNumExpr<'tcx>> {
     Some(match expr {
-        CNumExpr::Place(p) => {
-            if p.local != target {
-                return Some(CNumExpr::Place(*p));
-            }
-            let (src_proj, rest): (&[PlaceElem<'tcx>], &[PlaceElem<'tcx>]) = match replacement {
-                Replacement::Place(src) => (src.projection, p.projection),
-                Replacement::BorrowOf(src) => match p.projection.split_first() {
-                    // `*(&X).rest` ≡ `X.rest`: cancel one leading Deref.
-                    Some((PlaceElem::Deref, rest)) => (src.projection, rest),
-                    // Address-of convention: the borrow's address value is
-                    // the referent's address.
-                    None => (src.projection, &[]),
-                    // A field/variant of the reference value itself: not
-                    // expressible.
-                    Some(_) => return None,
-                },
-                Replacement::Const(n) => {
-                    if !p.projection.is_empty() {
-                        return None;
-                    }
-                    return Some(CNumExpr::Const(*n));
+        CNumExpr::Place(p) => match replacement {
+            Replacement::Const(n) if p.local == target => {
+                if !p.projection.is_empty() {
+                    return None;
                 }
-            };
-            if src_proj.len() + rest.len() > MAX_PROJ_LEN {
-                return None;
+                CNumExpr::Const(*n)
             }
-            let elems: Vec<PlaceElem<'tcx>> = src_proj.iter().chain(rest.iter()).copied().collect();
-            let projection = tcx.mk_place_elems(&elems);
-            CNumExpr::Place(Place {
-                local: match replacement {
-                    Replacement::Place(src) | Replacement::BorrowOf(src) => src.local,
-                    Replacement::Const(_) => unreachable!(),
-                },
-                projection,
-            })
+            _ => CNumExpr::Place(subst_place_local(tcx, p, target, replacement)?),
+        },
+        CNumExpr::AddrOf { place, kind } => CNumExpr::AddrOf {
+            place: subst_place_local(tcx, place, target, replacement)?,
+            kind: *kind,
+        },
+        CNumExpr::Depend(places) => {
+            let mut out = Vec::with_capacity(places.len());
+            for p in places {
+                // A Depend dependency that cannot be substituted is dropped
+                // (the expression remains a sound dependency set).
+                if let Some(q) = subst_place_local(tcx, p, target, replacement) {
+                    out.push(q);
+                }
+            }
+            CNumExpr::Depend(out)
         }
         CNumExpr::Const(n) => CNumExpr::Const(*n),
         CNumExpr::SizeOf(t) => CNumExpr::SizeOf(*t),
@@ -179,6 +203,35 @@ fn instantiate_args<'tcx>(
     })
 }
 
+fn instantiate_place<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    p: &Place<'tcx>,
+    operands: &[Option<CNumExpr<'tcx>>],
+) -> Option<Place<'tcx>> {
+    let i = p.local.as_usize();
+    if i == 0 {
+        return None;
+    }
+    let Some(operand) = operands.get(i - 1) else {
+        return Some(*p);
+    };
+    match operand {
+        Some(CNumExpr::Const(_)) => return None,
+        Some(CNumExpr::Place(src)) => {
+            if src.projection.len() + p.projection.len() > MAX_PROJ_LEN {
+                return None;
+            }
+            let elems: Vec<PlaceElem<'tcx>> =
+                src.projection.iter().chain(p.projection.iter()).collect();
+            Some(Place {
+                local: src.local,
+                projection: tcx.mk_place_elems(&elems),
+            })
+        }
+        _ => return None,
+    }
+}
+
 fn instantiate_expr_args<'tcx>(
     tcx: TyCtxt<'tcx>,
     expr: &CNumExpr<'tcx>,
@@ -187,36 +240,28 @@ fn instantiate_expr_args<'tcx>(
     Some(match expr {
         CNumExpr::Place(p) => {
             let i = p.local.as_usize();
-            if i == 0 {
-                return None; // callee return value
-            }
-            if i <= operands.len() {
-                match &operands[i - 1] {
-                    None => return None,
-                    Some(CNumExpr::Const(n)) => {
-                        if !p.projection.is_empty() {
-                            return None;
-                        }
-                        CNumExpr::Const(*n)
+            if i != 0 {
+                if let Some(Some(CNumExpr::Const(n))) = operands.get(i - 1) {
+                    if !p.projection.is_empty() {
+                        return None;
                     }
-                    Some(CNumExpr::Place(src)) => {
-                        if src.projection.len() + p.projection.len() > MAX_PROJ_LEN {
-                            return None;
-                        }
-                        let elems: Vec<PlaceElem<'tcx>> =
-                            src.projection.iter().chain(p.projection.iter()).collect();
-                        let projection = tcx.mk_place_elems(&elems);
-                        CNumExpr::Place(Place {
-                            local: src.local,
-                            projection,
-                        })
-                    }
-                    _ => unreachable!("operands are only Place/Const"),
+                    return Some(CNumExpr::Const(*n));
                 }
-            } else {
-                // Not a parameter slot (already a caller local): untouched.
-                CNumExpr::Place(*p)
             }
+            CNumExpr::Place(instantiate_place(tcx, p, operands)?)
+        }
+        CNumExpr::AddrOf { place, kind } => CNumExpr::AddrOf {
+            place: instantiate_place(tcx, place, operands)?,
+            kind: *kind,
+        },
+        CNumExpr::Depend(places) => {
+            let mut out = Vec::with_capacity(places.len());
+            for p in places {
+                if let Some(q) = instantiate_place(tcx, p, operands) {
+                    out.push(q);
+                }
+            }
+            CNumExpr::Depend(out)
         }
         CNumExpr::Const(n) => CNumExpr::Const(*n),
         CNumExpr::SizeOf(t) => CNumExpr::SizeOf(*t),
@@ -529,6 +574,26 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
             }
             CNumExpr::SizeOf(t) => CNumExpr::SizeOf(self.inst_ty(args, *t)),
             CNumExpr::AlignOf(t) => CNumExpr::AlignOf(self.inst_ty(args, *t)),
+            CNumExpr::AddrOf { place, kind } => CNumExpr::AddrOf {
+                place: self.tcx.instantiate_and_normalize_erasing_regions(
+                    args,
+                    self.typing_env,
+                    EarlyBinder::bind(self.tcx, *place),
+                ),
+                kind: *kind,
+            },
+            CNumExpr::Depend(places) => CNumExpr::Depend(
+                places
+                    .iter()
+                    .map(|p| {
+                        self.tcx.instantiate_and_normalize_erasing_regions(
+                            args,
+                            self.typing_env,
+                            EarlyBinder::bind(self.tcx, *p),
+                        )
+                    })
+                    .collect(),
+            ),
             CNumExpr::Len(inner) => CNumExpr::Len(Box::new(self.inst_expr(args, inner))),
             CNumExpr::Binary { op, lhs, rhs } => CNumExpr::Binary {
                 op: *op,
@@ -543,6 +608,8 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
 fn expr_mentions_local(e: &CNumExpr<'_>, local: Local) -> bool {
     match e {
         CNumExpr::Place(p) => p.local == local,
+        CNumExpr::AddrOf { place, .. } => place.local == local,
+        CNumExpr::Depend(places) => places.iter().any(|p| p.local == local),
         CNumExpr::Len(inner) => expr_mentions_local(inner, local),
         CNumExpr::Binary { lhs, rhs, .. } => {
             expr_mentions_local(lhs, local) || expr_mentions_local(rhs, local)
@@ -558,6 +625,12 @@ fn expr_overlaps_place(e: &CNumExpr<'_>, dst: &Place<'_>) -> bool {
         CNumExpr::Place(p) => {
             p.local == dst.local && projections_compatible(p.projection, dst.projection)
         }
+        CNumExpr::AddrOf { place, .. } => {
+            place.local == dst.local && projections_compatible(place.projection, dst.projection)
+        }
+        CNumExpr::Depend(places) => places
+            .iter()
+            .any(|p| p.local == dst.local && projections_compatible(p.projection, dst.projection)),
         CNumExpr::Len(inner) => expr_overlaps_place(inner, dst),
         CNumExpr::Binary { lhs, rhs, .. } => {
             expr_overlaps_place(lhs, dst) || expr_overlaps_place(rhs, dst)
@@ -645,6 +718,12 @@ pub(crate) fn run_body_dataflow<'tcx>(
 fn visit_expr_places<'tcx>(e: &CNumExpr<'tcx>, f: &mut dyn FnMut(&Place<'tcx>)) {
     match e {
         CNumExpr::Place(p) => f(p),
+        CNumExpr::AddrOf { place, .. } => f(place),
+        CNumExpr::Depend(places) => {
+            for p in places {
+                f(p);
+            }
+        }
         CNumExpr::Len(inner) => visit_expr_places(inner, f),
         CNumExpr::Binary { lhs, rhs, .. } => {
             visit_expr_places(lhs, f);

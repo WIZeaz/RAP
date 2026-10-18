@@ -13,6 +13,11 @@ pub struct Inner {
     pub x: i32,
 }
 
+pub struct Pair {
+    pub x: i32,
+    pub y: i32,
+}
+
 pub struct S {
     a: i32,
     b: i32,
@@ -32,13 +37,15 @@ impl S {
         self.a = 1;
     }
 
-    /// Task 2: by-value param writes are callee-local, not reported.
+    /// By-value param writes are callee-local (`mutates:` absent); the
+    /// returned value is reported field-wise (`returns: ret.a = 1`).
     pub fn by_value_param(mut x: S) -> S {
         x.a = 1;
         x
     }
 
-    /// Task 2: constructor writes to _0 are not reported.
+    /// Constructor writes to `_0` are ret facts (`returns:`), not parameter
+    /// writes (`mutates:`).
     pub fn new() -> S {
         S {
             a: 0,
@@ -159,6 +166,147 @@ impl S {
     pub fn unsafecell_get_write(&self) {
         unsafe { *self.u.get() = 1 };
     }
+
+    /// Relations: field-to-field assignment.
+    pub fn set_from(&mut self, src: &Pair) {
+        self.a = src.x;
+    }
+
+    /// Relations: read-modify-write.
+    pub fn inc(&mut self, k: i32) {
+        self.a = self.a + k;
+    }
+
+    /// Relations: shift is supported.
+    pub fn shl(&mut self, k: i32) {
+        self.a = self.a << k;
+    }
+
+    /// Relations: multi-path candidate union.
+    pub fn choose(&mut self, c: bool, src: &Pair) {
+        if c {
+            self.a = src.x
+        } else {
+            self.a = src.y
+        }
+    }
+
+    /// Non-SSA: parameter rebinding must resolve to the new pointee.
+    ///
+    /// The initial value is dead by construction (that is the point of the
+    /// test), so silence the otherwise-noisy `unused_assignments` warning.
+    #[allow(unused_assignments)]
+    pub fn rebind_param<'a>(&mut self, mut p: &'a mut i32, q: &'a mut i32) {
+        p = q;
+        *p = 1;
+    }
+
+    /// Precise address-of ret value; pointee is implied by AddrOf.
+    pub fn field_ptr(&mut self) -> &mut i32 {
+        &mut self.a
+    }
+
+    /// One path writes, the other leaves the entry value: identity candidate.
+    pub fn maybe_write(&mut self, c: bool) {
+        if c {
+            self.a = 1;
+        }
+    }
+
+    /// ret facts: aggregate construction.
+    pub fn make_pair(&self) -> Pair {
+        Pair { x: self.a, y: 0 }
+    }
+
+    /// ret + write in one API: reports both `mutates:` and `returns:`.
+    pub fn set_and_return(&mut self, v: i32) -> i32 {
+        self.a = v;
+        v
+    }
+
+    /// Fix round 1: address-of must resolve a reborrow chain to a signature
+    /// place (`&mut self.a`), not collapse to `Depend([])`.
+    pub fn field_ptr_after_write(&mut self) -> &mut i32 {
+        self.a = 0;
+        &mut self.a
+    }
+
+    /// Task 5: raw pointer address-of ret value; MIR uses `Rvalue::RawPtr`.
+    pub fn raw_field_ptr(&mut self) -> *mut i32 {
+        &mut self.a
+    }
+
+    /// Relations: a wrapper returning a guard inherits the callee's
+    /// `ret_derives`; `*ret` (the guard's Deref target) reaches `self.refcell`.
+    pub fn borrow_guard(&self) -> std::cell::RefMut<'_, i32> {
+        self.refcell.borrow_mut()
+    }
+
+    /// Relations: writing through the wrapper's guard lands on `self.refcell`.
+    pub fn write_via_guard(&self) {
+        *self.borrow_guard() = 1;
+    }
+
+    /// Relations: nested binary operands keep precedence parentheses.
+    pub fn nested_arith(&mut self) {
+        self.a = (self.a + 1) * 2;
+    }
+}
+
+/// Task 5: unsupported unary op -> `Depend` of the operand.
+pub fn not_api(p: &mut u32, q: &u32) {
+    *p = !*q;
+}
+
+/// Task 5: loop-carried expression -> widened -> `Depend`.
+pub fn loop_accum(p: &mut u32, k: u32) {
+    for _ in 0..k {
+        *p = *p + 1;
+    }
+}
+
+extern "C" {
+    fn opaque(x: u32) -> u32;
+}
+
+/// Task 5: unknown callee return -> `Depend` with argument deps.
+pub unsafe fn unknown_ret(p: &mut u32, q: u32) {
+    unsafe { *p = opaque(q) };
+}
+
+/// Task 5: indirect call destination -> `Depend` and flag.
+pub fn indirect_ret(p: &mut u32, f: fn(u32) -> u32, q: u32) {
+    *p = f(q);
+}
+
+/// Fix round 1 (Critical 1): assigning a pointer copies the pointer value,
+/// never its pointee.
+pub unsafe fn store_ptr_after_write(out: &mut *mut i32, p: *mut i32) {
+    unsafe { *p = 7 };
+    *out = p;
+}
+
+/// Fix round 1 (Critical 1): returning a raw pointer after a pointee write
+/// must not fabricate a `(*ret)` fact.
+pub unsafe fn raw_id_after_write(p: *mut i32) -> *mut i32 {
+    unsafe { *p = 7 };
+    p
+}
+
+/// Fix round 1 (Critical 3): aggregate-return fields cross a call and a
+/// pointer store field-wise.
+pub fn make_pair_args(a: i32, b: i32) -> Pair {
+    Pair { x: a, y: b }
+}
+
+pub fn store_pair(out: &mut Pair, a: i32, b: i32) {
+    let p = make_pair_args(a, b);
+    *out = p;
+}
+
+/// Whole-ret fact.
+pub fn identity(x: u32) -> u32 {
+    x
 }
 
 fn write_field(p: &mut i32) {
@@ -244,6 +392,11 @@ pub fn atomic_store_api(a: &AtomicUsize) {
 /// C2: `AtomicUsize::swap` via the hand-written table (writes `*a`).
 pub fn atomic_swap_api(a: &AtomicUsize) {
     a.swap(2, Ordering::Relaxed);
+}
+
+/// C2: atomic swap with a variable argument; the stored value depends on it.
+pub fn atomic_swap_var(a: &AtomicUsize, v: usize) {
+    a.swap(v, Ordering::Relaxed);
 }
 
 /// C2: direct intrinsic call (not covered by the table, intrinsics' MIR is an

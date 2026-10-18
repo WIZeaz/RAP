@@ -10,16 +10,20 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use glob::Pattern;
+use rustc_hash::FxHashSet;
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::DefId;
+use rustc_middle::mir::Place;
 use rustc_middle::ty::TyCtxt;
 use serde::Serialize;
 
-use crate::analysis::Analysis;
+use crate::analysis::api_contracts::contract::{AddrKind, CNumExpr};
 use crate::analysis::api_dependency::is_def_id_public;
+use crate::analysis::Analysis;
+use crate::verify::contract::types::NumericBinOp;
 
 use query::MutationQuery;
-use summary::{Incompleteness, MutationSummary};
+use summary::{Incompleteness, MutationSummary, ValueSet};
 
 pub struct MutationAnalyzer<'tcx> {
     tcx: TyCtxt<'tcx>,
@@ -34,9 +38,10 @@ impl<'tcx> Analysis for MutationAnalyzer<'tcx> {
         for api in self.public_apis() {
             let args = rustc_middle::ty::GenericArgs::identity_for_item(self.tcx, api);
             let summary = self.query.query_mutations(api, args);
-            // Skip APIs carrying no information at all; an API with flags but
-            // no writes is still worth reporting ("analysis was incomplete").
-            if summary.writes.is_empty() && summary.flags == Incompleteness::default() {
+            // Skip only APIs carrying no information at all. Values include
+            // ret facts, so every API with a non-unit return is reported;
+            // flags alone are also worth reporting ("analysis incomplete").
+            if summary.values.is_empty() && summary.flags == Incompleteness::default() {
                 continue;
             }
             self.report.push((api, summary));
@@ -207,45 +212,122 @@ impl<'tcx> MutationAnalyzer<'tcx> {
         out
     }
 
-    /// 显示层吸收：丢弃存在同根严格前缀 place 的写（整体写吸收字段写）。
-    /// typed 结果保留完整集合，仅输出层吸收。
-    fn absorbed_writes(
-        &self,
-        summary: &MutationSummary<'tcx>,
-    ) -> Vec<rustc_middle::mir::Place<'tcx>> {
-        let mut out: Vec<rustc_middle::mir::Place<'tcx>> = Vec::new();
-        for w in &summary.writes {
-            let absorbed = summary.writes.iter().any(|p| {
-                p.local == w.local
-                    && p.projection.len() < w.projection.len()
-                    && p.projection
-                        .iter()
-                        .zip(w.projection.iter())
-                        .all(|(a, b)| a == b)
-            });
-            if !absorbed {
-                out.push(*w);
-            }
+    /// Type-level field-chain suffix, e.g. `  (S::a)` or `  (A::x -> B::y)`.
+    fn chain_suffix(&self, api: DefId, place: &Place<'tcx>) -> String {
+        let chain = self.field_chain(api, place);
+        if chain.is_empty() {
+            return String::new();
         }
-        out.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
-        out
+        let parts: Vec<String> = chain
+            .iter()
+            .map(|(ty, field, _)| format!("{ty}::{field}"))
+            .collect();
+        format!("  ({})", parts.join(" -> "))
     }
 
-    /// One rendered write line: `mutates: <place><suffix>` where suffix is the
-    /// type-level field chain, e.g. `  (S::a)` or `  (A::x -> B::y)`.
-    fn write_line(&self, api: DefId, place: &rustc_middle::mir::Place<'tcx>) -> String {
-        let place_text = self.render_place(api, place);
-        let chain = self.field_chain(api, place);
-        let suffix = if chain.is_empty() {
-            String::new()
+    fn json_fields(&self, api: DefId, place: &Place<'tcx>) -> Vec<JsonField> {
+        self.field_chain(api, place)
+            .into_iter()
+            .map(|(ty, field, index)| JsonField { ty, field, index })
+            .collect()
+    }
+
+    /// Render a value relation: sorted, deduplicated `a | b | ...`.
+    fn render_value(&self, api: DefId, vs: &ValueSet<'tcx>) -> String {
+        let mut parts: Vec<String> = vs
+            .candidates()
+            .iter()
+            .map(|e| self.render_expr(api, e))
+            .collect();
+        parts.sort();
+        parts.dedup();
+        parts.join(" | ")
+    }
+
+    /// Render a binary operand. The printer emits no precedence-aware
+    /// parenthesization, so any nested `Binary` is wrapped: without this,
+    /// `(self.a + 1) * 2` would render as `self.a + 1 * 2`. Atoms (places,
+    /// constants, `Depend`, ...) stay unchanged.
+    fn render_operand(&self, api: DefId, e: &CNumExpr<'tcx>) -> String {
+        match e {
+            CNumExpr::Binary { .. } => format!("({})", self.render_expr(api, e)),
+            _ => self.render_expr(api, e),
+        }
+    }
+
+    /// Render one value expression in parameter view (mirrors the contract
+    /// renderer's surface syntax).
+    fn render_expr(&self, api: DefId, e: &CNumExpr<'tcx>) -> String {
+        match e {
+            CNumExpr::Place(p) => self.render_place(api, p),
+            CNumExpr::AddrOf { place, kind } => {
+                let p = self.render_place(api, place);
+                match kind {
+                    AddrKind::Shared => format!("&{p}"),
+                    AddrKind::Mut => format!("&mut {p}"),
+                    AddrKind::RawConst => format!("&raw const {p}"),
+                    AddrKind::RawMut => format!("&raw mut {p}"),
+                }
+            }
+            CNumExpr::Depend(places) => {
+                let parts: Vec<String> = places.iter().map(|p| self.render_place(api, p)).collect();
+                format!("Depend([{}])", parts.join(", "))
+            }
+            CNumExpr::Const(n) => n.to_string(),
+            CNumExpr::SizeOf(t) => format!("size_of({t})"),
+            CNumExpr::AlignOf(t) => format!("align_of({t})"),
+            CNumExpr::Len(inner) => format!("len({})", self.render_operand(api, inner)),
+            CNumExpr::Binary { op, lhs, rhs } => format!(
+                "{} {} {}",
+                self.render_operand(api, lhs),
+                bin_op_str(*op),
+                self.render_operand(api, rhs)
+            ),
+        }
+    }
+
+    /// One rendered write line: `mutates: <place> = <value><suffix>` where
+    /// the suffix is the type-level field chain, e.g. `  (S::a)` or
+    /// `  (A::x -> B::y)`.
+    fn mutation_line(&self, api: DefId, place: &Place<'tcx>, value: &ValueSet<'tcx>) -> String {
+        format!(
+            "mutates: {} = {}{}",
+            self.render_place(api, place),
+            self.render_value(api, value),
+            self.chain_suffix(api, place)
+        )
+    }
+
+    /// One rendered pointee line: `returns: ret -> <place><suffix>`.
+    fn pointee_line(&self, api: DefId, place: &Place<'tcx>) -> String {
+        format!(
+            "returns: ret -> {}{}",
+            self.render_place(api, place),
+            self.chain_suffix(api, place)
+        )
+    }
+
+    /// Field-chain suffix for a ret value line: normally the fact place's own
+    /// chain. A whole-`ret` fact has no chain of its own, so it borrows the
+    /// chain of its single distinct `AddrOf` target; with multiple distinct
+    /// targets the suffix is ambiguous and omitted.
+    fn ret_value_suffix(&self, api: DefId, place: &Place<'tcx>, value: &ValueSet<'tcx>) -> String {
+        let suffix = self.chain_suffix(api, place);
+        if !suffix.is_empty() || !place.projection.is_empty() {
+            return suffix;
+        }
+        let mut targets: FxHashSet<Place<'tcx>> = FxHashSet::default();
+        for e in value.candidates() {
+            if let CNumExpr::AddrOf { place, .. } = e {
+                targets.insert(place);
+            }
+        }
+        if targets.len() == 1 {
+            let target = targets.into_iter().next().expect("one target");
+            self.chain_suffix(api, &target)
         } else {
-            let parts: Vec<String> = chain
-                .iter()
-                .map(|(ty, field, _)| format!("{ty}::{field}"))
-                .collect();
-            format!("  ({})", parts.join(" -> "))
-        };
-        format!("mutates: {place_text}{suffix}")
+            String::new()
+        }
     }
 
     fn emit_text(&self) {
@@ -256,15 +338,50 @@ impl<'tcx> MutationAnalyzer<'tcx> {
             if flags != Incompleteness::default() {
                 out.push_str(&format!("  incomplete: {flags:?}\n"));
             }
-            let mut writes: Vec<String> = self
-                .absorbed_writes(summary)
-                .iter()
-                .map(|p| self.write_line(*api, p))
-                .collect();
+            let mut writes: Vec<String> = absorbed_facts(
+                summary
+                    .values
+                    .iter()
+                    .filter(|(p, _)| p.local.as_usize() >= 1),
+            )
+            .into_iter()
+            .map(|(p, v)| self.mutation_line(*api, p, v))
+            .collect();
             writes.sort();
             writes.dedup();
             for w in writes {
                 out.push_str(&format!("  {w}\n"));
+            }
+
+            let mut rets = absorbed_facts(summary.ret_values());
+            rets.sort_by_key(|(p, _)| self.render_place(*api, p));
+            let implied: FxHashSet<Place<'tcx>> = rets
+                .iter()
+                .flat_map(|(_, v)| v.candidates())
+                .filter_map(|e| match e {
+                    CNumExpr::AddrOf { place, .. } => Some(place),
+                    _ => None,
+                })
+                .collect();
+            for (p, v) in &rets {
+                out.push_str(&format!(
+                    "  returns: {} = {}{}\n",
+                    self.render_place(*api, p),
+                    self.render_value(*api, v),
+                    self.ret_value_suffix(*api, p, v)
+                ));
+            }
+            // Pointee lines only for ret-derives not implied by an AddrOf
+            // candidate in a ret value fact.
+            let mut pointees: Vec<Place<'tcx>> = summary
+                .ret_derives
+                .iter()
+                .filter(|p| !implied.contains(p))
+                .copied()
+                .collect();
+            pointees.sort_by_key(|p| self.render_place(*api, p));
+            for p in pointees {
+                out.push_str(&format!("  {}\n", self.pointee_line(*api, &p)));
             }
         }
         rap_info!("{out}");
@@ -280,19 +397,79 @@ impl<'tcx> MutationAnalyzer<'tcx> {
                     api: self.tcx.def_path_str(*api),
                     flags: summary.flags,
                     mutations: {
-                        let mut v: Vec<JsonMutation> = self
-                            .absorbed_writes(summary)
+                        let mut v: Vec<JsonMutation> = absorbed_facts(
+                            summary
+                                .values
+                                .iter()
+                                .filter(|(p, _)| p.local.as_usize() >= 1),
+                        )
+                        .into_iter()
+                        .map(|(p, vs)| JsonMutation {
+                            place: self.render_place(*api, p),
+                            fields: self.json_fields(*api, p),
+                            value: self.render_value(*api, vs),
+                        })
+                        .collect();
+                        v.sort_by(|a, b| {
+                            (a.place.as_str(), a.value.as_str())
+                                .cmp(&(b.place.as_str(), b.value.as_str()))
+                        });
+                        v
+                    },
+                    returns: {
+                        let rets = absorbed_facts(summary.ret_values());
+                        let implied: FxHashSet<Place<'tcx>> = rets
                             .iter()
-                            .map(|p| JsonMutation {
-                                place: self.render_place(*api, p),
-                                fields: self
-                                    .field_chain(*api, p)
-                                    .into_iter()
-                                    .map(|(ty, field, index)| JsonField { ty, field, index })
-                                    .collect(),
+                            .flat_map(|(_, vs)| vs.candidates())
+                            .filter_map(|e| match e {
+                                CNumExpr::AddrOf { place, .. } => Some(place),
+                                _ => None,
                             })
                             .collect();
+                        let mut v: Vec<JsonReturn> = Vec::new();
+                        for (p, vs) in &rets {
+                            let mut pointees: Vec<JsonPointee> = vs
+                                .candidates()
+                                .into_iter()
+                                .filter_map(|e| match e {
+                                    CNumExpr::AddrOf { place, .. } => Some(JsonPointee {
+                                        place: self.render_place(*api, &place),
+                                        fields: self.json_fields(*api, &place),
+                                    }),
+                                    _ => None,
+                                })
+                                .collect();
+                            pointees.sort_by(|a, b| a.place.cmp(&b.place));
+                            pointees.dedup_by(|a, b| a.place == b.place);
+                            v.push(JsonReturn {
+                                kind: "value",
+                                place: self.render_place(*api, p),
+                                fields: self.json_fields(*api, p),
+                                value: Some(self.render_value(*api, vs)),
+                                pointees: (!pointees.is_empty()).then_some(pointees),
+                                points_to: None,
+                            });
+                        }
                         v.sort_by(|a, b| a.place.cmp(&b.place));
+                        // Pointee entries for ret-derives not implied by any
+                        // value fact's AddrOf candidate.
+                        let mut pointees: Vec<Place<'tcx>> = summary
+                            .ret_derives
+                            .iter()
+                            .filter(|p| !implied.contains(p))
+                            .copied()
+                            .collect();
+                        pointees.sort_by_key(|p| self.render_place(*api, p));
+                        for p in pointees {
+                            v.push(JsonReturn {
+                                kind: "pointee",
+                                place: "ret".to_string(),
+                                fields: self.json_fields(*api, &p),
+                                value: None,
+                                pointees: None,
+                                points_to: Some(self.render_place(*api, &p)),
+                            });
+                        }
                         v
                     },
                 })
@@ -306,6 +483,30 @@ impl<'tcx> MutationAnalyzer<'tcx> {
     }
 }
 
+/// Display-level absorption: drop a fact when a precise strict-prefix parent
+/// fact exists (a whole write absorbs field writes). An imprecise parent
+/// (`Depend`/widened) does not absorb precise children, so field precision is
+/// not lost. Typed results keep the full set; only output absorbs.
+fn absorbed_facts<'a, 'tcx>(
+    facts: impl Iterator<Item = (&'a Place<'tcx>, &'a ValueSet<'tcx>)>,
+) -> Vec<(&'a Place<'tcx>, &'a ValueSet<'tcx>)> {
+    let all: Vec<_> = facts.collect();
+    all.iter()
+        .copied()
+        .filter(|(p, _)| {
+            !all.iter().any(|(q, qv)| {
+                q.local == p.local
+                    && q.projection.len() < p.projection.len()
+                    && q.projection
+                        .iter()
+                        .zip(p.projection.iter())
+                        .all(|(a, b)| a == b)
+                    && qv.is_precise()
+            })
+        })
+        .collect()
+}
+
 #[derive(Serialize)]
 struct JsonReport {
     apis: Vec<JsonApi>,
@@ -316,10 +517,33 @@ struct JsonApi {
     api: String,
     flags: Incompleteness,
     mutations: Vec<JsonMutation>,
+    returns: Vec<JsonReturn>,
 }
 
 #[derive(Serialize)]
 struct JsonMutation {
+    place: String,
+    fields: Vec<JsonField>,
+    value: String,
+}
+
+#[derive(Serialize)]
+struct JsonReturn {
+    /// `"value"` (ret final value) or `"pointee"` (`ret_derives`).
+    kind: &'static str,
+    place: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    fields: Vec<JsonField>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    value: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pointees: Option<Vec<JsonPointee>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    points_to: Option<String>,
+}
+
+#[derive(Serialize)]
+struct JsonPointee {
     place: String,
     fields: Vec<JsonField>,
 }
@@ -329,4 +553,21 @@ struct JsonField {
     ty: String,
     field: String,
     index: usize,
+}
+
+fn bin_op_str(op: NumericBinOp) -> &'static str {
+    match op {
+        NumericBinOp::Add => "+",
+        NumericBinOp::Sub => "-",
+        NumericBinOp::Mul => "*",
+        NumericBinOp::Div => "/",
+        NumericBinOp::Rem => "%",
+        NumericBinOp::Min => "min",
+        NumericBinOp::Max => "max",
+        NumericBinOp::BitAnd => "&",
+        NumericBinOp::BitOr => "|",
+        NumericBinOp::BitXor => "^",
+        NumericBinOp::Shl => "<<",
+        NumericBinOp::Shr => ">>",
+    }
 }

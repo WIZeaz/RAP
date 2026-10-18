@@ -14,9 +14,21 @@ use crate::verify::contract::types::{
     PropertyArg, PropertyKind, RelOp,
 };
 
-/// Numeric/value expression: places, constants, and size/align arithmetic.
-/// Place arguments and numeric exprs are one tree so WP substitution is a
-/// single recursive traversal.
+/// Which kind of address `AddrOf` denotes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum AddrKind {
+    Shared,
+    Mut,
+    RawConst,
+    RawMut,
+}
+
+/// Numeric/value expression: places, constants, size/align arithmetic, plus
+/// the mutation-only `AddrOf` (address of a place) and `Depend` (a value that
+/// cannot be expressed precisely, described by the places it data-depends on)
+/// variants. Place arguments and numeric exprs are one tree so WP substitution
+/// is a single recursive traversal. Contract analysis never constructs
+/// `AddrOf`/`Depend`; only the mutation module does.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum CNumExpr<'tcx> {
     Place(Place<'tcx>),
@@ -29,6 +41,11 @@ pub(crate) enum CNumExpr<'tcx> {
         lhs: Box<CNumExpr<'tcx>>,
         rhs: Box<CNumExpr<'tcx>>,
     },
+    AddrOf {
+        place: Place<'tcx>,
+        kind: AddrKind,
+    },
+    Depend(Vec<Place<'tcx>>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -420,6 +437,22 @@ pub(crate) fn render_expr<'tcx>(
             op,
             render_expr(tcx, body, rhs, param_names)
         ),
+        CNumExpr::AddrOf { place, kind } => {
+            let p = render_place(tcx, body, place, param_names);
+            match kind {
+                AddrKind::Shared => format!("&{p}"),
+                AddrKind::Mut => format!("&mut {p}"),
+                AddrKind::RawConst => format!("&raw const {p}"),
+                AddrKind::RawMut => format!("&raw mut {p}"),
+            }
+        }
+        CNumExpr::Depend(places) => {
+            let parts: Vec<String> = places
+                .iter()
+                .map(|p| render_place(tcx, body, p, param_names))
+                .collect();
+            format!("Depend([{}])", parts.join(", "))
+        }
     }
 }
 

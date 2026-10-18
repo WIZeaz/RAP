@@ -4,11 +4,12 @@ use rustc_abi::FieldIdx;
 use rustc_hash::{FxHashMap, FxHashSet};
 use rustc_hir::def_id::DefId;
 use rustc_middle::mir::{Local, Place, PlaceElem};
-use rustc_middle::ty::{GenericArgsRef, Ty, TyCtxt, TyKind};
+use rustc_middle::ty::{GenericArgsRef, Mutability, Ty, TyCtxt, TyKind};
 use serde::Serialize;
 
-use super::table::{PlaceTemplate, TableEntry};
+use super::table::{PlaceTemplate, TableEntry, ValueTemplate};
 use crate::analysis::alias::adt_from_ty;
+use crate::analysis::api_contracts::contract::{AddrKind, CNumExpr};
 
 #[cfg(not(rapx_has_skip_norm_wip))]
 use crate::compat::SkipNormWip;
@@ -22,7 +23,13 @@ pub(crate) const MAX_PROJ_LEN: usize = 8;
 /// self-referential definitions.
 pub(crate) const MAX_PTR_WRAPPER_DEPTH: usize = 4;
 
-/// Coverage annotations (NOT an error type): `writes` always holds; flags only
+/// Cap on alternative value expressions kept per place before widening.
+pub(crate) const MAX_CANDIDATES: usize = 4;
+
+/// Cap on expression-tree depth before widening.
+pub(crate) const MAX_EXPR_DEPTH: usize = 8;
+
+/// Coverage annotations (NOT an error type): `values` always holds; flags only
 /// record known gaps. Kept as a struct (not Result) because the dataflow join
 /// and call-chain propagation are component-wise unions.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
@@ -32,6 +39,8 @@ pub(crate) struct Incompleteness {
     pub unknown_callee: bool,
     pub unresolved_place: bool,
     pub unsupported_rvalue: bool,
+    /// Widening happened inside `ValueSet` (candidate overflow / depth cap).
+    pub widened: bool,
 }
 
 impl Incompleteness {
@@ -41,26 +50,195 @@ impl Incompleteness {
         self.unknown_callee |= other.unknown_callee;
         self.unresolved_place |= other.unresolved_place;
         self.unsupported_rvalue |= other.unsupported_rvalue;
+        self.widened |= other.widened;
+    }
+}
+
+/// Value relation of one place: either a small set of precise expressions, or
+/// (after widening) a set of dependency places the value may derive from.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ValueSet<'tcx> {
+    pub exprs: FxHashSet<CNumExpr<'tcx>>,
+    pub impact: FxHashSet<Place<'tcx>>,
+    pub widened: bool,
+}
+
+impl<'tcx> ValueSet<'tcx> {
+    pub(crate) fn from_expr(e: CNumExpr<'tcx>) -> Self {
+        match e {
+            // `Depend` is output-only: it is materialized from `impact` by
+            // `candidates()`, never stored in `exprs`.
+            CNumExpr::Depend(ps) => Self::unknown(ps.into_iter().collect()),
+            e if expr_depth(&e) > MAX_EXPR_DEPTH => {
+                let mut impact = FxHashSet::default();
+                visit_leaves(&e, &mut |p| {
+                    impact.insert(p);
+                });
+                Self {
+                    exprs: FxHashSet::default(),
+                    impact,
+                    widened: true,
+                }
+            }
+            e => Self {
+                exprs: FxHashSet::from_iter([e]),
+                impact: Default::default(),
+                widened: false,
+            },
+        }
+    }
+
+    pub(crate) fn from_place(p: Place<'tcx>) -> Self {
+        Self::from_expr(CNumExpr::Place(p))
+    }
+
+    pub(crate) fn from_const(n: u128) -> Self {
+        Self::from_expr(CNumExpr::Const(n))
+    }
+
+    pub(crate) fn unknown(impact: FxHashSet<Place<'tcx>>) -> Self {
+        Self {
+            exprs: FxHashSet::default(),
+            impact,
+            widened: true,
+        }
+    }
+
+    pub(crate) fn is_precise(&self) -> bool {
+        !self.widened && !self.exprs.is_empty() && self.impact.is_empty()
+    }
+
+    pub(crate) fn deps(&self) -> FxHashSet<Place<'tcx>> {
+        let mut out = self.impact.clone();
+        for e in &self.exprs {
+            visit_leaves(e, &mut |p| {
+                out.insert(p);
+            });
+        }
+        out
+    }
+
+    pub(crate) fn join(&mut self, other: &Self) -> bool {
+        let mut changed = false;
+        if !self.widened && (other.widened || other.exprs.len() > MAX_CANDIDATES) {
+            let dropped: Vec<_> = self.exprs.drain().collect();
+            for e in dropped {
+                visit_leaves(&e, &mut |p| {
+                    changed |= self.impact.insert(p);
+                });
+            }
+            self.widened = true;
+            changed = true;
+        }
+        if self.widened {
+            for e in &other.exprs {
+                visit_leaves(e, &mut |p| {
+                    changed |= self.impact.insert(p);
+                });
+            }
+        } else {
+            for e in &other.exprs {
+                if !self.exprs.contains(e) {
+                    self.exprs.insert(e.clone());
+                    changed = true;
+                }
+            }
+            if self.exprs.len() > MAX_CANDIDATES
+                || self.exprs.iter().any(|e| expr_depth(e) > MAX_EXPR_DEPTH)
+            {
+                let dropped: Vec<_> = self.exprs.drain().collect();
+                for e in dropped {
+                    visit_leaves(&e, &mut |p| {
+                        changed |= self.impact.insert(p);
+                    });
+                }
+                self.widened = true;
+                changed = true;
+            }
+        }
+        for p in &other.impact {
+            changed |= self.impact.insert(*p);
+        }
+        changed
+    }
+
+    pub(crate) fn candidates(&self) -> Vec<CNumExpr<'tcx>> {
+        let mut out: Vec<_> = self.exprs.iter().cloned().collect();
+        if self.widened || self.exprs.is_empty() || !self.impact.is_empty() {
+            out.push(CNumExpr::Depend(canonical_depend(
+                self.impact.iter().copied(),
+            )));
+        }
+        out
+    }
+}
+
+/// Canonical (deduped, deterministically sorted) dependency list.
+pub(crate) fn canonical_depend<'tcx>(
+    places: impl IntoIterator<Item = Place<'tcx>>,
+) -> Vec<Place<'tcx>> {
+    let set: FxHashSet<Place<'tcx>> = places.into_iter().collect();
+    let mut out: Vec<_> = set.into_iter().collect();
+    out.sort_by_cached_key(|p| (p.local.as_usize(), format!("{:?}", p.projection)));
+    out
+}
+
+pub(crate) fn expr_depth(e: &CNumExpr<'_>) -> usize {
+    match e {
+        CNumExpr::Place(_)
+        | CNumExpr::Const(_)
+        | CNumExpr::SizeOf(_)
+        | CNumExpr::AlignOf(_)
+        | CNumExpr::Depend(_)
+        | CNumExpr::AddrOf { .. } => 1,
+        CNumExpr::Len(x) => 1 + expr_depth(x),
+        CNumExpr::Binary { lhs, rhs, .. } => 1 + expr_depth(lhs).max(expr_depth(rhs)),
+    }
+}
+
+pub(crate) fn visit_leaves<'tcx>(e: &CNumExpr<'tcx>, f: &mut dyn FnMut(Place<'tcx>)) {
+    match e {
+        CNumExpr::Place(p) => f(*p),
+        CNumExpr::AddrOf { place, .. } => f(*place),
+        CNumExpr::Depend(ps) => ps.iter().for_each(|p| f(*p)),
+        CNumExpr::Len(x) => visit_leaves(x, f),
+        CNumExpr::Binary { lhs, rhs, .. } => {
+            visit_leaves(lhs, f);
+            visit_leaves(rhs, f);
+        }
+        CNumExpr::Const(_) | CNumExpr::SizeOf(_) | CNumExpr::AlignOf(_) => {}
     }
 }
 
 /// Mutation summary of one function instance (the memoization unit).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct MutationSummary<'tcx> {
-    /// Signature-rooted places that may be written (observable writes only).
-    pub writes: FxHashSet<Place<'tcx>>,
-    /// Argument-rooted places the return value may point into. ONLY populated
-    /// from the hand-written table (interior-mutability accessors); MIR
-    /// analysis never produces ret derivations in v1.
+    /// Place -> value relation. Signature-rooted writes have `local >= 1`;
+    /// `local == 0` entries describe the return value.
+    pub values: FxHashMap<Place<'tcx>, ValueSet<'tcx>>,
+    /// Argument-rooted places `*ret` (pointer deref or `Deref` impl) may
+    /// reach. Populated from the hand-written table and, for MIR-analyzed
+    /// bodies, auto-derived at extraction from precise ret value candidates
+    /// (`AddrOf` / pointer `Place`) and from call-chain derivation of `_0`.
     pub ret_derives: FxHashSet<Place<'tcx>>,
     pub flags: Incompleteness,
 }
 
-impl MutationSummary<'_> {
+impl<'tcx> MutationSummary<'tcx> {
     /// No known gaps. Consumers (e.g. a fuzzer) may use this to pick a trust level.
     #[allow(dead_code)]
     pub fn is_complete(&self) -> bool {
         self.flags == Incompleteness::default()
+    }
+
+    /// Parameter-rooted writes (local 0 is the return place, excluded here).
+    pub(crate) fn writes(&self) -> impl Iterator<Item = &Place<'tcx>> {
+        self.values.keys().filter(|p| p.local.as_usize() >= 1)
+    }
+
+    /// Return-value facts (`local == 0`, projection included).
+    pub(crate) fn ret_values(&self) -> impl Iterator<Item = (&Place<'tcx>, &ValueSet<'tcx>)> {
+        self.values.iter().filter(|(p, _)| p.local.as_usize() == 0)
     }
 }
 
@@ -203,6 +381,30 @@ pub(crate) fn is_transparent_wrapper(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
     )
 }
 
+/// 从给定 local 与起始类型出发，构建模板的投影链（Deref + 透明包装值链）。
+fn template_place<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    local: Local,
+    mut ty: Ty<'tcx>,
+    deref: bool,
+    value_chain: bool,
+) -> Option<Place<'tcx>> {
+    let mut elems: Vec<PlaceElem<'tcx>> = Vec::new();
+    if deref {
+        ty = peel_ptr(ty)?;
+        elems.push(PlaceElem::Deref);
+    }
+    if value_chain {
+        // 沿透明包装的 `value` 字段逐层下降，落到内部 T；非包装类型正常止步；
+        // 包装上缺 `value` 字段则模板实例化失败（unresolved_place）。
+        elems.extend(value_chain_elems(tcx, ty)?);
+    }
+    Some(Place {
+        local,
+        projection: tcx.mk_place_elems(&elems),
+    })
+}
+
 /// 把模板实例化为 callee frame 的 Place（Field 投影需要真实 Ty）。
 fn instantiate_template<'tcx>(
     tcx: TyCtxt<'tcx>,
@@ -217,29 +419,99 @@ fn instantiate_template<'tcx>(
         .fn_sig(callee)
         .instantiate(tcx, callee_args)
         .skip_norm_wip();
-    let inputs = sig.inputs().skip_binder();
-    let mut ty = *inputs.get(t.base)?;
-    let mut elems: Vec<PlaceElem<'tcx>> = Vec::new();
-    if t.deref {
-        ty = peel_ptr(ty)?;
-        elems.push(PlaceElem::Deref);
+    // `ret` 模板从返回类型出发、落在 `_0`；其余从第 `base` 个入参出发。
+    let (local, ty) = if t.ret {
+        (Local::from_usize(0), sig.output().skip_binder())
+    } else {
+        (
+            Local::from_usize(t.base + 1),
+            *sig.inputs().skip_binder().get(t.base)?,
+        )
+    };
+    template_place(tcx, local, ty, t.deref, t.value_chain)
+}
+
+/// 透明包装的 `value` 字段逐层下降投影（不含 Deref）。
+fn value_chain_elems<'tcx>(tcx: TyCtxt<'tcx>, mut ty: Ty<'tcx>) -> Option<Vec<PlaceElem<'tcx>>> {
+    let mut elems = Vec::new();
+    while let Some((adt_did, _)) = adt_from_ty(ty) {
+        if !is_transparent_wrapper(tcx, adt_did) {
+            break;
+        }
+        let (idx, fty) = transparent_value_field(tcx, ty)?;
+        elems.push(PlaceElem::Field(idx, fty));
+        ty = fty;
     }
-    if t.value_chain {
-        // 沿透明包装的 `value` 字段逐层下降，落到内部 T；非包装类型正常止步；
-        // 包装上缺 `value` 字段则模板实例化失败（unresolved_place）。
-        while let Some((adt_did, _)) = adt_from_ty(ty) {
-            if !is_transparent_wrapper(tcx, adt_did) {
-                break;
+    Some(elems)
+}
+
+/// 由入参类型解出透明包装值链上的完整投影（含首个 Deref）：
+/// `arg_k -> *arg_k -> (*arg_k).value...`。
+fn wrapped_value_elems<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Vec<PlaceElem<'tcx>>> {
+    let ty = peel_ptr(ty)?;
+    let mut elems = vec![PlaceElem::Deref];
+    elems.extend(value_chain_elems(tcx, ty)?);
+    Some(elems)
+}
+
+/// 地址种类取自 callee 返回类型。
+fn addr_kind(out: Ty<'_>) -> AddrKind {
+    match out.kind() {
+        TyKind::RawPtr(_, Mutability::Mut) => AddrKind::RawMut,
+        TyKind::RawPtr(_, _) => AddrKind::RawConst,
+        TyKind::Ref(_, _, Mutability::Mut) => AddrKind::Mut,
+        _ => AddrKind::Shared,
+    }
+}
+
+/// 实例化值模板：结果是 callee frame 中代表该关系的 `ValueSet`。
+fn instantiate_value<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    callee: DefId,
+    callee_args: GenericArgsRef<'tcx>,
+    v: &ValueTemplate,
+) -> Option<ValueSet<'tcx>> {
+    let sig = tcx
+        .fn_sig(callee)
+        .instantiate(tcx, callee_args)
+        .skip_norm_wip();
+    match v {
+        ValueTemplate::Arg(k) => Some(ValueSet::from_place(Place {
+            local: Local::from_usize(k + 1),
+            projection: tcx.mk_place_elems(&[]),
+        })),
+        ValueTemplate::Pointee(k) => Some(ValueSet::from_place(Place {
+            local: Local::from_usize(k + 1),
+            projection: tcx.mk_place_elems(&[PlaceElem::Deref]),
+        })),
+        ValueTemplate::WrappedValue(k) => {
+            let ty = *sig.inputs().skip_binder().get(*k)?;
+            let elems = wrapped_value_elems(tcx, ty)?;
+            Some(ValueSet::from_place(Place {
+                local: Local::from_usize(k + 1),
+                projection: tcx.mk_place_elems(&elems),
+            }))
+        }
+        ValueTemplate::AddrOfWrappedValue(k) => {
+            let ty = *sig.inputs().skip_binder().get(*k)?;
+            let elems = wrapped_value_elems(tcx, ty)?;
+            let place = Place {
+                local: Local::from_usize(k + 1),
+                projection: tcx.mk_place_elems(&elems),
+            };
+            Some(ValueSet::from_expr(CNumExpr::AddrOf {
+                place,
+                kind: addr_kind(sig.output().skip_binder()),
+            }))
+        }
+        ValueTemplate::Depend(ts) => {
+            let mut places = Vec::new();
+            for t in ts {
+                places.push(instantiate_template(tcx, callee, callee_args, t)?);
             }
-            let (idx, fty) = transparent_value_field(tcx, ty)?;
-            elems.push(PlaceElem::Field(idx, fty));
-            ty = fty;
+            Some(ValueSet::unknown(FxHashSet::from_iter(places)))
         }
     }
-    Some(Place {
-        local: Local::from_usize(t.base + 1),
-        projection: tcx.mk_place_elems(&elems),
-    })
 }
 
 /// 表条目 → callee frame 的 MutationSummary。
@@ -251,9 +523,38 @@ pub(crate) fn instantiate_templates<'tcx>(
 ) -> MutationSummary<'tcx> {
     let mut out = MutationSummary::default();
     for t in &entry.writes {
-        match instantiate_template(tcx, callee, callee_args, t) {
-            Some(p) => {
-                out.writes.insert(p);
+        let Some(p) = instantiate_template(tcx, callee, callee_args, t) else {
+            out.flags.unresolved_place = true;
+            continue;
+        };
+        // 显式值模板优先；无模板时退化为“写入目标依赖自身”。
+        let value = match entry.values.iter().find(|(pt, _)| pt == t) {
+            Some((_, vt)) => match instantiate_value(tcx, callee, callee_args, vt) {
+                Some(v) => v,
+                None => {
+                    out.flags.unresolved_place = true;
+                    ValueSet::unknown(FxHashSet::from_iter([p]))
+                }
+            },
+            None => ValueSet::unknown(FxHashSet::from_iter([p])),
+        };
+        out.values.insert(p, value);
+    }
+    // ret 模板的值落在 `_0`（返回 place）。
+    for (pt, vt) in &entry.values {
+        if !pt.ret {
+            continue;
+        }
+        let place = match instantiate_template(tcx, callee, callee_args, pt) {
+            Some(p) => p,
+            None => {
+                out.flags.unresolved_place = true;
+                continue;
+            }
+        };
+        match instantiate_value(tcx, callee, callee_args, vt) {
+            Some(v) => {
+                out.values.insert(place, v);
             }
             None => out.flags.unresolved_place = true,
         }
@@ -281,15 +582,19 @@ pub(crate) enum ResolveOutcome<'tcx> {
 
 /// Resolve a place through the derivation map (spec 的三态解析).
 /// `arg_count` = body.arg_count；`derivation` 只含临时 local（参数不入表）。
+/// A rebound parameter is no longer the identity: it resolves through the
+/// derivation seeded by the rebinding assignment.
 pub(crate) fn resolve_place<'tcx>(
     tcx: TyCtxt<'tcx>,
     derivation: &FxHashMap<Local, FxHashSet<Place<'tcx>>>,
+    rebound: &FxHashSet<Local>,
     arg_count: usize,
     place: &Place<'tcx>,
 ) -> ResolveOutcome<'tcx> {
     let idx = place.local.as_usize();
+    let rebound_param = idx >= 1 && idx <= arg_count && rebound.contains(&place.local);
     // case 1: signature-rooted（含参数与 _0），截断后原样返回
-    if idx <= arg_count {
+    if idx <= arg_count && !rebound_param {
         return match append_projection(tcx, &Place::from(place.local), &place.projection) {
             Some(p) => ResolveOutcome::Places(FxHashSet::from_iter([p])),
             None => ResolveOutcome::Unknown,

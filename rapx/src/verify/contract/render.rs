@@ -159,6 +159,8 @@ pub(crate) fn display_expr_user_friendly<'tcx>(
                 NumericBinOp::BitAnd => "&",
                 NumericBinOp::BitOr => "|",
                 NumericBinOp::BitXor => "^",
+                NumericBinOp::Shl => "<<",
+                NumericBinOp::Shr => ">>",
             };
             format!("{lhs_str} {op_str} {rhs_str}")
         }
