@@ -147,7 +147,7 @@ impl<'tcx, 'a> ContextBuilder<'tcx, 'a> {
             .map(|(var, path, src)| {
                 format!(
                     "{} => {}",
-                    [var.to_string(), self.fmt_path(*var, path)].join("."),
+                    format!("{}{}", var, self.fmt_path(*var, path)),
                     self.fmt_source(src)
                 )
             })
@@ -211,7 +211,7 @@ impl<'tcx, 'a> ContextBuilder<'tcx, 'a> {
             })
             .collect();
 
-        format!("{}", segs.join("."))
+        format!("[{}]", segs.join(", "))
     }
 
     /// Resolve one field projection to (name, field type). Pointer layers are
