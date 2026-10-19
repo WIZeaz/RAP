@@ -95,15 +95,6 @@ impl<'tcx> ContractQuery<'tcx> {
             });
         }
 
-        // Modeled getter: assumed to have no preconditions; do not dive into
-        // its MIR (internal calls would only pollute flags). Its value
-        // relation is supplied by mutation analysis at transfer time.
-        if super::modeled_getters::is_modeled_getter(self.tcx, def_id) {
-            let result = Rc::new(ApiContracts::default());
-            self.cache.borrow_mut().insert(key, result.clone());
-            return result;
-        }
-
         // Leaf: std/core/alloc with JSON annotations takes priority.
         if is_std_crate_def_id(self.tcx, def_id) {
             let props = query_json_contracts(self.tcx, def_id);

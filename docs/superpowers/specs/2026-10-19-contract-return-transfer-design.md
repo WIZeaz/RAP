@@ -277,9 +277,10 @@ fixture `rapx/tests/analyze/contract_simple/` + `rapx/tests/suites/analyze.rs`�
 的包裹拆解），因此三者的 ret 关系都变成精确值；其他 transmute 仍
 `Depend` + `unsupported_rvalue`。
 
-保留 `modeled_getters::is_modeled_getter` 谓词，用于 contract query 跳过这些
-getter 的 MIR（避免内部调用污染 flags）。穿透行为本身不再有单表达式快路径，
-统一走 mutation 转移与降级规则。
+`modeled_getters::is_modeled_getter` 的 query 短路也已删除（2026-10-19）：
+当前工具链下这三个 getter 的 MIR 分析不产生 contract 或 flag，短路对输出无影响；
+穿透行为统一走 mutation 转移与降级规则。若未来 std 内部实现引入 flag/contract，
+需要重新评估是否恢复该建模边界。
 
 ## 模块改动清单
 

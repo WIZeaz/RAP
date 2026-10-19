@@ -3,7 +3,6 @@
 
 pub mod contract;
 pub mod dataflow;
-pub mod modeled_getters;
 pub mod query;
 
 use std::path::PathBuf;
