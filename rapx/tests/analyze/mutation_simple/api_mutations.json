@@ -1286,6 +1286,30 @@
       ]
     },
     {
+      "api": "nn_as_ptr",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unknown_callee": false,
+        "unresolved_place": false,
+        "unsupported_rvalue": false,
+        "widened": false
+      },
+      "mutations": [],
+      "returns": [
+        {
+          "kind": "value",
+          "place": "ret",
+          "value": "n"
+        },
+        {
+          "kind": "pointee",
+          "place": "ret",
+          "points_to": "*n"
+        }
+      ]
+    },
+    {
       "api": "not_api",
       "flags": {
         "recursion": false,
@@ -1482,6 +1506,88 @@
         }
       ],
       "returns": []
+    },
+    {
+      "api": "vec_as_ptr",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unknown_callee": false,
+        "unresolved_place": false,
+        "unsupported_rvalue": false,
+        "widened": false
+      },
+      "mutations": [],
+      "returns": [
+        {
+          "kind": "value",
+          "place": "ret",
+          "value": "v.buf.inner.ptr"
+        },
+        {
+          "kind": "pointee",
+          "place": "ret",
+          "fields": [
+            {
+              "ty": "std::vec::Vec",
+              "field": "buf",
+              "index": 0
+            },
+            {
+              "ty": "alloc::raw_vec::RawVec",
+              "field": "inner",
+              "index": 0
+            },
+            {
+              "ty": "alloc::raw_vec::RawVecInner",
+              "field": "ptr",
+              "index": 0
+            }
+          ],
+          "points_to": "*v.buf.inner.ptr"
+        },
+        {
+          "kind": "pointee",
+          "place": "ret",
+          "fields": [
+            {
+              "ty": "std::vec::Vec",
+              "field": "buf",
+              "index": 0
+            },
+            {
+              "ty": "alloc::raw_vec::RawVec",
+              "field": "inner",
+              "index": 0
+            },
+            {
+              "ty": "alloc::raw_vec::RawVecInner",
+              "field": "ptr",
+              "index": 0
+            }
+          ],
+          "points_to": "*v.buf.inner.ptr"
+        }
+      ]
+    },
+    {
+      "api": "vec_len",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unknown_callee": false,
+        "unresolved_place": false,
+        "unsupported_rvalue": true,
+        "widened": false
+      },
+      "mutations": [],
+      "returns": [
+        {
+          "kind": "value",
+          "place": "ret",
+          "value": "v.len"
+        }
+      ]
     },
     {
       "api": "whole_and_field",

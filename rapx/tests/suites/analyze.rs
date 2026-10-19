@@ -885,6 +885,19 @@ fn json_api_block<'a>(json: &'a str, api: &str) -> &'a str {
 }
 
 #[test]
+fn mutation_pointer_wrapper_transmute_stays_precise() {
+    let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
+    let nn = mutation_block(&output, "nn_as_ptr");
+    assert_contain(nn, "returns: ret = n");
+    assert_not_contain(nn, "Depend(");
+    let vp = mutation_block(&output, "vec_as_ptr");
+    assert_contain(vp, "returns: ret = v.buf.inner.ptr");
+    assert_not_contain(vp, "Depend(");
+    let vl = mutation_block(&output, "vec_len");
+    assert_contain(vl, "returns: ret = v.len");
+}
+
+#[test]
 fn mutation_report_header_and_glob() {
     let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
     assert_contain(&output, "Mutation Report:");

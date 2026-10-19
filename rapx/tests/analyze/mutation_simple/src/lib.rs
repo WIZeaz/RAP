@@ -418,3 +418,19 @@ pub fn from_raw_parts_api<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
 pub fn from_raw_parts_mut_api<'a>(ptr: *mut u8, len: usize) -> &'a mut [u8] {
     unsafe { std::slice::from_raw_parts_mut(ptr, len) }
 }
+
+/// Pointer-wrapper transmute (`NonNull<T>` -> `*const T`) is
+/// address-preserving and must stay a precise value relation.
+pub fn nn_as_ptr(n: std::ptr::NonNull<u32>) -> *const u32 {
+    n.as_ptr()
+}
+
+/// `Vec::as_ptr` unwraps `Unique`/`NonNull` through pointer transmutes.
+pub fn vec_as_ptr(v: &Vec<u32>) -> *const u32 {
+    v.as_ptr()
+}
+
+/// Control: `Vec::len` has no transmute and was already precise.
+pub fn vec_len(v: &Vec<u32>) -> usize {
+    v.len()
+}

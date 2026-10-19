@@ -357,9 +357,9 @@ impl<'tcx> Analysis<'tcx> for MutationDataflow<'_, 'tcx> {
         // The callee args were instantiated into THIS body's typing env (the
         // root caller's, for nested contract-driven queries). Deriving the
         // nested callee's own env would fail to normalize root projections.
-        let summary =
-            self.query
-                .query_mutations_in(callee, callee_args, self.typing_env);
+        let summary = self
+            .query
+            .query_mutations_in(callee, callee_args, self.typing_env);
         state.flags.or_assign(&summary.flags);
 
         // I2：callee 返回指针型值但无表内 ret 派生（表外访问器）→ destination
@@ -1014,12 +1014,28 @@ impl<'a, 'tcx> MutationDataflow<'a, 'tcx> {
                 state.flags.unsupported_rvalue = true;
                 ValueSet::unknown(deps)
             }
-            Rvalue::Cast(cast_kind, op, _)
+            Rvalue::Cast(cast_kind, op, cast_ty)
                 if matches!(cast_kind, rustc_middle::mir::CastKind::Transmute) =>
             {
-                let deps = self.eval_operand(state, op).deps();
-                state.flags.unsupported_rvalue = true;
-                ValueSet::unknown(deps)
+                let op_ty = match op {
+                    Operand::Copy(p) | Operand::Move(p) => {
+                        Some(p.ty(&self.body.local_decls, self.tcx).ty)
+                    }
+                    Operand::Constant(c) => Some(c.ty()),
+                    Operand::RuntimeChecks(_) => None,
+                };
+                // Pointer-wrapper -> pointer transmutes preserve the address
+                // (`Unique<T>`/`NonNull<T>` -> `*const T` inside `as_ptr`).
+                // Other transmutes can reinterpret arbitrary representations.
+                if op_ty.is_some_and(|t| is_ptr_like_ty(self.tcx, t))
+                    && is_ptr_like_ty(self.tcx, *cast_ty)
+                {
+                    self.eval_operand(state, op)
+                } else {
+                    let deps = self.eval_operand(state, op).deps();
+                    state.flags.unsupported_rvalue = true;
+                    ValueSet::unknown(deps)
+                }
             }
             Rvalue::Cast(_, op, _) => self.eval_operand(state, op),
             _ => {
