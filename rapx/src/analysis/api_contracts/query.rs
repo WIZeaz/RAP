@@ -95,10 +95,10 @@ impl<'tcx> ContractQuery<'tcx> {
             });
         }
 
-        // Modeled getter: whitelisted in `ret_expr_table`. Its own
-        // preconditions are empty and its behavior is claimed known — do not
-        // dive into its MIR (internal calls would only pollute flags).
-        if super::ret_expr_table::return_expr_for(self.tcx, def_id).is_some() {
+        // Modeled getter: assumed to have no preconditions; do not dive into
+        // its MIR (internal calls would only pollute flags). Its value
+        // relation is supplied by mutation analysis at transfer time.
+        if super::modeled_getters::is_modeled_getter(self.tcx, def_id) {
             let result = Rc::new(ApiContracts::default());
             self.cache.borrow_mut().insert(key, result.clone());
             return result;

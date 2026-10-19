@@ -267,6 +267,20 @@ fixture `rapx/tests/analyze/contract_simple/` + `rapx/tests/suites/analyze.rs`�
 - callee contract 中 `Local(0)` 的改写。
 - mutation analysis 对新 rvalue 的建模扩展。
 
+## 后续修订（2026-10-19）
+
+`ret_expr_table` 的穿透表已移除：三个白名单 getter（`NonNull::as_ptr`、
+`Vec::as_ptr`、`Vec::len`）的返回值关系改由 mutation analysis 提供。
+
+前置改动：mutation 将 **pointer-like → pointer-like** 的
+`CastKind::Transmute` 视为地址透明（`Unique<T>`/`NonNull<T>` -> `*const T`
+的包裹拆解），因此三者的 ret 关系都变成精确值；其他 transmute 仍
+`Depend` + `unsupported_rvalue`。
+
+保留 `modeled_getters::is_modeled_getter` 谓词，用于 contract query 跳过这些
+getter 的 MIR（避免内部调用污染 flags）。穿透行为本身不再有单表达式快路径，
+统一走 mutation 转移与降级规则。
+
 ## 模块改动清单
 
 | 文件 | 改动 |

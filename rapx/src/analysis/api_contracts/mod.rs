@@ -3,8 +3,8 @@
 
 pub mod contract;
 pub mod dataflow;
+pub mod modeled_getters;
 pub mod query;
-pub mod ret_expr_table;
 
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -121,7 +121,10 @@ impl<'tcx> ApiContractsAnalyzer<'tcx> {
                 .map(|o| format!("{}({})", o.name, o.args.join(", ")));
             let prov = render_provenance(self.tcx, &c.provenance);
             let partial = c.kind.contains_internal_local();
-            match out.iter_mut().find(|(t, o, _, _)| *t == text && *o == origin) {
+            match out
+                .iter_mut()
+                .find(|(t, o, _, _)| *t == text && *o == origin)
+            {
                 Some((_, _, provs, _)) => {
                     if !provs.contains(&prov) {
                         provs.push(prov);

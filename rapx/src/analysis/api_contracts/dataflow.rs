@@ -12,7 +12,6 @@ use rustc_mir_dataflow::{Analysis, Backward, JoinSemiLattice};
 
 use super::contract::{ApiContract, ApiContractKind, ApiContracts, CNumExpr, Incompleteness};
 use super::query::ContractQuery;
-use super::ret_expr_table;
 use crate::analysis::mutation::summary::{MutationSummary, ValueSet};
 
 /// Cap on projection-chain length after substitution: bounds the contract
@@ -377,10 +376,11 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
         Some((def_id, callee_args))
     }
 
-    /// Penetration through whitelisted std getters (see `ret_expr_table`):
-    /// substitute the call destination with the callee's return expression
-    /// (instantiated at the call site) instead of killing. Returns true iff
-    /// penetration happened.
+    /// Call-result penetration: substitute contracts mentioning the call
+    /// destination with the callee's precise return relation (mutation
+    /// summary, instantiated at the call site) instead of killing them.
+    /// Returns true iff the destination was handled (transferred or
+    /// degraded); false lets the caller run the kill path.
     fn try_penetration(&self, state: &mut ContractDomain<'tcx>, block: BasicBlock) -> bool {
         let TerminatorKind::Call {
             func,
@@ -410,30 +410,12 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
         let operands: Vec<Option<CNumExpr<'tcx>>> =
             args.iter().map(|a| operand_to_cexpr(&a.node)).collect();
 
-        // Fast path: whitelisted getters with one exact return expression.
-        if let Some(template) = ret_expr_table::return_expr_for(self.tcx, callee) {
-            // Instantiate types embedded in the template (e.g. Field
-            // projection types mention the callee's generic params).
-            let template = self.inst_expr(callee_args, &template);
-            let Some(expr) = instantiate_expr_args(self.tcx, &template, &operands) else {
-                return false;
-            };
-            let replacement = match expr {
-                CNumExpr::Place(p) => Replacement::Place(p),
-                CNumExpr::Const(n) => Replacement::Const(n),
-                _ => return false,
-            };
-            self.subst_or_drop(state, destination.local, &replacement);
-            return true;
-        }
-
         // Mutation-driven transfer. Untransferable value identities degrade
         // to `InternalLocal` in place (never a may-set substitution).
-        let summary = self.query.mutation().query_mutations_in(
-            callee,
-            callee_args,
-            self.typing_env,
-        );
+        let summary =
+            self.query
+                .mutation()
+                .query_mutations_in(callee, callee_args, self.typing_env);
         let mut new_set = FxHashSet::default();
         let mut unknown_return = false;
         for c in state.set.iter() {
@@ -441,13 +423,8 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
                 new_set.insert(c.clone());
                 continue;
             }
-            let (transferred, unknown) = self.transfer_contract(
-                c,
-                destination.local,
-                &summary,
-                &operands,
-                callee_args,
-            );
+            let (transferred, unknown) =
+                self.transfer_contract(c, destination.local, &summary, &operands, callee_args);
             new_set.extend(transferred);
             unknown_return |= unknown;
         }
@@ -477,9 +454,7 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
         }
         // Address-of places need the destination value itself (empty
         // projection) to compose the pointer value into the place chain.
-        if !addrof_places.is_empty()
-            && !identities.iter().any(|p| p.projection.is_empty())
-        {
+        if !addrof_places.is_empty() && !identities.iter().any(|p| p.projection.is_empty()) {
             identities.push(Place::from(dst));
         }
 
@@ -491,8 +466,7 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
         for identity in &identities {
             let mut candidates = match ret_value_for(self.tcx, summary, &identity.projection) {
                 Some(value) => {
-                    let mut candidates: Vec<CNumExpr<'tcx>> =
-                        value.exprs.iter().cloned().collect();
+                    let mut candidates: Vec<CNumExpr<'tcx>> = value.exprs.iter().cloned().collect();
                     candidates.sort_by_cached_key(|e| format!("{e:?}"));
                     candidates
                 }
@@ -548,7 +522,15 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
             let kind = c
                 .kind
                 .map_exprs_tys(
-                    &mut |e| Some(subst_dst_expr(self.tcx, e, dst, &assignment, &mut subst_failed)),
+                    &mut |e| {
+                        Some(subst_dst_expr(
+                            self.tcx,
+                            e,
+                            dst,
+                            &assignment,
+                            &mut subst_failed,
+                        ))
+                    },
                     &mut |t| t,
                 )
                 .expect("substitution is infallible");
@@ -886,29 +868,21 @@ fn project_expr<'tcx>(
             if q.projection.len() + suffix.len() > MAX_PROJ_LEN {
                 return None;
             }
-            let elems: Vec<PlaceElem<'tcx>> = q
-                .projection
-                .iter()
-                .chain(suffix.iter().copied())
-                .collect();
+            let elems: Vec<PlaceElem<'tcx>> =
+                q.projection.iter().chain(suffix.iter().copied()).collect();
             Some(CNumExpr::Place(Place {
                 local: q.local,
                 projection: tcx.mk_place_elems(&elems),
             }))
         }
         // `*(&q).rest` is `q.rest`: one leading Deref cancels the address.
-        CNumExpr::AddrOf { place: q, .. }
-            if matches!(suffix.first(), Some(PlaceElem::Deref)) =>
-        {
+        CNumExpr::AddrOf { place: q, .. } if matches!(suffix.first(), Some(PlaceElem::Deref)) => {
             let rest = &suffix[1..];
             if q.projection.len() + rest.len() > MAX_PROJ_LEN {
                 return None;
             }
-            let elems: Vec<PlaceElem<'tcx>> = q
-                .projection
-                .iter()
-                .chain(rest.iter().copied())
-                .collect();
+            let elems: Vec<PlaceElem<'tcx>> =
+                q.projection.iter().chain(rest.iter().copied()).collect();
             Some(CNumExpr::Place(Place {
                 local: q.local,
                 projection: tcx.mk_place_elems(&elems),
@@ -1013,9 +987,7 @@ fn subst_dst_expr<'tcx>(
             }
             let candidate = assignment
                 .iter()
-                .find(|(identity, _)| {
-                    identity.local == dst && identity.projection.is_empty()
-                })
+                .find(|(identity, _)| identity.local == dst && identity.projection.is_empty())
                 .map(|(_, candidate)| candidate);
             let Some(candidate) = candidate else {
                 *failed = true;
@@ -1039,9 +1011,9 @@ fn subst_dst_expr<'tcx>(
                 kind: *kind,
             }
         }
-        CNumExpr::Len(inner) => {
-            CNumExpr::Len(Box::new(subst_dst_expr(tcx, inner, dst, assignment, failed)))
-        }
+        CNumExpr::Len(inner) => CNumExpr::Len(Box::new(subst_dst_expr(
+            tcx, inner, dst, assignment, failed,
+        ))),
         CNumExpr::Binary { op, lhs, rhs } => CNumExpr::Binary {
             op: *op,
             lhs: Box::new(subst_dst_expr(tcx, lhs, dst, assignment, failed)),
@@ -1139,14 +1111,10 @@ pub(crate) fn run_body_dataflow<'tcx>(
 
 /// Replace every place in `e` that may alias the overwritten `dst` with an
 /// opaque `InternalLocal`, preserving the surrounding expression structure.
-fn internalize_overlapping<'tcx>(
-    e: &CNumExpr<'tcx>,
-    dst: &Place<'tcx>,
-) -> (CNumExpr<'tcx>, bool) {
+fn internalize_overlapping<'tcx>(e: &CNumExpr<'tcx>, dst: &Place<'tcx>) -> (CNumExpr<'tcx>, bool) {
     match e {
         CNumExpr::Place(p)
-            if p.local == dst.local
-                && projections_compatible(p.projection, dst.projection) =>
+            if p.local == dst.local && projections_compatible(p.projection, dst.projection) =>
         {
             (CNumExpr::InternalLocal, true)
         }
@@ -1182,9 +1150,7 @@ fn internalize_out_of_signature<'tcx>(
     arg_count: usize,
 ) -> (CNumExpr<'tcx>, bool) {
     match e {
-        CNumExpr::Place(p) if p.local.as_usize() > arg_count => {
-            (CNumExpr::InternalLocal, true)
-        }
+        CNumExpr::Place(p) if p.local.as_usize() > arg_count => (CNumExpr::InternalLocal, true),
         CNumExpr::AddrOf { place, .. } if place.local.as_usize() > arg_count => {
             (CNumExpr::InternalLocal, true)
         }
