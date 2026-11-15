@@ -557,6 +557,91 @@ fn contract_dump_json() {
 }
 
 #[test]
+fn contract_dump_json_depends() {
+    let _ = std::fs::remove_file(
+        project_path("analyze/contract_simple").join("api_contracts.json"),
+    );
+    let _ = run_with_args("analyze/contract_simple", CMD_ANALYZE_CONTRACT_DUMP);
+    let json =
+        std::fs::read_to_string(project_path("analyze/contract_simple").join("api_contracts.json"))
+            .expect("read api_contracts.json fail");
+    let report: serde_json::Value = serde_json::from_str(&json).expect("parse contract JSON");
+    let depends = |api: &str, contract: &str| {
+        let api = report["apis"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["api"] == api)
+            .unwrap_or_else(|| panic!("missing API {api}: {json}"));
+        let contract = api["contracts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["contract"] == contract)
+            .unwrap_or_else(|| panic!("missing contract {contract} on {api}: {json}"));
+        let mut depends: Vec<String> = contract["depends"]
+            .as_array()
+            .expect("depends must be an array")
+            .iter()
+            .map(|place| place.as_str().unwrap().to_string())
+            .collect();
+        depends.sort();
+        depends
+    };
+
+    assert_eq!(depends("make_slice", "Init(data, u8, len)"), ["data", "len"]);
+    assert_eq!(depends("use_id_pair", "NonNull(s.a)"), ["s.a"]);
+    assert_eq!(
+        depends("internalized_after_field_write", "Init(?, u8, len)"),
+        ["*(p).a", "len"]
+    );
+    assert_eq!(
+        depends("internalized_after_int_arith", "Init(?, u8, len)"),
+        ["len", "q"]
+    );
+    assert_eq!(
+        depends("use_offset_ptr", "Init(?, u8, len)"),
+        ["len", "q"]
+    );
+    assert_eq!(
+        depends("use_precise_then_unknown", "Init(?, u8, len)"),
+        ["len", "q"]
+    );
+    assert_eq!(
+        depends("use_unknown_then_unknown", "Init(?, u8, len)"),
+        ["len", "q"]
+    );
+    assert_eq!(
+        depends("use_indexed_len", "Init(p, u8, ?)"),
+        ["*(data)", "idx", "p"]
+    );
+    assert_eq!(
+        depends("use_partial_parent", "Init(p, u8, ?)"),
+        ["p", "s"]
+    );
+    assert_eq!(
+        depends("use_deep_projection", "Init(p, u8, ?)"),
+        ["*(d).next.next.next.next", "p"]
+    );
+    assert_eq!(
+        depends("use_indexed_actual", "Init(p, u8, ?)"),
+        ["*(data)", "idx", "p"]
+    );
+    assert_eq!(
+        depends("use_deep_actual", "Init(p, u8, ?)"),
+        ["d.next.next.next.next", "p"]
+    );
+    assert_eq!(
+        depends("use_matrix_len", "Init(p, u8, ?)"),
+        ["*(data)", "i", "j", "p"]
+    );
+    assert_eq!(
+        depends("use_matrix_actual", "Init(p, u8, ?)"),
+        ["*(data)", "i", "j", "p"]
+    );
+}
+
+#[test]
 fn contract_copy_chain_reduction() {
     let output = run_with_args("analyze/contract_simple", CMD_ANALYZE_CONTRACT);
     assert_contain(&output, "API: write_via_copy:");

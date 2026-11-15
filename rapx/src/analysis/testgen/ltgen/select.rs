@@ -3,6 +3,9 @@ use crate::analysis::api_dependency::DepNode;
 use crate::analysis::api_dependency::graph::{TransformKind, TyWrapper};
 use crate::analysis::testgen::context::{ApiCall, DUMMY_INPUT_VAR, Var};
 use crate::analysis::testgen::context_builder::{ContextBuilder, VarState, is_ty_moved_on_call};
+use crate::analysis::testgen::contract_score::{
+    ContractArg, apply_contract_weight, contract_match_count, contract_weight_multiplier,
+};
 use crate::analysis::testgen::ltgen::LtGen;
 use crate::analysis::testgen::utils;
 use itertools::Itertools;
@@ -330,11 +333,11 @@ impl<'tcx, 'a, R: Rng> LtGen<'tcx, 'a, R> {
     /// search all possible next actions, and calculate their weights.
     ///
     /// # Weight Algorithm
-    /// `penalty = -total_reach_of(api))`;
-    /// `api_score = depth_of(api)`;
-    /// `arg_score = 1+sum(steps(args))`
+    /// `global_penalty = 1 / (1 + total_reach_of(api))`;
+    /// `arg_score = 1 + sum(steps(args))`;
+    /// `contract_multiplier = 1 + log2(1 + matched_depends)`;
     ///
-    /// `weight = penalty + api_score + arg_score`
+    /// `weight = global_penalty * arg_score * contract_multiplier`
     fn eligable_actions_with_weights(
         &self,
         builder: &ContextBuilder<'tcx, 'a>,
@@ -343,7 +346,6 @@ impl<'tcx, 'a, R: Rng> LtGen<'tcx, 'a, R> {
         let mut actions = Vec::new();
         let mut weights = Vec::new();
 
-        // let evaluate_weight_for_apicall = |apicall| {};
         for idx in 0..self.api_graph.num_api() {
             let node = self.api_graph.api_node_at(idx);
 
@@ -357,7 +359,6 @@ impl<'tcx, 'a, R: Rng> LtGen<'tcx, 'a, R> {
                 let contracts = self
                     .contract_anaylzer
                     .query_contracts(fn_did, &generic_args);
-                // TODO: score the action based on safety contract
 
                 let current_weights = current_actions.iter().map(|action| {
                     if uniform_dist {
@@ -375,17 +376,33 @@ impl<'tcx, 'a, R: Rng> LtGen<'tcx, 'a, R> {
                     //     .expect(&format!("visit unexpected node: {:?}", action.node))
                     //     as f32;
 
-                    let weight = global_penalty * arg_score;
+                    let contract_args = action
+                        .providers
+                        .iter()
+                        .map(|provider| ContractArg {
+                            var: provider.var,
+                            pending_borrows: provider
+                                .transforms
+                                .iter()
+                                .filter(|transform| matches!(transform, TransformKind::Ref(_)))
+                                .count(),
+                        })
+                        .collect_vec();
+                    let match_count = contract_match_count(builder, &contracts, &contract_args);
+                    let base_weight = global_penalty * arg_score;
+                    let multiplier = contract_weight_multiplier(match_count);
+                    let weight = apply_contract_weight(base_weight, match_count);
 
                     rap_trace!(
-                        "weight of {} = {:.2} * {} = {:.2}",
+                        "weight of {}: base={:.2}, matches={}, multiplier={:.2}, weight={:.2}",
                         action.pretty_str(self.tcx),
-                        global_penalty,
-                        arg_score,
+                        base_weight,
+                        match_count,
+                        multiplier,
                         weight
                     );
 
-                    weight.clamp(0.0, 1000.0)
+                    weight
                 });
 
                 rap_trace!(

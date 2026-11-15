@@ -17,7 +17,7 @@ use serde::Serialize;
 use crate::analysis::Analysis;
 use crate::analysis::api_dependency::is_def_id_public;
 
-use contract::{ApiContracts, Incompleteness, render_contract, render_provenance};
+use contract::{ApiContracts, Incompleteness, render_contract, render_place, render_provenance};
 use query::ContractQuery;
 
 pub struct ApiContractsAnalyzer<'tcx> {
@@ -108,10 +108,10 @@ impl<'tcx> ApiContractsAnalyzer<'tcx> {
         &self,
         api: DefId,
         contracts: &ApiContracts<'tcx>,
-    ) -> Vec<(String, Option<String>, Vec<String>, bool)> {
+    ) -> Vec<(String, Option<String>, Vec<String>, Vec<String>, bool)> {
         let names = self.param_names(api);
         let body = self.tcx.optimized_mir(api);
-        let mut out: Vec<(String, Option<String>, Vec<String>, bool)> = Vec::new();
+        let mut out: Vec<(String, Option<String>, Vec<String>, Vec<String>, bool)> = Vec::new();
         for c in &contracts.contracts {
             let text = render_contract(self.tcx, body, c, &names);
             let origin = c
@@ -119,17 +119,27 @@ impl<'tcx> ApiContractsAnalyzer<'tcx> {
                 .as_ref()
                 .map(|o| format!("{}({})", o.name, o.args.join(", ")));
             let prov = render_provenance(self.tcx, &c.provenance);
+            let mut depends: Vec<String> = c
+                .depends
+                .iter()
+                .map(|p| render_place(self.tcx, body, p, &names))
+                .collect();
+            depends.sort();
+            depends.dedup();
             let partial = c.kind.contains_internal_local();
             match out
                 .iter_mut()
-                .find(|(t, o, _, _)| *t == text && *o == origin)
+                .find(|(t, o, _, _, _)| *t == text && *o == origin)
             {
-                Some((_, _, provs, _)) => {
+                Some((_, _, provs, existing_depends, _)) => {
                     if !provs.contains(&prov) {
                         provs.push(prov);
                     }
+                    existing_depends.extend(depends);
+                    existing_depends.sort();
+                    existing_depends.dedup();
                 }
-                None => out.push((text, origin, vec![prov], partial)),
+                None => out.push((text, origin, vec![prov], depends, partial)),
             }
         }
         out
@@ -143,7 +153,7 @@ impl<'tcx> ApiContractsAnalyzer<'tcx> {
             if flags != Default::default() {
                 out.push_str(&format!("  incomplete: {flags:?}\n"));
             }
-            for (text, origin, provs, partial) in self.render_api_contracts(*api, contracts) {
+            for (text, origin, provs, _, partial) in self.render_api_contracts(*api, contracts) {
                 match origin {
                     Some(o) => out.push_str(&format!("  contract: {text}  (from {o})")),
                     None => out.push_str(&format!("  contract: {text}")),
@@ -174,12 +184,15 @@ impl<'tcx> ApiContractsAnalyzer<'tcx> {
                     contracts: self
                         .render_api_contracts(*api, contracts)
                         .into_iter()
-                        .map(|(contract, origin, provenances, partial)| JsonContract {
-                            contract,
-                            origin,
-                            provenances,
-                            partial,
-                        })
+                        .map(
+                            |(contract, origin, provenances, depends, partial)| JsonContract {
+                                contract,
+                                origin,
+                                provenances,
+                                depends,
+                                partial,
+                            },
+                        )
                         .collect(),
                 })
                 .collect(),
@@ -213,6 +226,9 @@ struct JsonContract {
     /// Every call path through which this contract was witnessed
     /// (recursion can produce several variants of one contract).
     provenances: Vec<String>,
+    /// Input-argument places that may affect this contract, with fields and
+    /// dereferences preserved.
+    depends: Vec<String>,
     /// Contains `InternalLocal`: informational, not a checkable precondition.
     partial: bool,
 }

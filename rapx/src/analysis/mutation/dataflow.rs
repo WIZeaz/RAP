@@ -1642,6 +1642,35 @@ fn sanitize<'tcx>(v: ValueSet<'tcx>, arg_count: usize) -> ValueSet<'tcx> {
     out
 }
 
+/// Type of a possibly-synthesized place.
+///
+/// Analysis-internal places are not always valid MIR places: the mutation
+/// analysis deliberately treats pointer wrappers (`NonNull`, `Unique`, ...)
+/// as pointers and appends `Deref` to them, while rustc's `Place::ty` only
+/// understands builtin derefs (`&`, `*const`, `Box`) and ICEs on anything
+/// else. Walk the projection defensively instead: a wrapper deref is peeled
+/// through the wrapper's single data field, and an unpeelable projection
+/// yields `None` rather than aborting the compiler.
+fn place_ty_checked<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    place: &Place<'tcx>,
+) -> Option<Ty<'tcx>> {
+    let mut ty = body.local_decls[place.local].ty;
+    for elem in place.projection.iter() {
+        match elem {
+            PlaceElem::Deref => ty = super::summary::peel_ptr_or_wrapper(tcx, ty)?,
+            PlaceElem::Field(_, field_ty) => ty = field_ty,
+            PlaceElem::Index(_) | PlaceElem::ConstantIndex { .. } | PlaceElem::Subslice { .. } => {
+                ty = ty.builtin_index()?
+            }
+            PlaceElem::Downcast(..) | PlaceElem::PhantomDeref => {}
+            PlaceElem::OpaqueCast(cast_ty) | PlaceElem::UnwrapUnsafeBinder(cast_ty) => ty = cast_ty,
+        }
+    }
+    Some(ty)
+}
+
 /// 指针包裹的字段 load 规范化：`P = Q.f` 中若 `Q` 本身是指针（Box 或单字段
 /// 包裹链），则 `P` 与 `Q` 指向同一内存。剥掉尾部这类字段 hop 后再走常规
 /// load 解析（`(*_1).0` 解析 `(*_1)` 再 `++ [Deref]` → `*(*_1)` 盒内容），
@@ -1762,7 +1791,9 @@ pub(crate) fn run_body_dataflow<'tcx>(
                     out.ret_derives.insert(*place);
                 }
                 CNumExpr::Place(q) => {
-                    let ty = q.ty(&body.local_decls, tcx).ty;
+                    let Some(ty) = place_ty_checked(tcx, body, q) else {
+                        continue;
+                    };
                     if is_ptr_like_ty(tcx, ty) {
                         if let Some(pointee) = append_projection(tcx, q, &[PlaceElem::Deref]) {
                             out.ret_derives.insert(pointee);

@@ -360,6 +360,56 @@ pub(crate) fn is_ptr_like_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
     matches!(ty.kind(), TyKind::Ref(..) | TyKind::RawPtr(..)) || is_ptr_wrapper_ty(tcx, ty)
 }
 
+/// Deref target for analysis purposes. Builtin pointers (`&`, raw, `Box`)
+/// yield their real pointee type; a pointer-wrapper ADT (`NonNull`,
+/// `Unique`, ...) descends its single data field to the raw pointer and
+/// yields that pointer's pointee. `None` if `ty` is not pointer-like.
+///
+/// This is needed because the mutation analysis treats pointer wrappers as
+/// pointers (C1) and therefore synthesizes `Deref` on them, which is not a
+/// valid MIR projection for rustc's `Place::ty`.
+pub(crate) fn peel_ptr_or_wrapper<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+    if let Some(inner) = peel_ptr(ty) {
+        return Some(inner);
+    }
+    let peel_pat = |ty: Ty<'tcx>| match ty.kind() {
+        TyKind::Pat(inner, _) => *inner,
+        _ => ty,
+    };
+    let mut ty = peel_pat(ty);
+    for _ in 0..MAX_PTR_WRAPPER_DEPTH {
+        let TyKind::Adt(adt, args) = ty.kind() else {
+            return None;
+        };
+        let (adt, args) = (*adt, *args);
+        if adt.is_enum() || adt.is_union() {
+            return None;
+        }
+        let variant = adt.non_enum_variant();
+        let mut data_fields = variant.fields.iter().filter(|f| {
+            !matches!(
+                crate::helpers::mir_utils::field_ty(tcx, f, args).kind(),
+                TyKind::Adt(inner, _)
+                    if crate::helpers::name::get_cleaned_def_path_name(tcx, inner.did())
+                        == "core::marker::PhantomData"
+            )
+        });
+        let Some(field) = data_fields.next() else {
+            return None;
+        };
+        if data_fields.next().is_some() {
+            return None;
+        }
+        let fty = peel_pat(crate::helpers::mir_utils::field_ty(tcx, field, args));
+        match fty.kind() {
+            TyKind::RawPtr(inner, _) => return Some(*inner),
+            TyKind::Adt(..) => ty = fty,
+            _ => return None,
+        }
+    }
+    None
+}
+
 /// 透明包装（`Cell` / `RefCell` / `UnsafeCell`）的 `value` 字段跳：返回
 /// (FieldIdx, 字段类型)。字段名解析而非硬编码下标（`RefCell::value` 是字段 1）。
 fn transparent_value_field<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<(FieldIdx, Ty<'tcx>)> {

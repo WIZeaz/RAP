@@ -10,9 +10,12 @@ use rustc_middle::ty::{self, EarlyBinder, GenericArgsRef, TyCtxt, TypingEnv};
 use rustc_mir_dataflow::fmt::DebugWithContext;
 use rustc_mir_dataflow::{Analysis, Backward, JoinSemiLattice};
 
-use super::contract::{ApiContract, ApiContractKind, ApiContracts, CNumExpr, Incompleteness};
+use super::contract::{
+    ApiContract, ApiContractKind, ApiContracts, CNumExpr, Incompleteness, expr_dependencies,
+    kind_dependencies,
+};
 use super::query::ContractQuery;
-use crate::analysis::mutation::summary::{MutationSummary, ValueSet};
+use crate::analysis::mutation::summary::{MutationSummary, ValueSet, canonical_depend};
 
 /// Cap on projection-chain length after substitution: bounds the contract
 /// universe so loop-carried substitution (`_3=_4; _4=_3`) cannot diverge.
@@ -74,6 +77,76 @@ fn operand_to_cexpr<'tcx>(op: &Operand<'tcx>) -> Option<CNumExpr<'tcx>> {
     }
 }
 
+fn insert_place_dependency<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    place: &Place<'tcx>,
+    out: &mut FxHashSet<Place<'tcx>>,
+) {
+    let mut prefix = Vec::new();
+    let mut extend_prefix = true;
+    for elem in place.projection.iter() {
+        match elem {
+            PlaceElem::Deref | PlaceElem::Field(..) | PlaceElem::Downcast(..) if extend_prefix => {
+                prefix.push(elem);
+            }
+            PlaceElem::Index(local) => {
+                extend_prefix = false;
+                out.insert(Place::from(local));
+            }
+            _ => extend_prefix = false,
+        }
+    }
+    if prefix.len() == place.projection.len() {
+        out.insert(*place);
+    } else {
+        // Unsupported projections still depend on their longest supported
+        // base prefix; a dynamic Index additionally depends on its index.
+        out.insert(Place {
+            local: place.local,
+            projection: tcx.mk_place_elems(&prefix),
+        });
+    }
+}
+
+fn insert_operand_dependency<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    op: &Operand<'tcx>,
+    out: &mut FxHashSet<Place<'tcx>>,
+) {
+    if let Operand::Copy(p) | Operand::Move(p) = op {
+        insert_place_dependency(tcx, p, out);
+    }
+}
+
+/// Conservative value/address inputs for assignments that cannot be expressed
+/// precisely in a contract. Constants contribute no signature place.
+fn rvalue_dependencies<'tcx>(tcx: TyCtxt<'tcx>, rvalue: &Rvalue<'tcx>) -> FxHashSet<Place<'tcx>> {
+    let mut out = FxHashSet::default();
+    match rvalue {
+        Rvalue::Use(op, ..)
+        | Rvalue::Repeat(op, _)
+        | Rvalue::UnaryOp(_, op)
+        | Rvalue::Cast(_, op, _)
+        | Rvalue::WrapUnsafeBinder(op, _) => insert_operand_dependency(tcx, op, &mut out),
+        Rvalue::BinaryOp(_, ops) => {
+            insert_operand_dependency(tcx, &ops.0, &mut out);
+            insert_operand_dependency(tcx, &ops.1, &mut out);
+        }
+        Rvalue::Aggregate(_, ops) => {
+            for op in ops {
+                insert_operand_dependency(tcx, op, &mut out);
+            }
+        }
+        Rvalue::Ref(_, _, p)
+        | Rvalue::RawPtr(_, p)
+        | Rvalue::Discriminant(p)
+        | Rvalue::CopyForDeref(p)
+        | Rvalue::Reborrow(_, _, p) => insert_place_dependency(tcx, p, &mut out),
+        _ => {}
+    }
+    out
+}
+
 /// What a local stands for in a WP substitution.
 pub(crate) enum Replacement<'tcx> {
     /// Plain value/place copy (`_3 = _1`, casts, penetration templates).
@@ -85,6 +158,14 @@ pub(crate) enum Replacement<'tcx> {
     BorrowOf(Place<'tcx>),
     /// A scalar constant.
     Const(u128),
+}
+
+#[derive(Clone)]
+struct TransferCandidate<'tcx> {
+    expr: CNumExpr<'tcx>,
+    /// Inputs to use when `expr` is `InternalLocal`, or when composing it
+    /// into the caller contract otherwise fails.
+    depends: FxHashSet<Place<'tcx>>,
 }
 
 /// Substitute every place with local == `target` inside one contract.
@@ -100,8 +181,31 @@ fn subst_contract_local<'tcx>(
         &mut |expr| subst_expr_local(tcx, expr, target, replacement),
         &mut |ty| ty,
     )?;
+    let mut depends = FxHashSet::default();
+    for p in &c.depends {
+        match subst_place_local(tcx, p, target, replacement) {
+            Some(q) => {
+                depends.insert(q);
+            }
+            None => match replacement {
+                // A bare scalar replaced by a constant has no input dependency.
+                Replacement::Const(_) if p.projection.is_empty() => {}
+                Replacement::Const(_) => {
+                    depends.insert(*p);
+                }
+                Replacement::Place(src) | Replacement::BorrowOf(src) => {
+                    // Projection caps and unrepresentable borrow shapes are not
+                    // evidence of independence. Keep both sides conservatively;
+                    // temporary bases are filtered or reduced later.
+                    depends.insert(*p);
+                    depends.insert(*src);
+                }
+            },
+        }
+    }
     Some(ApiContract {
         kind,
+        depends,
         origin: c.origin.clone(),
         provenance: c.provenance.clone(),
     })
@@ -209,13 +313,34 @@ fn instantiate_args<'tcx>(
     tcx: TyCtxt<'tcx>,
     c: &ApiContract<'tcx>,
     operands: &[Option<CNumExpr<'tcx>>],
+    actual_deps: &FxHashSet<Place<'tcx>>,
 ) -> Option<ApiContract<'tcx>> {
     let kind = c.kind.map_exprs_tys(
         &mut |expr| instantiate_expr_args(tcx, expr, operands),
         &mut |ty| ty,
     )?;
+    let mut depends = FxHashSet::default();
+    for p in &c.depends {
+        match instantiate_place(tcx, p, operands) {
+            Some(q) => {
+                depends.insert(q);
+            }
+            None => {
+                let i = p.local.as_usize();
+                let bare_const = i != 0
+                    && p.projection.is_empty()
+                    && matches!(operands.get(i - 1), Some(Some(CNumExpr::Const(_))));
+                if i != 0 && !bare_const {
+                    // Unlike a constant, an unrepresentable/capped actual does
+                    // not prove independence. Fall back to all caller actuals.
+                    depends.extend(actual_deps.iter().copied());
+                }
+            }
+        }
+    }
     Some(ApiContract {
         kind,
+        depends,
         origin: c.origin.clone(),
         provenance: c.provenance.clone(),
     })
@@ -347,8 +472,16 @@ impl<'tcx> Analysis<'tcx> for ContractDataflow<'_, 'tcx> {
         if !penetrated {
             // The call writes its destination: contracts mentioning it
             // constrain the POST-call value and must not flow backward
-            // past the call.
-            return_places.for_each(|place| self.kill_overwritten(state, &place));
+            // past the call. Keep a conservative dependency fallback even
+            // when the value expression itself has to be internalized.
+            let mut sources = FxHashSet::default();
+            if let TerminatorKind::Call { func, args, .. } = &self.body[block].terminator().kind {
+                insert_operand_dependency(self.tcx, func, &mut sources);
+                for arg in args {
+                    insert_operand_dependency(self.tcx, &arg.node, &mut sources);
+                }
+            }
+            return_places.for_each(|place| self.kill_overwritten(state, &place, &sources));
         }
     }
 }
@@ -400,15 +533,18 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
         }
         // Gate: only query mutation when a contract constrains the
         // destination value. The kill path is a no-op otherwise.
-        if !state
-            .set
-            .iter()
-            .any(|c| contract_mentions_local(&c.kind, destination.local))
-        {
+        if !state.set.iter().any(|c| {
+            contract_mentions_local(&c.kind, destination.local)
+                || c.depends.iter().any(|p| p.local == destination.local)
+        }) {
             return true;
         }
         let operands: Vec<Option<CNumExpr<'tcx>>> =
             args.iter().map(|a| operand_to_cexpr(&a.node)).collect();
+        let mut all_operand_deps = FxHashSet::default();
+        for arg in args {
+            insert_operand_dependency(self.tcx, &arg.node, &mut all_operand_deps);
+        }
 
         // Mutation-driven transfer. Untransferable value identities degrade
         // to `InternalLocal` in place (never a may-set substitution).
@@ -419,12 +555,20 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
         let mut new_set = FxHashSet::default();
         let mut unknown_return = false;
         for c in state.set.iter() {
-            if !contract_mentions_local(&c.kind, destination.local) {
+            if !contract_mentions_local(&c.kind, destination.local)
+                && !c.depends.iter().any(|p| p.local == destination.local)
+            {
                 new_set.insert(c.clone());
                 continue;
             }
-            let (transferred, unknown) =
-                self.transfer_contract(c, destination.local, &summary, &operands, callee_args);
+            let (transferred, unknown) = self.transfer_contract(
+                c,
+                destination.local,
+                &summary,
+                &operands,
+                callee_args,
+                &all_operand_deps,
+            );
             new_set.extend(transferred);
             unknown_return |= unknown;
         }
@@ -443,15 +587,13 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
         summary: &MutationSummary<'tcx>,
         operands: &[Option<CNumExpr<'tcx>>],
         callee_args: GenericArgsRef<'tcx>,
+        all_operand_deps: &FxHashSet<Place<'tcx>>,
     ) -> (Vec<ApiContract<'tcx>>, bool) {
         let mut identities: Vec<Place<'tcx>> = Vec::new();
         let mut addrof_places: Vec<Place<'tcx>> = Vec::new();
         c.kind.for_each_expr(&mut |e| {
             collect_dst_places(e, dst, &mut identities, &mut addrof_places)
         });
-        if identities.is_empty() && addrof_places.is_empty() {
-            return (vec![c.clone()], false);
-        }
         // Address-of places need the destination value itself (empty
         // projection) to compose the pointer value into the place chain.
         if !addrof_places.is_empty() && !identities.iter().any(|p| p.projection.is_empty()) {
@@ -459,45 +601,69 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
         }
 
         // Resolve a precise candidate list per value identity. An identity
-        // that cannot be resolved precisely degrades to `InternalLocal`; the
-        // contract keeps its other operands.
+        // that cannot be resolved precisely degrades to `InternalLocal`; its
+        // mutation-summary dependencies still provide an input-level fallback.
         let mut failed = false;
-        let mut groups: Vec<(Place<'tcx>, Vec<CNumExpr<'tcx>>)> = Vec::new();
+        let mut groups: Vec<(Place<'tcx>, Vec<TransferCandidate<'tcx>>)> = Vec::new();
         for identity in &identities {
-            let mut candidates = match ret_value_for(self.tcx, summary, &identity.projection) {
+            let mut candidates = Vec::new();
+            match ret_value_for(self.tcx, summary, &identity.projection) {
+                Some(value) if value.is_precise() => {
+                    let mut exprs: Vec<_> = value.exprs.iter().cloned().collect();
+                    exprs.sort_by_cached_key(|e| format!("{e:?}"));
+                    // Candidates are instantiated alone (callee params -> call
+                    // operands), never the whole caller contract. Any candidate
+                    // that cannot be expressed invalidates the whole set (the
+                    // remaining candidates would not be exhaustive).
+                    let mut ok = true;
+                    for cand in exprs {
+                        let cand = self.inst_expr(callee_args, &cand);
+                        match instantiate_expr_args(self.tcx, &cand, operands) {
+                            Some(cand) => {
+                                let depends = expr_dependencies(&cand);
+                                candidates.push(TransferCandidate {
+                                    expr: cand,
+                                    depends,
+                                });
+                            }
+                            None => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !ok {
+                        failed = true;
+                        candidates = vec![TransferCandidate {
+                            expr: CNumExpr::InternalLocal,
+                            depends: self.return_dependency_fallback(
+                                &value,
+                                operands,
+                                callee_args,
+                                all_operand_deps,
+                            ),
+                        }];
+                    }
+                }
                 Some(value) => {
-                    let mut candidates: Vec<CNumExpr<'tcx>> = value.exprs.iter().cloned().collect();
-                    candidates.sort_by_cached_key(|e| format!("{e:?}"));
-                    candidates
+                    failed = true;
+                    candidates.push(TransferCandidate {
+                        expr: CNumExpr::InternalLocal,
+                        depends: self.return_dependency_fallback(
+                            &value,
+                            operands,
+                            callee_args,
+                            all_operand_deps,
+                        ),
+                    });
                 }
                 None => {
                     failed = true;
-                    vec![CNumExpr::InternalLocal]
+                    candidates.push(TransferCandidate {
+                        expr: CNumExpr::InternalLocal,
+                        depends: all_operand_deps.clone(),
+                    });
                 }
-            };
-            if !matches!(candidates.as_slice(), [CNumExpr::InternalLocal]) {
-                // Candidates are instantiated alone (callee params -> call
-                // operands), never the whole caller contract. Any candidate
-                // that cannot be expressed invalidates the whole set (the
-                // remaining candidates would not be exhaustive).
-                let mut instantiated = Vec::with_capacity(candidates.len());
-                let mut ok = true;
-                for cand in candidates {
-                    let cand = self.inst_expr(callee_args, &cand);
-                    match instantiate_expr_args(self.tcx, &cand, operands) {
-                        Some(cand) => instantiated.push(cand),
-                        None => {
-                            ok = false;
-                            break;
-                        }
-                    }
-                }
-                candidates = if ok {
-                    instantiated
-                } else {
-                    failed = true;
-                    vec![CNumExpr::InternalLocal]
-                };
             }
             groups.push((*identity, candidates));
         }
@@ -509,7 +675,17 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
         if combos > MAX_TRANSFER_COMBOS {
             failed = true;
             for (_, candidates) in &mut groups {
-                *candidates = vec![CNumExpr::InternalLocal];
+                let mut depends = FxHashSet::default();
+                for candidate in candidates.iter() {
+                    depends.extend(candidate.depends.iter().copied());
+                }
+                if depends.is_empty() {
+                    depends = all_operand_deps.clone();
+                }
+                *candidates = vec![TransferCandidate {
+                    expr: CNumExpr::InternalLocal,
+                    depends,
+                }];
             }
         }
         let mut assignments = Vec::new();
@@ -535,17 +711,127 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
                 )
                 .expect("substitution is infallible");
             failed |= subst_failed;
+            let mut depends = kind_dependencies(&kind);
+            for p in &c.depends {
+                if p.local == dst {
+                    depends.extend(self.transfer_dependency_place(
+                        p,
+                        summary,
+                        operands,
+                        callee_args,
+                        &assignment,
+                        all_operand_deps,
+                    ));
+                } else {
+                    depends.insert(*p);
+                }
+            }
+            for (_, candidate) in &assignment {
+                if subst_failed || matches!(&candidate.expr, CNumExpr::InternalLocal) {
+                    depends.extend(candidate.depends.iter().copied());
+                }
+            }
             // Keep the contract even if it currently has no signature place:
             // earlier statements in this block may still substitute caller
             // temps. Extraction internalizes/drops it once the fixpoint is
             // reached.
             out.push(ApiContract {
                 kind,
+                depends,
                 origin: c.origin.clone(),
                 provenance: c.provenance.clone(),
             });
         }
         (out, failed)
+    }
+
+    /// Transfer one destination-rooted dependency even after the contract
+    /// expression itself has become `InternalLocal`. Exact expression
+    /// identities reuse the selected candidate; dependency-only identities
+    /// union all precise candidates without expanding the contract product.
+    fn transfer_dependency_place(
+        &self,
+        place: &Place<'tcx>,
+        summary: &MutationSummary<'tcx>,
+        operands: &[Option<CNumExpr<'tcx>>],
+        callee_args: GenericArgsRef<'tcx>,
+        assignment: &[(Place<'tcx>, TransferCandidate<'tcx>)],
+        all_operand_deps: &FxHashSet<Place<'tcx>>,
+    ) -> FxHashSet<Place<'tcx>> {
+        if let Some((_, candidate)) = assignment.iter().find(|(identity, _)| identity == place) {
+            return candidate.depends.clone();
+        }
+        let Some(value) = ret_value_for(self.tcx, summary, &place.projection) else {
+            return all_operand_deps.clone();
+        };
+        if !value.is_precise() {
+            return self.return_dependency_fallback(
+                &value,
+                operands,
+                callee_args,
+                all_operand_deps,
+            );
+        }
+
+        let mut out = FxHashSet::default();
+        let mut failed = false;
+        let mut exprs: Vec<_> = value.exprs.iter().cloned().collect();
+        exprs.sort_by_cached_key(|e| format!("{e:?}"));
+        for cand in exprs {
+            let cand = self.inst_expr(callee_args, &cand);
+            match instantiate_expr_args(self.tcx, &cand, operands) {
+                Some(cand) => out.extend(expr_dependencies(&cand)),
+                None => failed = true,
+            }
+        }
+        if failed {
+            out.extend(self.return_dependency_fallback(
+                &value,
+                operands,
+                callee_args,
+                all_operand_deps,
+            ));
+        }
+        out
+    }
+
+    fn return_dependency_fallback(
+        &self,
+        value: &ValueSet<'tcx>,
+        operands: &[Option<CNumExpr<'tcx>>],
+        callee_args: GenericArgsRef<'tcx>,
+        all_operand_deps: &FxHashSet<Place<'tcx>>,
+    ) -> FxHashSet<Place<'tcx>> {
+        let deps = value.deps();
+        if deps.is_empty() {
+            return all_operand_deps.clone();
+        }
+        let mut out = FxHashSet::default();
+        let mut failed = false;
+        for p in deps {
+            let p = self.inst_place(callee_args, &p);
+            let i = p.local.as_usize();
+            if i == 0 {
+                failed = true;
+                continue;
+            }
+            match instantiate_place(self.tcx, &p, operands) {
+                Some(q) => {
+                    out.insert(q);
+                }
+                None => {
+                    let bare_const = p.projection.is_empty()
+                        && matches!(operands.get(i - 1), Some(Some(CNumExpr::Const(_))));
+                    failed |= !bare_const;
+                }
+            }
+        }
+        if failed {
+            // A single failed formal-to-actual mapping must not be hidden by
+            // other successful dependencies.
+            out.extend(all_operand_deps.iter().copied());
+        }
+        out
     }
 
     /// Substitute every contract place rooted at `dst_local` with `expr`;
@@ -575,7 +861,20 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
     /// their caller temps. Extraction internalizes/drops what remains.
     /// Shared by partial-write statement effects, unsupported rvalues, and
     /// the call-return kill path.
-    fn kill_overwritten(&self, state: &mut ContractDomain<'tcx>, dst: &Place<'tcx>) {
+    fn kill_overwritten(
+        &self,
+        state: &mut ContractDomain<'tcx>,
+        dst: &Place<'tcx>,
+        sources: &FxHashSet<Place<'tcx>>,
+    ) {
+        let mut replacement_sources = sources.clone();
+        if !dst.projection.is_empty() && projections_supported(dst) {
+            // A partial write also carries the address of the overwritten
+            // field. Keep it when the rvalue has no place inputs (notably a
+            // constant), otherwise an address-based contract would lose all
+            // dependency on the base parameter.
+            replacement_sources.insert(*dst);
+        }
         let mut new_set = FxHashSet::default();
         let mut changed = false;
         let mut kept_partial = false;
@@ -592,14 +891,39 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
                     &mut |t| t,
                 )
                 .expect("internalization never drops an expression");
-            if !internalized {
-                new_set.insert(c);
-                continue;
+            let mut depends = FxHashSet::default();
+            for p in c.depends {
+                if p.local != dst.local {
+                    depends.insert(p);
+                    continue;
+                }
+                match dependency_overwrite_relation(p.projection, dst.projection) {
+                    Some(DependencyOverwrite::StrictParent) => {
+                        // The write covers only part of this parent place.
+                        // Its untouched fields still feed the post-write value;
+                        // only the newly written field comes from `sources`.
+                        depends.insert(p);
+                        depends.extend(sources.iter().copied());
+                    }
+                    Some(DependencyOverwrite::Overwritten) => {
+                        depends.extend(replacement_sources.iter().copied());
+                    }
+                    Some(DependencyOverwrite::Alias) => {
+                        // Wildcard-Deref compatibility alone does not prove
+                        // which side was overwritten. Preserve both sides.
+                        depends.insert(p);
+                        depends.extend(replacement_sources.iter().copied());
+                    }
+                    None => {
+                        depends.insert(p);
+                    }
+                }
             }
-            changed = true;
-            kept_partial |= kind.contains_internal_local();
+            changed |= internalized;
+            kept_partial |= internalized && kind.contains_internal_local();
             new_set.insert(ApiContract {
                 kind,
+                depends,
                 origin: c.origin,
                 provenance: c.provenance,
             });
@@ -620,11 +944,12 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
             return;
         };
         let (dst, rvalue) = &**assign;
+        let sources = rvalue_dependencies(self.tcx, rvalue);
         if !dst.projection.is_empty() {
             // Partial write: kill contracts on places overlapping the
             // overwritten projection (prefix-compatible); contracts on
             // forked-off fields/variants survive.
-            self.kill_overwritten(state, dst);
+            self.kill_overwritten(state, dst, &sources);
             return;
         }
         let replacement: Option<Replacement<'tcx>> = match rvalue {
@@ -661,7 +986,7 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
             None => {
                 // Unsupported rvalue: degrade places rooted at dst instead of
                 // dropping the whole contract.
-                self.kill_overwritten(state, &Place::from(dst_local));
+                self.kill_overwritten(state, &Place::from(dst_local), &sources);
             }
         }
     }
@@ -692,6 +1017,10 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
 
         let operands: Vec<Option<CNumExpr<'tcx>>> =
             args.iter().map(|a| operand_to_cexpr(&a.node)).collect();
+        let mut actual_deps = FxHashSet::default();
+        for arg in args {
+            insert_operand_dependency(self.tcx, &arg.node, &mut actual_deps);
+        }
         for c in &callee_contracts.contracts {
             // Instantiate types (incl. Tys embedded in place projections) with
             // the call-site (callee) args: callee contracts may carry the
@@ -706,13 +1035,20 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
             else {
                 continue; // inst_expr never fails today
             };
+            let depends = c
+                .depends
+                .iter()
+                .map(|p| self.inst_place(callee_args, p))
+                .collect();
             let c = ApiContract {
                 kind: instantiated,
+                depends,
                 origin: c.origin.clone(),
                 provenance: c.provenance.clone(),
             };
             // Simultaneous arg substitution (see Global Constraints).
-            let Some(mut substituted) = instantiate_args(self.tcx, &c, &operands) else {
+            let Some(mut substituted) = instantiate_args(self.tcx, &c, &operands, &actual_deps)
+            else {
                 state.flags.unresolved_local = true;
                 continue;
             };
@@ -733,37 +1069,26 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
         )
     }
 
+    fn inst_place(&self, args: GenericArgsRef<'tcx>, p: &Place<'tcx>) -> Place<'tcx> {
+        self.tcx.instantiate_and_normalize_erasing_regions(
+            args,
+            self.typing_env,
+            EarlyBinder::bind(self.tcx, *p),
+        )
+    }
+
     fn inst_expr(&self, args: GenericArgsRef<'tcx>, e: &CNumExpr<'tcx>) -> CNumExpr<'tcx> {
         match e {
-            CNumExpr::Place(p) => {
-                CNumExpr::Place(self.tcx.instantiate_and_normalize_erasing_regions(
-                    args,
-                    self.typing_env,
-                    EarlyBinder::bind(self.tcx, *p),
-                ))
-            }
+            CNumExpr::Place(p) => CNumExpr::Place(self.inst_place(args, p)),
             CNumExpr::SizeOf(t) => CNumExpr::SizeOf(self.inst_ty(args, *t)),
             CNumExpr::AlignOf(t) => CNumExpr::AlignOf(self.inst_ty(args, *t)),
             CNumExpr::AddrOf { place, kind } => CNumExpr::AddrOf {
-                place: self.tcx.instantiate_and_normalize_erasing_regions(
-                    args,
-                    self.typing_env,
-                    EarlyBinder::bind(self.tcx, *place),
-                ),
+                place: self.inst_place(args, place),
                 kind: *kind,
             },
-            CNumExpr::Depend(places) => CNumExpr::Depend(
-                places
-                    .iter()
-                    .map(|p| {
-                        self.tcx.instantiate_and_normalize_erasing_regions(
-                            args,
-                            self.typing_env,
-                            EarlyBinder::bind(self.tcx, *p),
-                        )
-                    })
-                    .collect(),
-            ),
+            CNumExpr::Depend(places) => {
+                CNumExpr::Depend(places.iter().map(|p| self.inst_place(args, p)).collect())
+            }
             CNumExpr::Len(inner) => CNumExpr::Len(Box::new(self.inst_expr(args, inner))),
             CNumExpr::Binary { op, lhs, rhs } => CNumExpr::Binary {
                 op: *op,
@@ -776,12 +1101,13 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
     }
 }
 
-/// The precise value of `_0 ++ proj`, or `None`.
+/// The value relation of `_0 ++ proj`, or `None`.
 ///
-/// Exact fact keys win. Otherwise the longest strict projection prefix is
-/// projected by the remaining suffix (`project_expr`). `Field` types are
-/// ignored when matching: mutation facts live in the callee's generic frame,
-/// the query in the caller's.
+/// Exact fact keys win and may be imprecise, allowing callers to recover their
+/// dependency sets. Otherwise the longest strict projection prefix is
+/// projected by the remaining suffix (`project_expr`) and must be precise.
+/// `Field` types are ignored when matching: mutation facts live in the
+/// callee's generic frame, the query in the caller's.
 fn ret_value_for<'tcx>(
     tcx: TyCtxt<'tcx>,
     summary: &MutationSummary<'tcx>,
@@ -797,7 +1123,6 @@ fn ret_value_for<'tcx>(
                 .iter()
                 .zip(proj.iter())
                 .all(|(a, b)| elem_eq_ignore_ty(a, b))
-            && v.is_precise()
         {
             return Some(v.clone());
         }
@@ -941,10 +1266,10 @@ fn expr_mentions_local(e: &CNumExpr<'_>, local: Local) -> bool {
 /// Enumerate every candidate assignment (Cartesian product). The caller has
 /// already bounded the product by `MAX_TRANSFER_COMBOS`.
 fn enumerate_assignments<'tcx>(
-    groups: &[(Place<'tcx>, Vec<CNumExpr<'tcx>>)],
+    groups: &[(Place<'tcx>, Vec<TransferCandidate<'tcx>>)],
     index: usize,
-    current: &mut Vec<(Place<'tcx>, CNumExpr<'tcx>)>,
-    out: &mut Vec<Vec<(Place<'tcx>, CNumExpr<'tcx>)>>,
+    current: &mut Vec<(Place<'tcx>, TransferCandidate<'tcx>)>,
+    out: &mut Vec<Vec<(Place<'tcx>, TransferCandidate<'tcx>)>>,
 ) {
     if index == groups.len() {
         out.push(current.clone());
@@ -965,13 +1290,13 @@ fn subst_dst_expr<'tcx>(
     tcx: TyCtxt<'tcx>,
     e: &CNumExpr<'tcx>,
     dst: Local,
-    assignment: &[(Place<'tcx>, CNumExpr<'tcx>)],
+    assignment: &[(Place<'tcx>, TransferCandidate<'tcx>)],
     failed: &mut bool,
 ) -> CNumExpr<'tcx> {
     match e {
         CNumExpr::Place(p) if p.local == dst => {
             match assignment.iter().find(|(identity, _)| identity == p) {
-                Some((_, candidate)) => candidate.clone(),
+                Some((_, candidate)) => candidate.expr.clone(),
                 None => {
                     *failed = true;
                     CNumExpr::InternalLocal
@@ -993,7 +1318,7 @@ fn subst_dst_expr<'tcx>(
                 *failed = true;
                 return CNumExpr::InternalLocal;
             };
-            let CNumExpr::Place(q) = candidate else {
+            let CNumExpr::Place(q) = &candidate.expr else {
                 *failed = true;
                 return CNumExpr::InternalLocal;
             };
@@ -1020,6 +1345,29 @@ fn subst_dst_expr<'tcx>(
             rhs: Box::new(subst_dst_expr(tcx, rhs, dst, assignment, failed)),
         },
         _ => e.clone(),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DependencyOverwrite {
+    StrictParent,
+    Overwritten,
+    Alias,
+}
+
+fn dependency_overwrite_relation(
+    dependency: &[PlaceElem<'_>],
+    destination: &[PlaceElem<'_>],
+) -> Option<DependencyOverwrite> {
+    if !projections_compatible(dependency, destination) {
+        return None;
+    }
+    if dependency.len() < destination.len() && proj_prefix_len(dependency, destination).is_some() {
+        Some(DependencyOverwrite::StrictParent)
+    } else if proj_prefix_len(destination, dependency).is_some() {
+        Some(DependencyOverwrite::Overwritten)
+    } else {
+        Some(DependencyOverwrite::Alias)
     }
 }
 
@@ -1099,13 +1447,28 @@ pub(crate) fn run_body_dataflow<'tcx>(
         if internalized || kind.contains_internal_local() {
             flags.partial_contract = true;
         }
+        let depends = c
+            .depends
+            .into_iter()
+            .filter(|p| {
+                let local = p.local.as_usize();
+                (1..=arg_count).contains(&local)
+            })
+            .collect();
         contracts.push(ApiContract {
             kind,
+            depends,
             origin: c.origin,
             provenance: c.provenance,
         });
     }
-    contracts.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+    contracts.sort_by_cached_key(|c| {
+        let depends = canonical_depend(c.depends.iter().copied());
+        format!(
+            "{:?}|{:?}|{:?}|{:?}",
+            c.kind, depends, c.origin, c.provenance
+        )
+    });
     ApiContracts { contracts, flags }
 }
 
@@ -1171,5 +1534,40 @@ fn internalize_out_of_signature<'tcx>(
             )
         }
         _ => (e.clone(), false),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustc_abi::VariantIdx;
+
+    #[test]
+    fn deref_alias_is_not_definite_prefix() {
+        let variant = PlaceElem::Downcast(None, VariantIdx::ZERO);
+        let parent = [PlaceElem::Deref];
+        let child = [PlaceElem::Deref, variant];
+        assert_eq!(
+            dependency_overwrite_relation(&parent, &child),
+            Some(DependencyOverwrite::StrictParent)
+        );
+        assert_eq!(
+            dependency_overwrite_relation(&child, &parent),
+            Some(DependencyOverwrite::Overwritten)
+        );
+
+        // Deref's wildcard compatibility does not make either chain a real
+        // prefix of the other, regardless of which chain is shorter.
+        let short_alias = [variant];
+        let long_alias = [PlaceElem::Deref, variant];
+        assert!(projections_compatible(&short_alias, &long_alias));
+        assert_eq!(
+            dependency_overwrite_relation(&short_alias, &long_alias),
+            Some(DependencyOverwrite::Alias)
+        );
+        assert_eq!(
+            dependency_overwrite_relation(&long_alias, &short_alias),
+            Some(DependencyOverwrite::Alias)
+        );
     }
 }

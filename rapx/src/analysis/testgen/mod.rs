@@ -1,5 +1,6 @@
 mod context;
 mod context_builder;
+mod contract_score;
 mod driver;
 mod generator;
 mod ltgen;

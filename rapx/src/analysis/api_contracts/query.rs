@@ -3,7 +3,7 @@
 //!
 //! Note: on recursive cycles `provenance.path` grows by one prepend per Kleene
 //! iteration, so the loop's convergence check compares only semantic content
-//! (kind+args+flags), ignoring provenance (see [`semantically_same`]).
+//! (kind+depends+flags), ignoring provenance (see [`semantically_same`]).
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -13,6 +13,7 @@ use rustc_middle::ty::{GenericArgsRef, TyCtxt, TypingEnv};
 
 use super::contract::{ApiContracts, Incompleteness, contracts_from_property};
 use crate::analysis::mutation::query::MutationQuery;
+use crate::analysis::mutation::summary::canonical_depend;
 use crate::compat::{FxHashMap, FxHashSet};
 use crate::helpers::mir_utils::is_std_crate_def_id;
 use crate::verify::contract::json::query_json_contracts;
@@ -171,7 +172,7 @@ impl<'tcx> ContractQuery<'tcx> {
     }
 }
 
-/// Semantic convergence check for the Kleene loop: compares kind+args as an
+/// Semantic convergence check for the Kleene loop: compares kind+depends as an
 /// unordered SET plus flags, IGNORING provenance. Provenance grows by one
 /// prepend per iteration on recursive cycles (and the domain set dedups on the
 /// full contract incl. provenance, so one kind may appear with many provenance
@@ -180,11 +181,19 @@ fn semantically_same<'tcx>(a: &ApiContracts<'tcx>, b: &ApiContracts<'tcx>) -> bo
     if a.flags != b.flags {
         return false;
     }
-    // ApiContractKind derives PartialEq; sort via Debug string for determinism.
-    // Equal kinds have equal Debug strings, so duplicates are adjacent after
-    // sorting and `dedup` yields set semantics.
-    let mut ka: Vec<_> = a.contracts.iter().map(|c| c.kind.clone()).collect();
-    let mut kb: Vec<_> = b.contracts.iter().map(|c| c.kind.clone()).collect();
+    // ApiContractKind and dependency sets derive PartialEq; sort via Debug
+    // strings for determinism. Equal entries have equal Debug strings, so
+    // duplicates are adjacent after sorting and `dedup` yields set semantics.
+    let mut ka: Vec<_> = a
+        .contracts
+        .iter()
+        .map(|c| (c.kind.clone(), canonical_depend(c.depends.iter().copied())))
+        .collect();
+    let mut kb: Vec<_> = b
+        .contracts
+        .iter()
+        .map(|c| (c.kind.clone(), canonical_depend(c.depends.iter().copied())))
+        .collect();
     ka.sort_by(|x, y| format!("{x:?}").cmp(&format!("{y:?}")));
     kb.sort_by(|x, y| format!("{x:?}").cmp(&format!("{y:?}")));
     ka.dedup();

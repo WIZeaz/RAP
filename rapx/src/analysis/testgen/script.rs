@@ -18,14 +18,19 @@ use rustc_hir::def_id::DefId;
 use rustc_middle::ty::{GenericArgs, TyCtxt, TyKind};
 
 use crate::analysis::alias::FnAliasMap;
+use crate::analysis::api_contracts::ApiContractsAnalyzer;
 use crate::analysis::mutation::query::MutationQuery;
 use crate::analysis::testgen::context::{ApiCall, DUMMY_INPUT_VAR, StmtKind, Var};
 use crate::analysis::testgen::context_builder::ContextBuilder;
+use crate::analysis::testgen::contract_score::{
+    ContractArg, contract_match_count, contract_weight_multiplier,
+};
 use crate::analysis::testgen::utils;
 
 pub fn run(tcx: TyCtxt<'_>, script: &str) -> Result<()> {
     let alias_map = FnAliasMap::default();
     let mutation_query = MutationQuery::new(tcx);
+    let contract_analyzer = ApiContractsAnalyzer::new(tcx, None, None);
     let mut builder = ContextBuilder::new(tcx, &alias_map, &mutation_query);
     let mut bindings: HashMap<String, Var> = HashMap::new();
 
@@ -34,7 +39,7 @@ pub fn run(tcx: TyCtxt<'_>, script: &str) -> Result<()> {
         if entry.is_empty() {
             continue;
         }
-        exec_entry(tcx, &mut builder, &mut bindings, entry)?;
+        exec_entry(tcx, &mut builder, &contract_analyzer, &mut bindings, entry)?;
     }
 
     builder.dump_mutation_info();
@@ -49,6 +54,7 @@ pub fn run(tcx: TyCtxt<'_>, script: &str) -> Result<()> {
 fn exec_entry<'tcx>(
     tcx: TyCtxt<'tcx>,
     builder: &mut ContextBuilder<'tcx, '_>,
+    contract_analyzer: &ApiContractsAnalyzer<'tcx>,
     bindings: &mut HashMap<String, Var>,
     entry: &str,
 ) -> Result<()> {
@@ -74,23 +80,37 @@ fn exec_entry<'tcx>(
     let fn_sig = utils::fn_sig_with_generic_args(fn_did, generic_args, tcx);
 
     let mut args = Vec::new();
+    let mut contract_args = Vec::new();
     if !args_text.trim().is_empty() {
         for (idx, arg_text) in args_text.split(',').enumerate() {
             let arg_text = arg_text.trim();
             if arg_text == "_" {
                 args.push(DUMMY_INPUT_VAR);
+                contract_args.push(ContractArg {
+                    var: DUMMY_INPUT_VAR,
+                    pending_borrows: 0,
+                });
                 continue;
             }
             let var = *bindings
                 .get(arg_text)
                 .with_context(|| format!("unbound variable `{arg_text}`"))?;
-            let arg = match fn_sig.inputs()[idx].kind() {
-                TyKind::Ref(_, _, mutability) => builder.borrow_var(var, *mutability),
-                _ => var,
+            let (arg, pending_borrows) = match fn_sig.inputs()[idx].kind() {
+                TyKind::Ref(_, _, mutability) => (builder.borrow_var(var, *mutability), 1),
+                _ => (var, 0),
             };
             args.push(arg);
+            contract_args.push(ContractArg {
+                var,
+                pending_borrows,
+            });
         }
     }
+
+    let contracts = contract_analyzer.query_contracts(fn_did, generic_args);
+    let matches = contract_match_count(builder, &contracts, &contract_args);
+    let multiplier = contract_weight_multiplier(matches);
+    rap_info!("[contract-score] {entry}: matches={matches}, multiplier={multiplier:.6}");
 
     let ret_var = builder.add_call_stmt(ApiCall {
         fn_did,

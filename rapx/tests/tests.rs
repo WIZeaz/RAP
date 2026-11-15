@@ -488,6 +488,63 @@ fn test_lifesonar_reexport() {
     assert_lifesonar_result(project_path("testgen/reexport"));
 }
 
+#[test]
+fn test_testgen_contract_score_matches() {
+    let output = run_with_env(
+        "testgen/contract-score",
+        TESTGEN_CMD,
+        &[(
+            "RAPX_TESTGEN_SCRIPT",
+            "let v0 = make(); set_a(v0); need_a(v0); need_both(v0); need_whole(v0); need_a(_)",
+        )],
+    );
+    assert_contain(&output, "[contract-score] let v0 = make(): matches=0");
+    assert_contain(&output, "[contract-score] set_a(v0): matches=0");
+    assert_contain(
+        &output,
+        "[contract-score] need_a(v0): matches=1, multiplier=2.000000",
+    );
+    assert_contain(
+        &output,
+        "[contract-score] need_both(v0): matches=2, multiplier=2.584962",
+    );
+    assert_contain(&output, "[contract-score] need_whole(v0): matches=1");
+    assert_contain(
+        &output,
+        "[contract-score] need_a(_): matches=0, multiplier=1.000000",
+    );
+}
+
+#[test]
+fn test_testgen_contract_score_argument_identity() {
+    let output = run_with_env(
+        "testgen/contract-score",
+        TESTGEN_CMD,
+        &[(
+            "RAPX_TESTGEN_SCRIPT",
+            "let v0 = make(); need_second_a(v0, _); need_second_a(_, v0)",
+        )],
+    );
+    assert_contain(&output, "[contract-score] need_second_a(v0, _): matches=0");
+    assert_contain(&output, "[contract-score] need_second_a(_, v0): matches=1");
+}
+
+#[test]
+fn test_testgen_mutation_info_reads_preserve_records() {
+    let output = run_with_env(
+        "testgen/mutation-info",
+        TESTGEN_CMD,
+        &[(
+            "RAPX_TESTGEN_SCRIPT",
+            "let v0 = make(); set_a(v0); read_a(v0)",
+        )],
+    );
+    assert_contain(
+        &output,
+        "[mutation-info] v1: [] => make@ret, [a] => set_a@arg1",
+    );
+}
+
 /// Mutation tracking: field-sensitive records distinguish `.a` from `.b`, and
 /// the return value of `make` is recorded as the origin of the whole variable.
 #[test]

@@ -5,10 +5,12 @@
 //! Each kind's argument shape is fixed inline in its enum variant.
 
 use rustc_abi::{FieldIdx, VariantIdx};
+use rustc_hash::FxHashSet;
 use rustc_hir::def_id::DefId;
 use rustc_middle::mir::{Local, Location, Place, PlaceElem};
 use rustc_middle::ty::{Ty, TyCtxt};
 
+use crate::analysis::mutation::summary::{canonical_depend, visit_leaves};
 use crate::verify::contract::types::{
     ContractExpr, ContractPlace, ContractProjection, NumericBinOp, PlaceBase, Property,
     PropertyArg, PropertyKind, RelOp,
@@ -203,11 +205,44 @@ pub(crate) struct Provenance {
 }
 
 /// One inferred contract, And-related to all others in an `ApiContracts`.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ApiContract<'tcx> {
     pub kind: ApiContractKind<'tcx>,
+    /// Every place that may affect this contract. During backward propagation
+    /// these live in the current function frame; extraction keeps inputs only.
+    pub depends: FxHashSet<Place<'tcx>>,
     pub origin: Option<COrigin>,
     pub provenance: Provenance,
+}
+
+impl<'tcx> ApiContract<'tcx> {
+    pub(crate) fn depends(&self) -> impl Iterator<Item = Place<'tcx>> + '_ {
+        self.depends.iter().copied()
+    }
+}
+
+impl std::hash::Hash for ApiContract<'_> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::hash::Hash::hash(&self.kind, state);
+        std::hash::Hash::hash(&self.origin, state);
+        std::hash::Hash::hash(&self.provenance, state);
+        std::hash::Hash::hash(&canonical_depend(self.depends.iter().copied()), state);
+    }
+}
+
+/// Collect every place leaf in an expression, including opaque dependencies.
+pub(crate) fn expr_dependencies<'tcx>(e: &CNumExpr<'tcx>) -> FxHashSet<Place<'tcx>> {
+    let mut out = FxHashSet::default();
+    visit_leaves(e, &mut |p| {
+        out.insert(p);
+    });
+    out
+}
+
+pub(crate) fn kind_dependencies<'tcx>(kind: &ApiContractKind<'tcx>) -> FxHashSet<Place<'tcx>> {
+    let mut out = FxHashSet::default();
+    kind.for_each_expr(&mut |e| out.extend(expr_dependencies(e)));
+    out
 }
 
 /// Why a result may be incomplete. Propagates up the call chain.
@@ -380,8 +415,10 @@ fn convert_atom<'tcx>(
         },
         _ => return None, // unsupported kind: silently dropped
     };
+    let depends = kind_dependencies(&kind);
     Some(ApiContract {
         kind,
+        depends,
         origin: atom.origin.as_ref().map(|o| COrigin {
             name: o.name.clone(),
             args: o.args.clone(),
@@ -423,7 +460,7 @@ pub(crate) fn contracts_from_property<'tcx>(
 /// the base type along the projection chain (params/locals types come from
 /// `body.local_decls`). Falls back to the numeric index for tuples, enums
 /// without a preceding `Downcast`, or any type we cannot resolve.
-fn render_place<'tcx>(
+pub(crate) fn render_place<'tcx>(
     tcx: TyCtxt<'tcx>,
     body: &rustc_middle::mir::Body<'tcx>,
     place: &Place<'tcx>,

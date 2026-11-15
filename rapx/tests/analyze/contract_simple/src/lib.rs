@@ -187,6 +187,25 @@ pub unsafe fn use_offset_ptr<'a>(q: *const u8, len: usize) -> &'a [u8] {
     unsafe { core::slice::from_raw_parts(p, len) }
 }
 
+fn identity_const_ptr(p: *const u8) -> *const u8 {
+    p
+}
+
+/// Once the outer unknown return internalizes the pointer expression, the
+/// dependency-only temporary must still transfer through this precise call.
+pub unsafe fn use_precise_then_unknown<'a>(q: *const u8, len: usize) -> &'a [u8] {
+    let p = identity_const_ptr(q);
+    let r = offset_len_ptr(p);
+    unsafe { core::slice::from_raw_parts(r, len) }
+}
+
+/// Dependency-only temporaries must also survive a second unknown return.
+pub unsafe fn use_unknown_then_unknown<'a>(q: *const u8, len: usize) -> &'a [u8] {
+    let p = offset_len_ptr(q);
+    let r = offset_len_ptr(p);
+    unsafe { core::slice::from_raw_parts(r, len) }
+}
+
 /// The unsupported-rvalue kill must keep the degraded contract: its other
 /// operand is still a caller temp, later resolved by the `inc_len` call.
 pub unsafe fn kill_keeps_temp_operand<'a>(p: *const u8, len: usize) -> &'a [u8] {
@@ -211,4 +230,97 @@ pub unsafe fn use_opaque_len<'a>(p: *const u8, n: usize) -> &'a [u8] {
 pub unsafe fn use_same_place<'a>(a: *mut u8, b: *mut u8, c: bool) -> &'a [u8] {
     let q = pick_ptr(b, a, c);
     unsafe { core::slice::from_raw_parts(q, q as usize) }
+}
+
+/// Unsupported indexed operands still contribute both their supported base
+/// prefix and the index local to a degraded contract's dependencies.
+pub unsafe fn use_indexed_len<'a>(
+    p: *const u8,
+    data: &[usize; 4],
+    idx: usize,
+) -> &'a [u8] {
+    let len = data[idx];
+    unsafe { core::slice::from_raw_parts(p, len) }
+}
+
+#[allow(improper_ctypes)]
+unsafe extern "C" {
+    fn opaque_pair(s: Pair) -> usize;
+}
+
+/// A whole-aggregate dependency survives a write to one field: the unknown
+/// call may still read every untouched field.
+pub unsafe fn use_partial_parent<'a>(p: *const u8, mut s: Pair) -> &'a [u8] {
+    s.a = 1;
+    let len = unsafe { opaque_pair(s) };
+    unsafe { core::slice::from_raw_parts(p, len) }
+}
+
+pub struct Nest<T> {
+    pub next: T,
+}
+
+pub struct DeepValue {
+    pub value: usize,
+}
+
+pub type Deep4 = Nest<Nest<Nest<Nest<DeepValue>>>>;
+pub type Deep8 = Nest<Nest<Nest<Nest<Deep4>>>>;
+
+unsafe fn deep_unknown_len<'a>(p: *const u8, d: &Deep4) -> &'a [u8] {
+    let len = opaque_len(d.next.next.next.next.value);
+    unsafe { core::slice::from_raw_parts(p, len) }
+}
+
+/// Dependency-only projection composition hits MAX_PROJ_LEN here. The kind
+/// survives on `p`, so the dependency must degrade to the caller-side base
+/// rather than being dropped by `filter_map`.
+pub unsafe fn use_deep_projection<'a>(p: *const u8, d: &Deep8) -> &'a [u8] {
+    unsafe { deep_unknown_len(p, &d.next.next.next.next) }
+}
+
+unsafe fn opaque_len_callee<'a>(p: *const u8, n: usize) -> &'a [u8] {
+    let len = opaque_len(n);
+    unsafe { core::slice::from_raw_parts(p, len) }
+}
+
+/// The formal length is dependency-only in the partial callee contract. An
+/// indexed actual cannot enter `CNumExpr`, but its base and index must still
+/// survive as caller dependencies.
+pub unsafe fn use_indexed_actual<'a>(
+    p: *const u8,
+    data: &[usize; 4],
+    idx: usize,
+) -> &'a [u8] {
+    unsafe { opaque_len_callee(p, data[idx]) }
+}
+
+unsafe fn deep_unknown_len_owned<'a>(p: *const u8, d: Deep4) -> &'a [u8] {
+    let len = opaque_len(d.next.next.next.next.value);
+    unsafe { core::slice::from_raw_parts(p, len) }
+}
+
+/// A by-value field actual stays a projected call operand, so dependency
+/// instantiation itself exceeds the projection cap (without a borrow temp).
+pub unsafe fn use_deep_actual<'a>(p: *const u8, d: Deep8) -> &'a [u8] {
+    unsafe { deep_unknown_len_owned(p, d.next.next.next.next) }
+}
+
+pub unsafe fn use_matrix_len<'a>(
+    p: *const u8,
+    data: &[[usize; 3]; 2],
+    i: usize,
+    j: usize,
+) -> &'a [u8] {
+    let len = data[i][j];
+    unsafe { core::slice::from_raw_parts(p, len) }
+}
+
+pub unsafe fn use_matrix_actual<'a>(
+    p: *const u8,
+    data: &[[usize; 3]; 2],
+    i: usize,
+    j: usize,
+) -> &'a [u8] {
+    unsafe { opaque_len_callee(p, data[i][j]) }
 }

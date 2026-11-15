@@ -19,6 +19,7 @@ use rustc_middle::ty::{Ty, TyCtxt, TyKind};
 use super::ContextBuilder;
 use crate::analysis::testgen::context::{ApiCall, Var};
 use crate::analysis::testgen::context_builder::var_state::VarState;
+use crate::analysis::testgen::contract_score::paths_overlap;
 
 /// Path from a variable's root to one of its (nested) fields.
 /// Empty path = the variable as a whole.
@@ -57,6 +58,10 @@ impl MutationInfo {
         self.map.iter()
     }
 
+    pub(crate) fn overlaps(&self, path: &[FieldIdx]) -> bool {
+        self.map.keys().any(|mutated| paths_overlap(path, mutated))
+    }
+
     /// Record `src` as the most recent write covering exactly `path`.
     /// Drops every record at or below `path` (the parent write overwrites
     /// the memory they describe).
@@ -67,10 +72,36 @@ impl MutationInfo {
 }
 
 impl<'tcx, 'a> ContextBuilder<'tcx, 'a> {
-    /// Consumer-facing query interface (no in-crate caller yet).
-    #[allow(dead_code)]
     pub fn mutation_of(&self, var: Var) -> Option<&MutationInfo> {
         self.mutation.get(&var)
+    }
+
+    /// Map a callee place to the caller variable and field path holding that
+    /// memory. Pending borrows are transforms not materialized yet during
+    /// candidate scoring; an actual call passes zero.
+    pub(crate) fn resolve_mutation_target(
+        &self,
+        mut target: Var,
+        projection: &[PlaceElem<'tcx>],
+        mut pending_borrows: usize,
+    ) -> Option<(Var, FieldPath)> {
+        let mut path = Vec::new();
+        for elem in projection {
+            match elem {
+                PlaceElem::Deref => {
+                    if pending_borrows > 0 {
+                        pending_borrows -= 1;
+                    } else if let Some(lender) = self.lender_of(target) {
+                        target = lender;
+                    }
+                }
+                PlaceElem::Field(field, _) => path.push(*field),
+                // Index-family projections are already truncated in the
+                // summary; anything else stops the field path here.
+                _ => break,
+            }
+        }
+        (pending_borrows == 0).then_some((target, path))
     }
 
     /// Record the mutations performed by a call statement: the return value
@@ -105,28 +136,15 @@ impl<'tcx, 'a> ContextBuilder<'tcx, 'a> {
             if arg_no == 0 || arg_no > call.args.len() {
                 continue;
             }
-            let mut target = call.args[arg_no - 1];
+            let target = call.args[arg_no - 1];
             if target.is_dummy() {
                 continue;
             }
-            let mut path: FieldPath = Vec::new();
-            for elem in write.projection.iter() {
-                match elem {
-                    PlaceElem::Deref => {
-                        // Follow the borrow chain to the variable actually
-                        // holding the pointee memory. If the arg is not a
-                        // borrow we produced (e.g. a fuzz-input reference),
-                        // fall back to recording on the arg itself.
-                        if let Some(lender) = self.lender_of(target) {
-                            target = lender;
-                        }
-                    }
-                    PlaceElem::Field(field, _) => path.push(field),
-                    // Index-family projections are already truncated in the
-                    // summary; anything else stops the field path here.
-                    _ => break,
-                }
-            }
+            let Some((target, path)) =
+                self.resolve_mutation_target(target, &write.projection[..], 0)
+            else {
+                continue;
+            };
             let src = MutSource::Arg(call.fn_did, arg_no);
             self.record_write(target, path.clone(), src);
             records.push((target, path, src));
