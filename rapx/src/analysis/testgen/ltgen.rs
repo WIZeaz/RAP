@@ -2,7 +2,7 @@ mod select;
 
 use super::context_builder::ContextBuilder;
 use crate::analysis::alias::FnAliasMap;
-use crate::analysis::api_contracts;
+use crate::analysis::api_contracts::query::ContractQuery;
 use crate::analysis::api_dependency::{ApiDependencyGraph, DepNode, graph::TransformKind};
 use crate::analysis::mutation::query::MutationQuery;
 use crate::analysis::testgen::context::{ApiCall, DUMMY_INPUT_VAR};
@@ -24,6 +24,7 @@ pub struct LtGenBuilder<'tcx, 'a, R: Rng> {
     max_iteration: usize,
     alias_map: &'a FnAliasMap,
     mutation_query: &'a MutationQuery<'tcx>,
+    contract_query: &'a ContractQuery<'tcx>,
     api_graph: ApiDependencyGraph<'tcx>,
 }
 
@@ -32,6 +33,7 @@ impl<'tcx, 'a> LtGenBuilder<'tcx, 'a, ThreadRng> {
         tcx: TyCtxt<'tcx>,
         alias_map: &'a FnAliasMap,
         mutation_query: &'a MutationQuery<'tcx>,
+        contract_query: &'a ContractQuery<'tcx>,
         api_graph: ApiDependencyGraph<'tcx>,
     ) -> LtGenBuilder<'tcx, 'a, ThreadRng> {
         LtGenBuilder {
@@ -41,6 +43,7 @@ impl<'tcx, 'a> LtGenBuilder<'tcx, 'a, ThreadRng> {
             max_iteration: 1000,
             alias_map,
             mutation_query,
+            contract_query,
             api_graph: api_graph,
         }
     }
@@ -52,6 +55,7 @@ impl<'tcx, 'a, R: Rng> LtGenBuilder<'tcx, 'a, R> {
             self.tcx,
             self.alias_map,
             self.mutation_query,
+            self.contract_query,
             self.rng,
             self.max_complexity,
             self.max_iteration,
@@ -148,10 +152,10 @@ pub struct LtGen<'tcx, 'a, R: Rng> {
     config: Config,
     alias_map: &'a FnAliasMap,
     mutation_query: &'a MutationQuery<'tcx>,
+    contract_query: &'a ContractQuery<'tcx>,
     api_graph: ApiDependencyGraph<'tcx>,
     depth_map: HashMap<DepNode<'tcx>, usize>,
     global: GlobalState<'tcx>,
-    contract_anaylzer: api_contracts::ApiContractsAnalyzer<'tcx>,
 }
 
 impl<'tcx, 'a, R: Rng> LtGen<'tcx, 'a, R> {
@@ -159,6 +163,7 @@ impl<'tcx, 'a, R: Rng> LtGen<'tcx, 'a, R> {
         tcx: TyCtxt<'tcx>,
         alias_map: &'a FnAliasMap,
         mutation_query: &'a MutationQuery<'tcx>,
+        contract_query: &'a ContractQuery<'tcx>,
         rng: R,
         max_complexity: usize,
         max_iteration: usize,
@@ -181,10 +186,10 @@ impl<'tcx, 'a, R: Rng> LtGen<'tcx, 'a, R> {
             config,
             alias_map,
             mutation_query,
+            contract_query,
             api_graph,
             depth_map,
             global,
-            contract_anaylzer: api_contracts::ApiContractsAnalyzer::new(tcx, None, None),
         }
     }
 

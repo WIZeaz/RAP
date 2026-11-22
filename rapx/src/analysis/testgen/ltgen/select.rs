@@ -356,9 +356,7 @@ impl<'tcx, 'a, R: Rng> LtGen<'tcx, 'a, R> {
                 let global_penalty = 1.0 / (1.0 + num_of_reach as f32);
                 let current_actions =
                     self.sample_k_eligable_actions(node, fn_did, &generic_args, &builder);
-                let contracts = self
-                    .contract_anaylzer
-                    .query_contracts(fn_did, &generic_args);
+                let contracts = self.contract_query.query_contracts(fn_did, &generic_args);
 
                 let current_weights = current_actions.iter().map(|action| {
                     if uniform_dist {

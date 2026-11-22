@@ -185,6 +185,7 @@ pub fn driver_main(tcx: TyCtxt<'_>) -> Result<()> {
         tcx,
         api_dependency::Config {
             resolve_generic: true,
+            prune_generic: true,
             visit_config: api_dependency::VisitConfig {
                 pub_only: true,
                 include_generic: true,
@@ -228,11 +229,21 @@ pub fn driver_main(tcx: TyCtxt<'_>) -> Result<()> {
 
     dump_alias_map(&alias_map, alias_file, tcx)?;
 
+    // Queries memoize per (DefId, GenericArgsRef) on first use, so generation
+    // queries them lazily; no pre-warming pass is needed.
+    let contract_query = crate::analysis::api_contracts::query::ContractQuery::new(tcx);
     let mutation_query = crate::analysis::mutation::query::MutationQuery::new(tcx);
-    let mut ltgen = LtGenBuilder::new(tcx, &alias_map, &mutation_query, api_dep_graph)
-        .max_complexity(config.max_complexity)
-        .max_iteration(config.max_iteration)
-        .build();
+
+    let mut ltgen = LtGenBuilder::new(
+        tcx,
+        &alias_map,
+        &mutation_query,
+        &contract_query,
+        api_dep_graph,
+    )
+    .max_complexity(config.max_complexity)
+    .max_iteration(config.max_iteration)
+    .build();
 
     ltgen.log_depth_map();
 

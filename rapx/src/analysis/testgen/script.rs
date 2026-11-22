@@ -18,7 +18,7 @@ use rustc_hir::def_id::DefId;
 use rustc_middle::ty::{GenericArgs, TyCtxt, TyKind};
 
 use crate::analysis::alias::FnAliasMap;
-use crate::analysis::api_contracts::ApiContractsAnalyzer;
+use crate::analysis::api_contracts::query::ContractQuery;
 use crate::analysis::mutation::query::MutationQuery;
 use crate::analysis::testgen::context::{ApiCall, DUMMY_INPUT_VAR, StmtKind, Var};
 use crate::analysis::testgen::context_builder::ContextBuilder;
@@ -29,8 +29,9 @@ use crate::analysis::testgen::utils;
 
 pub fn run(tcx: TyCtxt<'_>, script: &str) -> Result<()> {
     let alias_map = FnAliasMap::default();
+    // Queries memoize on first use; script mode stays fully lazy.
+    let contract_query = ContractQuery::new(tcx);
     let mutation_query = MutationQuery::new(tcx);
-    let contract_analyzer = ApiContractsAnalyzer::new(tcx, None, None);
     let mut builder = ContextBuilder::new(tcx, &alias_map, &mutation_query);
     let mut bindings: HashMap<String, Var> = HashMap::new();
 
@@ -39,7 +40,7 @@ pub fn run(tcx: TyCtxt<'_>, script: &str) -> Result<()> {
         if entry.is_empty() {
             continue;
         }
-        exec_entry(tcx, &mut builder, &contract_analyzer, &mut bindings, entry)?;
+        exec_entry(tcx, &mut builder, &contract_query, &mut bindings, entry)?;
     }
 
     builder.dump_mutation_info();
@@ -54,7 +55,7 @@ pub fn run(tcx: TyCtxt<'_>, script: &str) -> Result<()> {
 fn exec_entry<'tcx>(
     tcx: TyCtxt<'tcx>,
     builder: &mut ContextBuilder<'tcx, '_>,
-    contract_analyzer: &ApiContractsAnalyzer<'tcx>,
+    contract_query: &ContractQuery<'tcx>,
     bindings: &mut HashMap<String, Var>,
     entry: &str,
 ) -> Result<()> {
@@ -107,7 +108,7 @@ fn exec_entry<'tcx>(
         }
     }
 
-    let contracts = contract_analyzer.query_contracts(fn_did, generic_args);
+    let contracts = contract_query.query_contracts(fn_did, generic_args);
     let matches = contract_match_count(builder, &contracts, &contract_args);
     let multiplier = contract_weight_multiplier(matches);
     rap_info!("[contract-score] {entry}: matches={matches}, multiplier={multiplier:.6}");
