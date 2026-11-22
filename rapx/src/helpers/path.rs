@@ -4,12 +4,13 @@ use rustc_hir::def_id::{DefId, LOCAL_CRATE};
 use rustc_middle::ty::{self, Ty, TyCtxt, TyKind};
 use rustc_span::Ident;
 use std::cell::{Ref, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// A utility to resolve the actual visible path for re-export items.
 pub struct PathResolver<'tcx> {
     tcx: TyCtxt<'tcx>,
     path_map: HashMap<DefId, String>,
+    visited_modules: HashSet<DefId>,
     ///  `non_local_def_ids` is used to record the def_ids that are not from local crate, but printed by [PathResolver].
     ///  This is used for testgen to create neccessary dep info for these def_ids.
     non_local_def_ids: RefCell<Vec<DefId>>,
@@ -38,11 +39,15 @@ impl<'tcx> PathResolver<'tcx> {
         PathResolver {
             tcx,
             path_map: HashMap::new(),
+            visited_modules: HashSet::new(),
             non_local_def_ids: RefCell::new(Vec::new()),
         }
     }
 
     fn build(&mut self, mod_id: DefId, current_path: String) {
+        if !self.visited_modules.insert(mod_id) {
+            return;
+        }
         rap_trace!("enter module: {:?}, path: {}", mod_id, current_path);
         let childs = if mod_id.is_local() {
             self.tcx.module_children_local(mod_id.expect_local())
