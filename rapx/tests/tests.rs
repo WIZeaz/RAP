@@ -261,12 +261,35 @@ const CMD_ANALYZE_SSA: &[&str] = &["analyze", "ssa"];
 const CMD_ANALYZE_RANGE: &[&str] = &["analyze", "range"];
 const CMD_ANALYZE_CALLGRAPH: &[&str] = &["analyze", "callgraph"];
 const CMD_ANALYZE_ADG: &[&str] = &["analyze", "adg", "--dump", "api_graph.yml"];
+const CMD_ANALYZE_ADG_JSON: &[&str] = &["analyze", "adg", "--dump", "api_graph.json"];
 const CMD_ANALYZE_CONTRACT: &[&str] = &["analyze", "contract"];
 const CMD_ANALYZE_CONTRACT_GLOB: &[&str] = &["analyze", "contract", "--glob", "*via_helper*"];
 const CMD_ANALYZE_CONTRACT_DUMP: &[&str] = &["analyze", "contract", "--dump", "api_contracts.json"];
+const CMD_ANALYZE_CONTRACT_MONO: &[&str] =
+    &["analyze", "contract", "--mono", "--glob", "*read_generic*"];
+const CMD_ANALYZE_CONTRACT_MONO_DUMP: &[&str] = &[
+    "analyze",
+    "contract",
+    "--mono",
+    "--glob",
+    "*read_generic*",
+    "--dump",
+    "api_contracts.json",
+];
 const CMD_ANALYZE_MUTATION: &[&str] = &["analyze", "mutation"];
 const CMD_ANALYZE_MUTATION_GLOB: &[&str] = &["analyze", "mutation", "--glob", "*direct*"];
 const CMD_ANALYZE_MUTATION_DUMP: &[&str] = &["analyze", "mutation", "--dump", "api_mutations.json"];
+const CMD_ANALYZE_MUTATION_MONO: &[&str] =
+    &["analyze", "mutation", "--mono", "--glob", "*write_generic*"];
+const CMD_ANALYZE_MUTATION_MONO_DUMP: &[&str] = &[
+    "analyze",
+    "mutation",
+    "--mono",
+    "--glob",
+    "*write_generic*",
+    "--dump",
+    "api_mutations.json",
+];
 const CMD_VERIFY_SCAN: &[&str] = &["verify", "--mode", "scan"];
 
 // ── Verify backend ──────────────────────────────────────────────

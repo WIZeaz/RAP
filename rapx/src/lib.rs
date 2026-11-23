@@ -200,6 +200,7 @@ pub fn start_analyzer(tcx: TyCtxt, callback: &RapCallback) {
             AnalysisKind::Adg(args) => {
                 let config = api_dependency::Config {
                     resolve_generic: true,
+                    prune_generic: true,
                     visit_config: api_dependency::VisitConfig {
                         pub_only: !args.include_private,
                         include_generic: true,
@@ -235,12 +236,14 @@ pub fn start_analyzer(tcx: TyCtxt, callback: &RapCallback) {
                     }
                 );
             }
-            AnalysisKind::Contract { glob, dump } => {
-                let mut analyzer = ApiContractsAnalyzer::new(tcx, glob.clone(), dump.clone());
+            AnalysisKind::Contract { glob, dump, mono } => {
+                let mut analyzer =
+                    ApiContractsAnalyzer::new(tcx, glob.clone(), dump.clone()).with_mono(*mono);
                 analyzer.run();
             }
-            AnalysisKind::Mutation { glob, dump } => {
-                let mut analyzer = MutationAnalyzer::new(tcx, glob.clone(), dump.clone());
+            AnalysisKind::Mutation { glob, dump, mono } => {
+                let mut analyzer =
+                    MutationAnalyzer::new(tcx, glob.clone(), dump.clone()).with_mono(*mono);
                 analyzer.run();
             }
             &AnalysisKind::Dataflow { debug, draw } => {

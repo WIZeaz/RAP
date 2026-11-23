@@ -31,6 +31,7 @@ pub struct StatsWithCoverage {
 #[derive(Debug, Clone, Eq, PartialEq, PartialOrd)]
 pub struct Config {
     pub resolve_generic: bool,
+    pub prune_generic: bool,
     pub visit_config: visit::Config,
     pub max_generic_search_iteration: usize,
     pub dump: Option<PathBuf>,
@@ -40,6 +41,7 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             resolve_generic: true,
+            prune_generic: true,
             visit_config: VisitConfig::default(),
             max_generic_search_iteration: 10,
             dump: None,

@@ -63,6 +63,9 @@ pub enum AnalysisKind {
         /// glob pattern to filter API function names (e.g. "my_crate::*")
         #[arg(long)]
         glob: Option<String>,
+        /// Analyze each monomorphic instance resolved by API dependency analysis.
+        #[arg(long)]
+        mono: bool,
         /// dump the report as JSON.
         /// default PATH = `./api_contracts.json`.
         #[arg(
@@ -77,6 +80,9 @@ pub enum AnalysisKind {
         /// glob pattern to filter API function names (e.g. "my_crate::*")
         #[arg(long)]
         glob: Option<String>,
+        /// Analyze each monomorphic instance resolved by API dependency analysis.
+        #[arg(long)]
+        mono: bool,
         /// dump the report as JSON.
         /// default PATH = `./api_mutations.json`.
         #[arg(

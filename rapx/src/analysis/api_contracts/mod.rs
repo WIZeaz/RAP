@@ -15,7 +15,7 @@ use rustc_middle::ty::{self, TyCtxt};
 use serde::Serialize;
 
 use crate::analysis::Analysis;
-use crate::analysis::api_dependency::is_def_id_public;
+use crate::analysis::api_dependency::{self, ApiDependencyGraph, is_def_id_public};
 
 use contract::{ApiContracts, Incompleteness, render_contract, render_place, render_provenance};
 use query::ContractQuery;
@@ -24,23 +24,36 @@ pub struct ApiContractsAnalyzer<'tcx> {
     tcx: TyCtxt<'tcx>,
     glob: Option<Pattern>,
     dump: Option<PathBuf>,
+    mono: bool,
     query: ContractQuery<'tcx>,
-    report: Vec<(DefId, Rc<ApiContracts<'tcx>>)>,
+    report: Vec<ApiReport<'tcx>>,
+}
+
+struct ApiReport<'tcx> {
+    api: DefId,
+    monos: Vec<MonoReport<'tcx>>,
+}
+
+struct MonoReport<'tcx> {
+    args: ty::GenericArgsRef<'tcx>,
+    contracts: Rc<ApiContracts<'tcx>>,
 }
 
 impl<'tcx> Analysis for ApiContractsAnalyzer<'tcx> {
     fn run(&mut self) {
-        for api in self.public_apis() {
-            let args = rustc_middle::ty::GenericArgs::identity_for_item(self.tcx, api);
-            let contracts = self.query.query_contracts(api, args);
-            // Skip only APIs carrying no information at all: an API with no
-            // contracts but incompleteness flags is still worth reporting
-            // ("we know nothing, and the analysis was incomplete").
-            if contracts.contracts.is_empty() && contracts.flags == Incompleteness::default() {
-                continue;
-            }
-            self.report.push((api, contracts));
-        }
+        let graph = self.mono.then(|| {
+            let config = api_dependency::Config {
+                visit_config: api_dependency::VisitConfig {
+                    include_unsafe: true,
+                    ..api_dependency::VisitConfig::default()
+                },
+                ..api_dependency::Config::default()
+            };
+            let mut graph = ApiDependencyGraph::new(self.tcx);
+            graph.build(&config);
+            graph
+        });
+        self.analyze(graph.as_ref());
         if self.dump.is_none() {
             self.emit_text();
         }
@@ -49,12 +62,32 @@ impl<'tcx> Analysis for ApiContractsAnalyzer<'tcx> {
 }
 
 impl<'tcx> ApiContractsAnalyzer<'tcx> {
-    pub(crate) fn query_contracts(
-        &self,
-        def_id: DefId,
-        generic_args: ty::GenericArgsRef<'tcx>,
-    ) -> Rc<ApiContracts<'tcx>> {
-        self.query.query_contracts(def_id, generic_args)
+    fn analyze(&mut self, graph: Option<&ApiDependencyGraph<'tcx>>) {
+        for api in self.public_apis() {
+            let instances = match graph {
+                Some(graph) => graph.mono_args_for(api),
+                None => vec![ty::GenericArgs::identity_for_item(self.tcx, api)],
+            };
+            let unresolved = instances.is_empty();
+            let monos: Vec<_> = instances
+                .into_iter()
+                .filter_map(|args| {
+                    let contracts = self.query.query_contracts(api, args);
+                    // Skip only instances carrying no information at all: an
+                    // instance with incompleteness flags is still worth reporting.
+                    if contracts.contracts.is_empty()
+                        && contracts.flags == Incompleteness::default()
+                    {
+                        None
+                    } else {
+                        Some(MonoReport { args, contracts })
+                    }
+                })
+                .collect();
+            if !monos.is_empty() || unresolved {
+                self.report.push(ApiReport { api, monos });
+            }
+        }
     }
 
     pub fn new(tcx: TyCtxt<'tcx>, glob: Option<String>, dump: Option<PathBuf>) -> Self {
@@ -66,9 +99,15 @@ impl<'tcx> ApiContractsAnalyzer<'tcx> {
             tcx,
             glob,
             dump,
+            mono: false,
             query: ContractQuery::new(tcx),
             report: Vec::new(),
         }
+    }
+
+    pub fn with_mono(mut self, mono: bool) -> Self {
+        self.mono = mono;
+        self
     }
 
     fn public_apis(&self) -> Vec<DefId> {
@@ -145,64 +184,128 @@ impl<'tcx> ApiContractsAnalyzer<'tcx> {
         out
     }
 
+    fn push_text(
+        &self,
+        out: &mut String,
+        api: DefId,
+        contracts: &ApiContracts<'tcx>,
+        indent: &str,
+    ) {
+        let flags = contracts.flags;
+        if flags != Default::default() {
+            out.push_str(&format!("{indent}incomplete: {flags:?}\n"));
+        }
+        for (text, origin, provs, _, partial) in self.render_api_contracts(api, contracts) {
+            match origin {
+                Some(o) => out.push_str(&format!("{indent}contract: {text}  (from {o})")),
+                None => out.push_str(&format!("{indent}contract: {text}")),
+            }
+            if partial {
+                out.push_str("  (partial)");
+            }
+            out.push('\n');
+            for prov in provs {
+                out.push_str(&format!("{indent}  from: {prov}\n"));
+            }
+        }
+    }
+
     fn emit_text(&self) {
         let mut out = String::from("API Contracts Report:\n");
-        for (api, contracts) in &self.report {
-            out.push_str(&format!("API: {}:\n", self.tcx.def_path_str(*api)));
-            let flags = contracts.flags;
-            if flags != Default::default() {
-                out.push_str(&format!("  incomplete: {flags:?}\n"));
-            }
-            for (text, origin, provs, _, partial) in self.render_api_contracts(*api, contracts) {
-                match origin {
-                    Some(o) => out.push_str(&format!("  contract: {text}  (from {o})")),
-                    None => out.push_str(&format!("  contract: {text}")),
+        for report in &self.report {
+            out.push_str(&format!("API: {}:\n", self.tcx.def_path_str(report.api)));
+            if self.mono {
+                for mono in &report.monos {
+                    out.push_str(&format!(
+                        "  Mono: {}:\n",
+                        self.tcx.def_path_str_with_args(report.api, mono.args)
+                    ));
+                    self.push_text(&mut out, report.api, &mono.contracts, "    ");
                 }
-                if partial {
-                    out.push_str("  (partial)");
-                }
-                out.push('\n');
-                for prov in provs {
-                    out.push_str(&format!("    from: {prov}\n"));
-                }
+            } else if let Some(mono) = report.monos.first() {
+                self.push_text(&mut out, report.api, &mono.contracts, "  ");
             }
         }
         rap_info!("{out}");
+    }
+
+    fn json_api(
+        &self,
+        api: DefId,
+        args: Option<ty::GenericArgsRef<'tcx>>,
+        contracts: &ApiContracts<'tcx>,
+    ) -> JsonApi {
+        JsonApi {
+            api: args.map_or_else(
+                || self.tcx.def_path_str(api),
+                |args| self.tcx.def_path_str_with_args(api, args),
+            ),
+            flags: contracts.flags,
+            contracts: self
+                .render_api_contracts(api, contracts)
+                .into_iter()
+                .map(
+                    |(contract, origin, provenances, depends, partial)| JsonContract {
+                        contract,
+                        origin,
+                        provenances,
+                        depends,
+                        partial,
+                    },
+                )
+                .collect(),
+        }
     }
 
     fn emit_json(&self) {
         let Some(path) = &self.dump else {
             return;
         };
-        let report = JsonReport {
-            apis: self
-                .report
-                .iter()
-                .map(|(api, contracts)| JsonApi {
-                    api: self.tcx.def_path_str(*api),
-                    flags: contracts.flags,
-                    contracts: self
-                        .render_api_contracts(*api, contracts)
-                        .into_iter()
-                        .map(
-                            |(contract, origin, provenances, depends, partial)| JsonContract {
-                                contract,
-                                origin,
-                                provenances,
-                                depends,
-                                partial,
-                            },
-                        )
-                        .collect(),
-                })
-                .collect(),
-        };
-        let json = serde_json::to_string_pretty(&report)
-            .expect("failed to serialize API contracts report");
+        let json = if self.mono {
+            serde_json::to_string_pretty(&JsonGroupedReport {
+                apis: self
+                    .report
+                    .iter()
+                    .map(|report| JsonGroupedApi {
+                        api: self.tcx.def_path_str(report.api),
+                        monos: report
+                            .monos
+                            .iter()
+                            .map(|mono| self.json_api(report.api, Some(mono.args), &mono.contracts))
+                            .collect(),
+                    })
+                    .collect(),
+            })
+        } else {
+            serde_json::to_string_pretty(&JsonReport {
+                apis: self
+                    .report
+                    .iter()
+                    .filter_map(|report| {
+                        report
+                            .monos
+                            .first()
+                            .map(|mono| self.json_api(report.api, None, &mono.contracts))
+                    })
+                    .collect(),
+            })
+        }
+        .expect("failed to serialize API contracts report");
         std::fs::write(path, &json)
             .unwrap_or_else(|err| panic!("failed to write {}: {err}", path.display()));
         rap_info!("API contracts report dumped to {}", path.display());
     }
+}
+
+#[derive(Serialize)]
+struct JsonGroupedReport {
+    apis: Vec<JsonGroupedApi>,
+}
+
+#[derive(Serialize)]
+struct JsonGroupedApi {
+    api: String,
+    monos: Vec<JsonApi>,
 }
 
 #[derive(Serialize)]

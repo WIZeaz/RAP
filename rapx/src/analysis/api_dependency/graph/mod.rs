@@ -90,6 +90,21 @@ impl<'tcx> ApiDependencyGraph<'tcx> {
         self.graph[index]
     }
 
+    /// All resolved instances of one original API, in deterministic display
+    /// order. Non-generic APIs have their identity instance here as well.
+    pub fn mono_args_for(&self, fn_did: DefId) -> Vec<ty::GenericArgsRef<'tcx>> {
+        let mut args: Vec<_> = self
+            .api_nodes
+            .iter()
+            .filter_map(|index| match self.graph[*index] {
+                DepNode::Api(did, args) if did == fn_did => Some(args),
+                _ => None,
+            })
+            .collect();
+        args.sort_by_key(|args| self.tcx.def_path_str_with_args(fn_did, *args));
+        args
+    }
+
     fn tcx(&self) -> TyCtxt<'tcx> {
         self.tcx
     }
@@ -112,6 +127,7 @@ impl<'tcx> ApiDependencyGraph<'tcx> {
                 visitor.non_generic_apis(),
                 visitor.generic_apis(),
                 config.max_generic_search_iteration,
+                config.prune_generic,
             );
         } else {
             self.update_transform_edges();

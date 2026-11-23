@@ -1,6 +1,6 @@
 nodes:
 - type: api
-  path: dummy::<>
+  path: dummy
   generic_args: []
 - type: ty
   path: A::<>

@@ -14,12 +14,12 @@ use rustc_hash::FxHashSet;
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::DefId;
 use rustc_middle::mir::Place;
-use rustc_middle::ty::TyCtxt;
+use rustc_middle::ty::{self, TyCtxt};
 use serde::Serialize;
 
 use crate::analysis::Analysis;
 use crate::analysis::api_contracts::contract::{AddrKind, CNumExpr};
-use crate::analysis::api_dependency::is_def_id_public;
+use crate::analysis::api_dependency::{self, ApiDependencyGraph, is_def_id_public};
 use crate::verify::contract::types::NumericBinOp;
 
 use query::MutationQuery;
@@ -29,23 +29,36 @@ pub struct MutationAnalyzer<'tcx> {
     tcx: TyCtxt<'tcx>,
     glob: Option<Pattern>,
     dump: Option<PathBuf>,
+    mono: bool,
     query: MutationQuery<'tcx>,
-    report: Vec<(DefId, Rc<MutationSummary<'tcx>>)>,
+    report: Vec<ApiReport<'tcx>>,
+}
+
+struct ApiReport<'tcx> {
+    api: DefId,
+    monos: Vec<MonoReport<'tcx>>,
+}
+
+struct MonoReport<'tcx> {
+    args: ty::GenericArgsRef<'tcx>,
+    summary: Rc<MutationSummary<'tcx>>,
 }
 
 impl<'tcx> Analysis for MutationAnalyzer<'tcx> {
     fn run(&mut self) {
-        for api in self.public_apis() {
-            let args = rustc_middle::ty::GenericArgs::identity_for_item(self.tcx, api);
-            let summary = self.query.query_mutations(api, args);
-            // Skip only APIs carrying no information at all. Values include
-            // ret facts, so every API with a non-unit return is reported;
-            // flags alone are also worth reporting ("analysis incomplete").
-            if summary.values.is_empty() && summary.flags == Incompleteness::default() {
-                continue;
-            }
-            self.report.push((api, summary));
-        }
+        let graph = self.mono.then(|| {
+            let config = api_dependency::Config {
+                visit_config: api_dependency::VisitConfig {
+                    include_unsafe: true,
+                    ..api_dependency::VisitConfig::default()
+                },
+                ..api_dependency::Config::default()
+            };
+            let mut graph = ApiDependencyGraph::new(self.tcx);
+            graph.build(&config);
+            graph
+        });
+        self.analyze(graph.as_ref());
         if self.dump.is_none() {
             self.emit_text();
         }
@@ -54,6 +67,32 @@ impl<'tcx> Analysis for MutationAnalyzer<'tcx> {
 }
 
 impl<'tcx> MutationAnalyzer<'tcx> {
+    fn analyze(&mut self, graph: Option<&ApiDependencyGraph<'tcx>>) {
+        for api in self.public_apis() {
+            let instances = match graph {
+                Some(graph) => graph.mono_args_for(api),
+                None => vec![ty::GenericArgs::identity_for_item(self.tcx, api)],
+            };
+            let unresolved = instances.is_empty();
+            let monos: Vec<_> = instances
+                .into_iter()
+                .filter_map(|args| {
+                    let summary = self.query.query_mutations(api, args);
+                    // Values include ret facts, so every API with a non-unit
+                    // return is reported; flags alone are also worth reporting.
+                    if summary.values.is_empty() && summary.flags == Incompleteness::default() {
+                        None
+                    } else {
+                        Some(MonoReport { args, summary })
+                    }
+                })
+                .collect();
+            if !monos.is_empty() || unresolved {
+                self.report.push(ApiReport { api, monos });
+            }
+        }
+    }
+
     pub fn new(tcx: TyCtxt<'tcx>, glob: Option<String>, dump: Option<PathBuf>) -> Self {
         let glob = glob.map(|pattern| {
             Pattern::new(pattern.as_str())
@@ -63,9 +102,15 @@ impl<'tcx> MutationAnalyzer<'tcx> {
             tcx,
             glob,
             dump,
+            mono: false,
             query: MutationQuery::new(tcx),
             report: Vec::new(),
         }
+    }
+
+    pub fn with_mono(mut self, mono: bool) -> Self {
+        self.mono = mono;
+        self
     }
 
     fn public_apis(&self) -> Vec<DefId> {
@@ -331,153 +376,205 @@ impl<'tcx> MutationAnalyzer<'tcx> {
         }
     }
 
+    fn push_text(
+        &self,
+        out: &mut String,
+        api: DefId,
+        summary: &MutationSummary<'tcx>,
+        indent: &str,
+    ) {
+        let flags = summary.flags;
+        if flags != Incompleteness::default() {
+            out.push_str(&format!("{indent}incomplete: {flags:?}\n"));
+        }
+        let mut writes: Vec<String> = absorbed_facts(
+            summary
+                .values
+                .iter()
+                .filter(|(p, _)| p.local.as_usize() >= 1),
+        )
+        .into_iter()
+        .map(|(p, v)| self.mutation_line(api, p, v))
+        .collect();
+        writes.sort();
+        writes.dedup();
+        for w in writes {
+            out.push_str(&format!("{indent}{w}\n"));
+        }
+
+        let mut rets = absorbed_facts(summary.ret_values());
+        rets.sort_by_key(|(p, _)| self.render_place(api, p));
+        let implied: FxHashSet<Place<'tcx>> = rets
+            .iter()
+            .flat_map(|(_, v)| v.candidates())
+            .filter_map(|e| match e {
+                CNumExpr::AddrOf { place, .. } => Some(place),
+                _ => None,
+            })
+            .collect();
+        for (p, v) in &rets {
+            out.push_str(&format!(
+                "{indent}returns: {} = {}{}\n",
+                self.render_place(api, p),
+                self.render_value(api, v),
+                self.ret_value_suffix(api, p, v)
+            ));
+        }
+        // Pointee lines only for ret-derives not implied by an AddrOf
+        // candidate in a ret value fact.
+        let mut pointees: Vec<Place<'tcx>> = summary
+            .ret_derives
+            .iter()
+            .filter(|p| !implied.contains(p))
+            .copied()
+            .collect();
+        pointees.sort_by_key(|p| self.render_place(api, p));
+        for p in pointees {
+            out.push_str(&format!("{indent}{}\n", self.pointee_line(api, &p)));
+        }
+    }
+
     fn emit_text(&self) {
         let mut out = String::from("Mutation Report:\n");
-        for (api, summary) in &self.report {
-            out.push_str(&format!("API: {}:\n", self.tcx.def_path_str(*api)));
-            let flags = summary.flags;
-            if flags != Incompleteness::default() {
-                out.push_str(&format!("  incomplete: {flags:?}\n"));
-            }
-            let mut writes: Vec<String> = absorbed_facts(
-                summary
-                    .values
-                    .iter()
-                    .filter(|(p, _)| p.local.as_usize() >= 1),
-            )
-            .into_iter()
-            .map(|(p, v)| self.mutation_line(*api, p, v))
-            .collect();
-            writes.sort();
-            writes.dedup();
-            for w in writes {
-                out.push_str(&format!("  {w}\n"));
-            }
-
-            let mut rets = absorbed_facts(summary.ret_values());
-            rets.sort_by_key(|(p, _)| self.render_place(*api, p));
-            let implied: FxHashSet<Place<'tcx>> = rets
-                .iter()
-                .flat_map(|(_, v)| v.candidates())
-                .filter_map(|e| match e {
-                    CNumExpr::AddrOf { place, .. } => Some(place),
-                    _ => None,
-                })
-                .collect();
-            for (p, v) in &rets {
-                out.push_str(&format!(
-                    "  returns: {} = {}{}\n",
-                    self.render_place(*api, p),
-                    self.render_value(*api, v),
-                    self.ret_value_suffix(*api, p, v)
-                ));
-            }
-            // Pointee lines only for ret-derives not implied by an AddrOf
-            // candidate in a ret value fact.
-            let mut pointees: Vec<Place<'tcx>> = summary
-                .ret_derives
-                .iter()
-                .filter(|p| !implied.contains(p))
-                .copied()
-                .collect();
-            pointees.sort_by_key(|p| self.render_place(*api, p));
-            for p in pointees {
-                out.push_str(&format!("  {}\n", self.pointee_line(*api, &p)));
+        for report in &self.report {
+            out.push_str(&format!("API: {}:\n", self.tcx.def_path_str(report.api)));
+            if self.mono {
+                for mono in &report.monos {
+                    out.push_str(&format!(
+                        "  Mono: {}:\n",
+                        self.tcx.def_path_str_with_args(report.api, mono.args)
+                    ));
+                    self.push_text(&mut out, report.api, &mono.summary, "    ");
+                }
+            } else if let Some(mono) = report.monos.first() {
+                self.push_text(&mut out, report.api, &mono.summary, "  ");
             }
         }
         rap_info!("{out}");
     }
 
-    fn emit_json(&self) {
-        let Some(path) = &self.dump else { return };
-        let report = JsonReport {
-            apis: self
-                .report
-                .iter()
-                .map(|(api, summary)| JsonApi {
-                    api: self.tcx.def_path_str(*api),
-                    flags: summary.flags,
-                    mutations: {
-                        let mut v: Vec<JsonMutation> = absorbed_facts(
-                            summary
-                                .values
-                                .iter()
-                                .filter(|(p, _)| p.local.as_usize() >= 1),
-                        )
+    fn json_api(
+        &self,
+        api: DefId,
+        args: Option<ty::GenericArgsRef<'tcx>>,
+        summary: &MutationSummary<'tcx>,
+    ) -> JsonApi {
+        JsonApi {
+            api: args.map_or_else(
+                || self.tcx.def_path_str(api),
+                |args| self.tcx.def_path_str_with_args(api, args),
+            ),
+            flags: summary.flags,
+            mutations: {
+                let mut v: Vec<JsonMutation> = absorbed_facts(
+                    summary
+                        .values
+                        .iter()
+                        .filter(|(p, _)| p.local.as_usize() >= 1),
+                )
+                .into_iter()
+                .map(|(p, vs)| JsonMutation {
+                    place: self.render_place(api, p),
+                    fields: self.json_fields(api, p),
+                    value: self.render_value(api, vs),
+                })
+                .collect();
+                v.sort_by(|a, b| {
+                    (a.place.as_str(), a.value.as_str()).cmp(&(b.place.as_str(), b.value.as_str()))
+                });
+                v
+            },
+            returns: {
+                let rets = absorbed_facts(summary.ret_values());
+                let implied: FxHashSet<Place<'tcx>> = rets
+                    .iter()
+                    .flat_map(|(_, vs)| vs.candidates())
+                    .filter_map(|e| match e {
+                        CNumExpr::AddrOf { place, .. } => Some(place),
+                        _ => None,
+                    })
+                    .collect();
+                let mut v: Vec<JsonReturn> = Vec::new();
+                for (p, vs) in &rets {
+                    let mut pointees: Vec<JsonPointee> = vs
+                        .candidates()
                         .into_iter()
-                        .map(|(p, vs)| JsonMutation {
-                            place: self.render_place(*api, p),
-                            fields: self.json_fields(*api, p),
-                            value: self.render_value(*api, vs),
+                        .filter_map(|e| match e {
+                            CNumExpr::AddrOf { place, .. } => Some(JsonPointee {
+                                place: self.render_place(api, &place),
+                                fields: self.json_fields(api, &place),
+                            }),
+                            _ => None,
                         })
                         .collect();
-                        v.sort_by(|a, b| {
-                            (a.place.as_str(), a.value.as_str())
-                                .cmp(&(b.place.as_str(), b.value.as_str()))
-                        });
-                        v
-                    },
-                    returns: {
-                        let rets = absorbed_facts(summary.ret_values());
-                        let implied: FxHashSet<Place<'tcx>> = rets
+                    pointees.sort_by(|a, b| a.place.cmp(&b.place));
+                    pointees.dedup_by(|a, b| a.place == b.place);
+                    v.push(JsonReturn {
+                        kind: "value",
+                        place: self.render_place(api, p),
+                        fields: self.json_fields(api, p),
+                        value: Some(self.render_value(api, vs)),
+                        pointees: (!pointees.is_empty()).then_some(pointees),
+                        points_to: None,
+                    });
+                }
+                v.sort_by(|a, b| a.place.cmp(&b.place));
+                // Pointee entries for ret-derives not implied by any
+                // value fact's AddrOf candidate.
+                let mut pointees: Vec<Place<'tcx>> = summary
+                    .ret_derives
+                    .iter()
+                    .filter(|p| !implied.contains(p))
+                    .copied()
+                    .collect();
+                pointees.sort_by_key(|p| self.render_place(api, p));
+                for p in pointees {
+                    v.push(JsonReturn {
+                        kind: "pointee",
+                        place: "ret".to_string(),
+                        fields: self.json_fields(api, &p),
+                        value: None,
+                        pointees: None,
+                        points_to: Some(self.render_place(api, &p)),
+                    });
+                }
+                v
+            },
+        }
+    }
+
+    fn emit_json(&self) {
+        let Some(path) = &self.dump else { return };
+        let json = if self.mono {
+            serde_json::to_string_pretty(&JsonGroupedReport {
+                apis: self
+                    .report
+                    .iter()
+                    .map(|report| JsonGroupedApi {
+                        api: self.tcx.def_path_str(report.api),
+                        monos: report
+                            .monos
                             .iter()
-                            .flat_map(|(_, vs)| vs.candidates())
-                            .filter_map(|e| match e {
-                                CNumExpr::AddrOf { place, .. } => Some(place),
-                                _ => None,
-                            })
-                            .collect();
-                        let mut v: Vec<JsonReturn> = Vec::new();
-                        for (p, vs) in &rets {
-                            let mut pointees: Vec<JsonPointee> = vs
-                                .candidates()
-                                .into_iter()
-                                .filter_map(|e| match e {
-                                    CNumExpr::AddrOf { place, .. } => Some(JsonPointee {
-                                        place: self.render_place(*api, &place),
-                                        fields: self.json_fields(*api, &place),
-                                    }),
-                                    _ => None,
-                                })
-                                .collect();
-                            pointees.sort_by(|a, b| a.place.cmp(&b.place));
-                            pointees.dedup_by(|a, b| a.place == b.place);
-                            v.push(JsonReturn {
-                                kind: "value",
-                                place: self.render_place(*api, p),
-                                fields: self.json_fields(*api, p),
-                                value: Some(self.render_value(*api, vs)),
-                                pointees: (!pointees.is_empty()).then_some(pointees),
-                                points_to: None,
-                            });
-                        }
-                        v.sort_by(|a, b| a.place.cmp(&b.place));
-                        // Pointee entries for ret-derives not implied by any
-                        // value fact's AddrOf candidate.
-                        let mut pointees: Vec<Place<'tcx>> = summary
-                            .ret_derives
-                            .iter()
-                            .filter(|p| !implied.contains(p))
-                            .copied()
-                            .collect();
-                        pointees.sort_by_key(|p| self.render_place(*api, p));
-                        for p in pointees {
-                            v.push(JsonReturn {
-                                kind: "pointee",
-                                place: "ret".to_string(),
-                                fields: self.json_fields(*api, &p),
-                                value: None,
-                                pointees: None,
-                                points_to: Some(self.render_place(*api, &p)),
-                            });
-                        }
-                        v
-                    },
-                })
-                .collect(),
-        };
-        let json =
-            serde_json::to_string_pretty(&report).expect("failed to serialize mutation report");
+                            .map(|mono| self.json_api(report.api, Some(mono.args), &mono.summary))
+                            .collect(),
+                    })
+                    .collect(),
+            })
+        } else {
+            serde_json::to_string_pretty(&JsonReport {
+                apis: self
+                    .report
+                    .iter()
+                    .filter_map(|report| {
+                        report
+                            .monos
+                            .first()
+                            .map(|mono| self.json_api(report.api, None, &mono.summary))
+                    })
+                    .collect(),
+            })
+        }
+        .expect("failed to serialize mutation report");
         std::fs::write(path, &json)
             .unwrap_or_else(|err| panic!("failed to write {}: {err}", path.display()));
         rap_info!("Mutation report dumped to {}", path.display());
@@ -506,6 +603,17 @@ fn absorbed_facts<'a, 'tcx>(
             })
         })
         .collect()
+}
+
+#[derive(Serialize)]
+struct JsonGroupedReport {
+    apis: Vec<JsonGroupedApi>,
+}
+
+#[derive(Serialize)]
+struct JsonGroupedApi {
+    api: String,
+    monos: Vec<JsonApi>,
 }
 
 #[derive(Serialize)]

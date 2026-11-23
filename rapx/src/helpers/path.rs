@@ -192,6 +192,23 @@ impl<'tcx> PathResolver<'tcx> {
     }
 
     pub fn path_str_with_args(&self, def_id: DefId, args: ty::GenericArgsRef<'tcx>) -> String {
+        self.path_str_with_args_impl(def_id, args, true)
+    }
+
+    pub fn path_str_without_own_args(
+        &self,
+        def_id: DefId,
+        args: ty::GenericArgsRef<'tcx>,
+    ) -> String {
+        self.path_str_with_args_impl(def_id, args, false)
+    }
+
+    fn path_str_with_args_impl(
+        &self,
+        def_id: DefId,
+        args: ty::GenericArgsRef<'tcx>,
+        include_own_args: bool,
+    ) -> String {
         // `{assoc_path}::{item_name}`
         if let Some((assoc_id, kind)) = self.tcx.assoc_parent(def_id) {
             rap_trace!("assoc item: {:?} => {:?}", assoc_id, kind);
@@ -242,7 +259,11 @@ impl<'tcx> PathResolver<'tcx> {
                 }
             };
 
-            let args_str = self.non_syn_generic_args_str(def_id, own_args);
+            let args_str = if include_own_args {
+                self.non_syn_generic_args_str(def_id, own_args)
+            } else {
+                String::new()
+            };
 
             join_path_with_double_colon(&[
                 &parent_path_str,
@@ -252,7 +273,11 @@ impl<'tcx> PathResolver<'tcx> {
         } else {
             // non assoc item
             let path_str = self.non_assoc_path_str(def_id);
-            let args_str = self.non_syn_generic_args_str(def_id, args);
+            let args_str = if include_own_args {
+                self.non_syn_generic_args_str(def_id, args)
+            } else {
+                String::new()
+            };
             join_path_with_double_colon(&[path_str.as_str(), args_str.as_str()])
         }
     }

@@ -428,6 +428,26 @@ fn adg_bug_regression() {
 }
 
 #[test]
+fn adg_module_reexport_cycle() {
+    let path = project_path("analyze/adg_module_cycle").join("api_graph.yml");
+    let _ = std::fs::remove_file(&path);
+    let _ = run_with_args("analyze/adg_module_cycle", CMD_ANALYZE_ADG);
+    let graph = std::fs::read_to_string(path)
+        .expect("ADG analysis should finish despite a cyclic module re-export");
+    assert_contain(&graph, "path: outer::target");
+}
+
+#[test]
+fn adg_projection_unification_does_not_escape_infer_vars() {
+    let path = project_path("analyze/adg_projection_unify").join("api_graph.yml");
+    let _ = std::fs::remove_file(&path);
+    let _ = run_with_args("analyze/adg_projection_unify", CMD_ANALYZE_ADG);
+    let graph = std::fs::read_to_string(path)
+        .expect("ADG analysis should handle associated types in candidate types");
+    assert_contain(&graph, "as Convert>::convert");
+}
+
+#[test]
 fn adg_simple_graph() {
     let _ = run_with_args("analyze/adg_simple_graph", CMD_ANALYZE_ADG);
     let graph_str =
@@ -448,6 +468,23 @@ fn adg_simple_graph() {
     assert_contain(&graph_str, "to: 2");
     assert_contain(&graph_str, "from: 3");
     assert_contain(&graph_str, "to: 4");
+}
+
+#[test]
+fn adg_json_dump_supports_generic_apis() {
+    let path = project_path("analyze/mono").join("api_graph.json");
+    let _ = std::fs::remove_file(&path);
+    let _ = run_with_args("analyze/mono", CMD_ANALYZE_ADG_JSON);
+    let json = std::fs::read_to_string(path).expect("read generic ADG JSON");
+    let graph: serde_json::Value = serde_json::from_str(&json).expect("parse generic ADG JSON");
+    let node = graph["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|node| node["path"] == "write_generic")
+        .expect("monomorphic API node");
+    assert_eq!(node["generic_args"], serde_json::json!(["u8"]));
+    assert!(!json.contains("write_generic::<T>"));
 }
 
 #[test]
@@ -522,6 +559,67 @@ fn contract_glob_filter() {
     assert_contain(&output, "make_slice_via_helper");
     // The non-matching API must be filtered out entirely.
     assert_not_contain(&output, "API: make_slice:");
+}
+
+#[test]
+fn contract_mono_groups_instances_under_generic_api() {
+    let output = run_with_args("analyze/mono", CMD_ANALYZE_CONTRACT_MONO);
+    let block = contract_block(&output, "read_generic");
+    assert_contain(block, "Mono: read_generic::<u8>:");
+    assert_contain(block, "contract:");
+    assert_not_contain(block, "Mono: read_generic::<T>:");
+}
+
+#[test]
+fn contract_mono_dump_nests_results_under_generic_api() {
+    let path = project_path("analyze/mono").join("api_contracts.json");
+    let _ = std::fs::remove_file(&path);
+    let _ = run_with_args("analyze/mono", CMD_ANALYZE_CONTRACT_MONO_DUMP);
+    let json = std::fs::read_to_string(path).expect("read mono contract JSON");
+    let report: serde_json::Value = serde_json::from_str(&json).expect("parse mono contract JSON");
+    let api = report["apis"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["api"] == "read_generic")
+        .expect("generic API entry");
+    let monos = api["monos"].as_array().expect("mono API array");
+    let mono = monos
+        .iter()
+        .find(|entry| entry["api"] == "read_generic::<u8>")
+        .expect("u8 mono API entry");
+    assert!(!mono["contracts"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn contract_mono_uses_pruned_graph() {
+    let path = project_path("analyze/mono_pruned").join("api_contracts.json");
+    let _ = std::fs::remove_file(&path);
+    let _ = run_with_args("analyze/mono_pruned", CMD_ANALYZE_CONTRACT_MONO_DUMP);
+    let json = std::fs::read_to_string(path).expect("read pruned mono contract JSON");
+    let report: serde_json::Value = serde_json::from_str(&json).expect("parse mono contract JSON");
+    let api = report["apis"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["api"] == "read_generic")
+        .expect("generic API entry");
+    let monos = api["monos"].as_array().expect("mono API array");
+    assert!(
+        !monos.is_empty() && monos.len() < 204,
+        "contract --mono should discard instances from the unpruned graph"
+    );
+}
+
+#[test]
+fn mono_analysis_does_not_write_adg_stats() {
+    let path = project_path("analyze/mono").join("adg_stats.json");
+    let _ = std::fs::remove_file(&path);
+    let _ = run_with_args("analyze/mono", CMD_ANALYZE_CONTRACT_MONO);
+    assert!(
+        !path.exists(),
+        "mono contract analysis must not overwrite adg_stats.json"
+    );
 }
 
 #[test]
@@ -1055,6 +1153,56 @@ fn mutation_index_write_array_truncates() {
     let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION);
     let block = mutation_block(&output, "S::index_write_array");
     assert_contain(block, "mutates: self.buf");
+}
+
+#[test]
+fn mutation_mono_groups_instances_under_generic_api() {
+    let output = run_with_args("analyze/mono", CMD_ANALYZE_MUTATION_MONO);
+    let block = mutation_block(&output, "write_generic");
+    assert_contain(block, "Mono: write_generic::<u8>:");
+    assert_contain(block, "mutates: *slot = value");
+    assert_not_contain(block, "Mono: write_generic::<T>:");
+}
+
+#[test]
+fn mutation_mono_dump_nests_results_under_generic_api() {
+    let path = project_path("analyze/mono").join("api_mutations.json");
+    let _ = std::fs::remove_file(&path);
+    let _ = run_with_args("analyze/mono", CMD_ANALYZE_MUTATION_MONO_DUMP);
+    let json = std::fs::read_to_string(path).expect("read mono mutation JSON");
+    let report: serde_json::Value = serde_json::from_str(&json).expect("parse mono mutation JSON");
+    let api = report["apis"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["api"] == "write_generic")
+        .expect("generic API entry");
+    let monos = api["monos"].as_array().expect("mono API array");
+    let mono = monos
+        .iter()
+        .find(|entry| entry["api"] == "write_generic::<u8>")
+        .expect("u8 mono API entry");
+    assert!(!mono["mutations"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn mutation_mono_uses_pruned_graph() {
+    let path = project_path("analyze/mono_pruned").join("api_mutations.json");
+    let _ = std::fs::remove_file(&path);
+    let _ = run_with_args("analyze/mono_pruned", CMD_ANALYZE_MUTATION_MONO_DUMP);
+    let json = std::fs::read_to_string(path).expect("read pruned mono mutation JSON");
+    let report: serde_json::Value = serde_json::from_str(&json).expect("parse mono mutation JSON");
+    let api = report["apis"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["api"] == "write_generic")
+        .expect("generic API entry");
+    let monos = api["monos"].as_array().expect("mono API array");
+    assert!(
+        !monos.is_empty() && monos.len() < 408,
+        "mutation --mono should discard instances from the unpruned graph"
+    );
 }
 
 #[test]

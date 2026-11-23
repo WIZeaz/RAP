@@ -229,6 +229,23 @@ fn unify_ty<'tcx>(
     param_env: ty::ParamEnv<'tcx>,
 ) -> Option<Mono<'tcx>> {
     // rap_info!("check {} = {}", lhs, rhs);
+    // Normalizing a concrete projection during `eq` can create fresh inference
+    // variables. Those variables must not escape the rollback-based probe.
+    #[cfg(rapx_ge_99)]
+    let Ok(rhs) = infcx.tcx.try_normalize_erasing_regions(
+        TypingEnv::fully_monomorphized(),
+        rustc_type_ir::Unnormalized::dummy(rhs),
+    ) else {
+        return None;
+    };
+    #[cfg(not(rapx_ge_99))]
+    let Ok(rhs) = infcx
+        .tcx
+        .try_normalize_erasing_regions(TypingEnv::fully_monomorphized(), rhs)
+    else {
+        return None;
+    };
+
     infcx.probe(|_| {
         match infcx
             .at(cause, param_env)

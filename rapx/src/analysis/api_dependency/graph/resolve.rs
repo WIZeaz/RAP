@@ -208,6 +208,7 @@ impl<'tcx> ApiDependencyGraph<'tcx> {
         non_generic_apis: &[DefId],
         generic_apis: &[DefId],
         max_iteration: usize,
+        prune: bool,
     ) {
         rap_info!("start resolving generic APIs");
 
@@ -224,10 +225,11 @@ impl<'tcx> ApiDependencyGraph<'tcx> {
             self.dump_to_file(Path::new("api_graph_unpruned.dot"));
         }
 
-        let reserved = self.prune_by_similarity(generic_map);
-
-        let count = self.reserve_nodes(&reserved);
-        rap_info!("remove {} nodes by pruning", count);
+        if prune {
+            let reserved = self.prune_by_similarity(generic_map);
+            let count = self.reserve_nodes(&reserved);
+            rap_info!("remove {} nodes by pruning", count);
+        }
     }
 
     pub fn search_reachable_apis(

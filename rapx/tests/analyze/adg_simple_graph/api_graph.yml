@@ -1,16 +1,16 @@
 nodes:
 - type: api
-  path: foo::<>
+  path: foo
   generic_args: []
 - type: ty
   path: Item::<>
 - type: api
-  path: bar::<>
+  path: bar
   generic_args: []
 - type: ty
   path: std::vec::Vec::<i32, std::alloc::Global::<>>
 - type: api
-  path: vec_arg::<>
+  path: vec_arg
   generic_args: []
 edges:
 - from: 0

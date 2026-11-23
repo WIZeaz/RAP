@@ -4,12 +4,11 @@ use crate::analysis::api_dependency::ApiDependencyGraph;
 use crate::helpers::path::{PathResolver, get_path_resolver};
 use crate::utils::fs::rap_create_file;
 use anyhow::Result;
-use itertools::Itertools;
 use petgraph::Graph;
 use petgraph::dot;
 use petgraph::graph::NodeIndex;
-use rustc_middle::ty::{self, Ty, TyCtxt, TyKind};
 use rustc_middle::ty::{GenericArgsRef, List};
+use rustc_middle::ty::{Ty, TyCtxt, TyKind};
 use serde::{Serialize, ser::SerializeMap};
 use serde_yaml;
 use std::io::Write;
@@ -68,11 +67,11 @@ impl<'tcx> DepNode<'tcx> {
     fn to_node_info(&self, resolver: &PathResolver<'tcx>) -> NodeInfo {
         match self {
             DepNode::Api(def_id, args) => NodeInfo::Api {
-                path: resolver.path_str_with_args(*def_id, ty::GenericArgs::empty()),
+                path: resolver.path_str_without_own_args(*def_id, args),
                 generic_args: args
                     .iter()
                     .map(|arg| resolver.generic_arg_str(arg))
-                    .collect_vec(),
+                    .collect(),
             },
             DepNode::Ty(ty_wrapper) => NodeInfo::Ty {
                 path: resolver.ty_str(ty_wrapper.ty()),
