@@ -867,6 +867,59 @@ fn contract_nested_generic_env() {
 }
 
 #[test]
+fn contract_sanitize_reference_cast() {
+    let output = run_with_args("analyze/contract_simple", CMD_ANALYZE_CONTRACT);
+    for api in ["ref_cast_slice", "ref_mut_cast_slice"] {
+        let block = contract_block(&output, api);
+        // The const-only `ValidNum(size_of(u8) * 1 <= MAX)` is discharged at
+        // extraction (same as `slice_const_len`), so the block keeps only the
+        // flag that drop leaves behind; every reference-guaranteed contract
+        // must be gone.
+        assert_contain(block, "unresolved_local: true");
+        assert_not_contain(block, "NonNull(r)");
+        assert_not_contain(block, "Align(r, u8)");
+        assert_not_contain(block, "Init(r, u8, 1)");
+    }
+}
+
+#[test]
+fn contract_sanitize_reference_raw_and_field() {
+    let output = run_with_args("analyze/contract_simple", CMD_ANALYZE_CONTRACT);
+    for api in ["ref_raw_slice", "ref_field_slice"] {
+        let block = contract_block(&output, api);
+        assert_contain(block, "unresolved_local: true");
+        assert_not_contain(block, "NonNull(");
+        assert_not_contain(block, "Align(");
+        assert_not_contain(block, "Init(");
+    }
+}
+
+#[test]
+fn contract_sanitize_reference_keeps_unproved() {
+    let output = run_with_args("analyze/contract_simple", CMD_ANALYZE_CONTRACT);
+
+    let block = contract_block(&output, "ref_cast_len_two");
+    assert_not_contain(block, "NonNull(r)");
+    assert_not_contain(block, "Align(r, u8)");
+    assert_contain(block, "Init(r, u8, 2)");
+
+    let block = contract_block(&output, "ref_align_mismatch");
+    assert_not_contain(block, "NonNull(r)");
+    assert_contain(block, "Align(r, AlignedZst)");
+
+    let block = contract_block(&output, "packed_field_addr");
+    assert_contain(block, "NonNull(");
+    assert_contain(block, "Align(");
+}
+
+#[test]
+fn contract_sanitize_nested_generic() {
+    let output = run_with_args("analyze/contract_simple", CMD_ANALYZE_CONTRACT);
+    assert_contain(&output, "API: ref_cast_slice:");
+    assert_not_contain(&output, "API: ref_nested_generic:");
+}
+
+#[test]
 fn contract_nested_mutation_env() {
     // Mutation analysis itself recurses: inner3 -> inner4 -> leaf2, with
     // `<I as Iterator>::Item` in the nested callee args. Deriving the nested
@@ -953,7 +1006,7 @@ fn contract_ret_transfer_keeps_caller_locals() {
 fn contract_ret_transfer_addr_of() {
     let output = run_with_args("analyze/contract_simple", CMD_ANALYZE_CONTRACT);
     let block = contract_block(&output, "use_node_val_ref");
-    assert_contain(block, "NonNull(&mut *(n).val)");
+    assert_contain(block, "NonNull(&raw mut *(n).val)");
 }
 
 #[test]

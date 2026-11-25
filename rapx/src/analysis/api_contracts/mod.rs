@@ -4,6 +4,7 @@
 pub mod contract;
 pub mod dataflow;
 pub mod query;
+pub mod sanitize;
 
 use std::path::PathBuf;
 use std::rc::Rc;

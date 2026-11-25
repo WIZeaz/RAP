@@ -15,6 +15,7 @@ use super::contract::{
     kind_dependencies,
 };
 use super::query::ContractQuery;
+use super::sanitize::{self, SanitizeCx, SanitizeFact};
 use crate::analysis::mutation::summary::{MutationSummary, ValueSet, canonical_depend};
 
 /// Cap on projection-chain length after substitution: bounds the contract
@@ -952,6 +953,31 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
             self.kill_overwritten(state, dst, &sources);
             return;
         }
+        // Transfer-time sanitize: drop contracts the just-established source
+        // fact already guarantees, BEFORE the remaining contracts go through
+        // substitution/kill (which would degrade them instead).
+        let cx = self.sanitize_cx();
+        let fact = match rvalue {
+            // `p = r as *const T` with `r: &T`/`&mut T` (R1).
+            Rvalue::Cast(_, Operand::Copy(p) | Operand::Move(p), cast_ty)
+                if cast_ty.is_raw_ptr() && p.ty(&self.body.local_decls, self.tcx).ty.is_ref() =>
+            {
+                Some(SanitizeFact::Reference {
+                    destination: dst.local,
+                    source: *p,
+                })
+            }
+            // `p = &raw const (*r)` — raw address-of a reference's referent (R2).
+            Rvalue::RawPtr(_, p) => sanitize::reference_deref_source(&cx, p)
+                .map(|source| SanitizeFact::Reference {
+                    destination: dst.local,
+                    source,
+                }),
+            _ => None,
+        };
+        if let Some(fact) = fact {
+            sanitize::sanitize_destination(&cx, &mut state.set, &fact);
+        }
         let replacement: Option<Replacement<'tcx>> = match rvalue {
             Rvalue::Use(op, ..) => match operand_to_cexpr(op) {
                 Some(CNumExpr::Place(p)) => Some(Replacement::Place(p)),
@@ -1067,6 +1093,15 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
             self.typing_env,
             EarlyBinder::bind(self.tcx, t),
         )
+    }
+
+    fn sanitize_cx(&self) -> SanitizeCx<'tcx> {
+        SanitizeCx {
+            tcx: self.tcx,
+            body: self.body,
+            generic_args: self.generic_args,
+            typing_env: self.typing_env,
+        }
     }
 
     fn inst_place(&self, args: GenericArgsRef<'tcx>, p: &Place<'tcx>) -> Place<'tcx> {
@@ -1418,16 +1453,24 @@ pub(crate) fn run_body_dataflow<'tcx>(
         body,
         query,
     };
+    let sanitize_cx = analysis.sanitize_cx();
     let mut cursor = analysis
         .iterate_to_fixpoint(tcx, body, None)
         .into_results_cursor(body);
     cursor.seek_to_block_start(BasicBlock::ZERO);
     let domain = cursor.get().clone();
 
+    // Final type-invariant sanitize: retry the rules on the surviving
+    // expression structure, BEFORE out-of-signature internalization and the
+    // signature-place survival check (a satisfied contract must not be
+    // degraded to `InternalLocal` or set incompleteness flags).
+    let mut set = domain.set;
+    sanitize::sanitize_final(&sanitize_cx, &mut set);
+
     let arg_count = body.arg_count;
     let mut flags = domain.flags;
     let mut contracts: Vec<ApiContract<'tcx>> = Vec::new();
-    for c in domain.set {
+    for c in set {
         let mut internalized = false;
         let kind = c
             .kind

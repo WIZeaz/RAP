@@ -129,13 +129,13 @@ pub struct Node {
     pub ptr: *mut u8,
 }
 
-pub fn node_val_ref(n: &mut Node) -> &mut u8 {
+pub fn node_val_ref(n: &mut Node) -> *mut u8 {
     &mut n.val
 }
 
 pub unsafe fn use_node_val_ref(n: &mut Node) {
-    let r = node_val_ref(n);
-    unsafe { core::ptr::write(r, 0) };
+    let p = node_val_ref(n);
+    unsafe { core::ptr::write(p, 0) };
 }
 
 pub fn node_ptr(n: &mut Node) -> *mut u8 {
@@ -323,4 +323,55 @@ pub unsafe fn use_matrix_actual<'a>(
     j: usize,
 ) -> &'a [u8] {
     unsafe { opaque_len_callee(p, data[i][j]) }
+}
+
+pub unsafe fn ref_cast_slice<'a>(r: &'a u8) -> &'a [u8] {
+    unsafe { core::slice::from_raw_parts(r as *const u8, 1) }
+}
+
+pub unsafe fn ref_mut_cast_slice<'a>(r: &'a mut u8) -> &'a [u8] {
+    unsafe { core::slice::from_raw_parts(r as *mut u8 as *const u8, 1) }
+}
+
+pub unsafe fn ref_raw_slice<'a>(r: &'a u8) -> &'a [u8] {
+    let p = &raw const *r;
+    unsafe { core::slice::from_raw_parts(p, 1) }
+}
+
+pub struct HoldsRef<'a> {
+    pub f: &'a u8,
+}
+
+pub unsafe fn ref_field_slice<'a>(s: &'a HoldsRef<'a>) -> &'a [u8] {
+    let p = &raw const *s.f;
+    unsafe { core::slice::from_raw_parts(p, 1) }
+}
+
+pub unsafe fn ref_cast_len_two<'a>(r: &'a u8) -> &'a [u8] {
+    unsafe { core::slice::from_raw_parts(r as *const u8, 2) }
+}
+
+#[repr(align(64))]
+pub struct AlignedZst;
+
+pub unsafe fn ref_align_mismatch<'a>(r: &'a u8) -> &'a [AlignedZst] {
+    unsafe { core::slice::from_raw_parts(r as *const u8 as *const AlignedZst, 1) }
+}
+
+#[repr(packed)]
+pub struct PackedU64 {
+    pub f: u64,
+}
+
+pub unsafe fn packed_field_addr<'a>(s: &'a PackedU64) -> &'a [u64] {
+    let p = &raw const (*s).f;
+    unsafe { core::slice::from_raw_parts(p, 1) }
+}
+
+fn ref_read_generic<T>(r: &T) -> T {
+    unsafe { core::ptr::read(r as *const T) }
+}
+
+pub fn ref_nested_generic(r: &u8) -> u8 {
+    ref_read_generic(r)
 }
