@@ -196,6 +196,11 @@ fn subst_contract_local<'tcx>(
                 Replacement::Const(_) => {
                     depends.insert(*p);
                 }
+                // A bare dependency on the length is a dependency on the
+                // slice itself; never drop it with the overwritten temp.
+                Replacement::Len(src) if p.projection.is_empty() => {
+                    depends.insert(*src);
+                }
                 Replacement::Place(src) | Replacement::BorrowOf(src) | Replacement::Len(src) => {
                     // Projection caps and unrepresentable borrow shapes are not
                     // evidence of independence. Keep both sides conservatively;
@@ -293,6 +298,21 @@ fn subst_expr_local<'tcx>(
         CNumExpr::Depend(places) => {
             let mut out = Vec::with_capacity(places.len());
             for p in places {
+                if let Replacement::Len(src) = replacement {
+                    if p.local == target {
+                        // A length is not a place: a bare dependency on the
+                        // length becomes a dependency on the slice itself. A
+                        // projected one is not expressible — reject the whole
+                        // substitution so the caller's fallback keeps the
+                        // contract on the regular transfer path instead of
+                        // silently dropping the dependency.
+                        if !p.projection.is_empty() {
+                            return None;
+                        }
+                        out.push(*src);
+                        continue;
+                    }
+                }
                 // A Depend dependency that cannot be substituted is dropped
                 // (the expression remains a sound dependency set).
                 if let Some(q) = subst_place_local(tcx, p, target, replacement) {
@@ -529,8 +549,9 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
     /// cast form `p = r as *const T`; the generic penetration summary of
     /// these getters is a deliberate dependency-only approximation and would
     /// degrade them instead. `n = s.len()` reduces to `Len(s)` so exact
-    /// element-range contracts can match. Anything left then goes through
-    /// the regular penetration/kill path below.
+    /// element-range contracts can match. The substitutions keep every
+    /// contract they cannot express on the destination, so those flow
+    /// through the regular penetration/kill path below unchanged.
     fn sanitize_slice_getter(&self, state: &mut ContractDomain<'tcx>, block: BasicBlock) {
         let TerminatorKind::Call {
             func,
@@ -561,7 +582,7 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
             return;
         }
         if is_len {
-            self.subst_or_drop(state, destination.local, &Replacement::Len(receiver));
+            self.subst_or_keep(state, destination.local, &Replacement::Len(receiver));
             return;
         }
         let cx = self.sanitize_cx();
@@ -573,7 +594,7 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
                 source: receiver,
             },
         );
-        self.subst_or_drop(state, destination.local, &Replacement::Place(receiver));
+        self.subst_or_keep(state, destination.local, &Replacement::Place(receiver));
     }
 
     /// Call-result penetration: substitute contracts mentioning the call
@@ -918,6 +939,29 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
                 }
                 None => state.flags.unresolved_local = true,
             }
+        }
+        state.set = new_set;
+    }
+
+    /// Special-transfer substitution that never drops: a contract the
+    /// replacement cannot express stays untouched (still naming
+    /// `dst_local`), so the regular penetration/kill path degrades it
+    /// exactly as it did before the special transfer existed. Used by the
+    /// slice-getter equations, which must never be less conservative than
+    /// the path they replace.
+    fn subst_or_keep(
+        &self,
+        state: &mut ContractDomain<'tcx>,
+        dst_local: Local,
+        replacement: &Replacement<'tcx>,
+    ) {
+        let tcx = self.tcx;
+        let mut new_set = FxHashSet::default();
+        for c in state.set.drain() {
+            match subst_contract_local(tcx, &c, dst_local, replacement) {
+                Some(nc) => new_set.insert(nc),
+                None => new_set.insert(c),
+            };
         }
         state.set = new_set;
     }

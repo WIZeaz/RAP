@@ -956,6 +956,63 @@ fn contract_sanitize_slice_reference() {
 }
 
 #[test]
+fn contract_sanitize_slice_len_transfer() {
+    let output = run_with_args("analyze/contract_simple", CMD_ANALYZE_CONTRACT);
+
+    // Non-R3 flow: the length expression reduces to `len(s)`, while the raw
+    // pointer parameter's own contracts are NOT reference-guaranteed.
+    let block = contract_block(&output, "slice_len_raw_ptr");
+    assert_contain(block, "NonNull(p)");
+    assert_contain(block, "Align(p, u8)");
+    assert_contain(block, "Init(p, u8, len(s))");
+    assert_contain(block, "ValidNum(size_of(u8) Mul len(s) Le");
+
+    // Dependency-only flow: the opaque length degrades to `?`, but the
+    // contract itself survives the `slice::len` reduction (the JSON test
+    // below pins its dependency set).
+    let block = contract_block(&output, "slice_len_depend");
+    assert_contain(block, "NonNull(p)");
+    assert_contain(block, "Align(p, u8)");
+    assert_contain(block, "Init(p, u8, ?)");
+}
+
+#[test]
+fn contract_sanitize_slice_len_depend_json() {
+    let path = project_path("analyze/contract_simple").join("api_contracts.json");
+    let _ = std::fs::remove_file(&path);
+    let _ = run_with_args("analyze/contract_simple", CMD_ANALYZE_CONTRACT_DUMP);
+    let json = std::fs::read_to_string(path).expect("read api_contracts.json fail");
+    let report: serde_json::Value = serde_json::from_str(&json).expect("parse contract JSON");
+    let depends = |api: &str, contract: &str| {
+        let api = report["apis"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["api"] == api)
+            .unwrap_or_else(|| panic!("missing API {api}: {json}"));
+        let contract = api["contracts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["contract"] == contract)
+            .unwrap_or_else(|| panic!("missing contract {contract} on {api}: {json}"));
+        let mut depends: Vec<String> = contract["depends"]
+            .as_array()
+            .expect("depends must be an array")
+            .iter()
+            .map(|place| place.as_str().unwrap().to_string())
+            .collect();
+        depends.sort();
+        depends
+    };
+    // The opaque length's dependency must reduce onto the slice `s`, never
+    // vanish with the overwritten length temp.
+    assert_eq!(depends("slice_len_depend", "Init(p, u8, ?)"), ["p", "s"]);
+    // The non-R3 length reduction keeps both the pointer and the slice.
+    assert_eq!(depends("slice_len_raw_ptr", "Init(p, u8, len(s))"), ["p", "s"]);
+}
+
+#[test]
 fn contract_nested_mutation_env() {
     // Mutation analysis itself recurses: inner3 -> inner4 -> leaf2, with
     // `<I as Iterator>::Item` in the nested callee args. Deriving the nested

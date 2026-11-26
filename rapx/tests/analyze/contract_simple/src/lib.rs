@@ -397,3 +397,18 @@ pub unsafe fn slice_ref_too_long<'a>(s: &'a [u8]) -> &'a [u8] {
 pub unsafe fn slice_ref_one<'a>(s: &'a [u8]) -> &'a [u8] {
     unsafe { core::slice::from_raw_parts(s.as_ptr(), 1) }
 }
+
+/// Dependency-only information crossing `slice::len`: the opaque length
+/// degrades to `?`, but its dependency must reduce onto the slice `s`
+/// rather than being dropped with the length temp.
+pub unsafe fn slice_len_depend<'a>(s: &'a [u8], p: *const u8) -> &'a [u8] {
+    let m = opaque_len(s.len());
+    unsafe { core::slice::from_raw_parts(p, m) }
+}
+
+/// `slice::len` reduction on a NON-reference pointer: only the length
+/// expression becomes `len(s)`; the raw pointer's own contracts are not
+/// reference-guaranteed and must stay.
+pub unsafe fn slice_len_raw_ptr<'a>(s: &'a [u8], p: *const u8) -> &'a [u8] {
+    unsafe { core::slice::from_raw_parts(p, s.len()) }
+}
