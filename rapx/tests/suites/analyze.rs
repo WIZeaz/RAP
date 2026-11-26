@@ -920,6 +920,42 @@ fn contract_sanitize_nested_generic() {
 }
 
 #[test]
+fn contract_sanitize_array_reference() {
+    let output = run_with_args("analyze/contract_simple", CMD_ANALYZE_CONTRACT);
+
+    let block = contract_block(&output, "array_ref_slice");
+    // The const-only `ValidNum(size_of(u8) * 2 <= MAX)` is discharged at
+    // extraction (same as Task 1's `ref_cast_slice`), leaving only the flag.
+    assert_contain(block, "unresolved_local: true");
+    assert_not_contain(block, "NonNull(a)");
+    assert_not_contain(block, "Align(a, u8)");
+    assert_not_contain(block, "Init(a, u8, 2)");
+
+    let block = contract_block(&output, "array_ref_too_long");
+    assert_not_contain(block, "NonNull(a)");
+    assert_not_contain(block, "Align(a, u8)");
+    assert_contain(block, "Init(a, u8, 4)");
+}
+
+#[test]
+fn contract_sanitize_slice_reference() {
+    let output = run_with_args("analyze/contract_simple", CMD_ANALYZE_CONTRACT);
+
+    let block = contract_block(&output, "slice_ref_exact");
+    assert_contain(block, "ValidNum");
+    assert_not_contain(block, "NonNull(");
+    assert_not_contain(block, "Align(");
+    assert_not_contain(block, "Init(");
+
+    for api in ["slice_ref_too_long", "slice_ref_one"] {
+        let block = contract_block(&output, api);
+        assert_not_contain(block, "NonNull(");
+        assert_not_contain(block, "Align(");
+        assert_contain(block, "Init(");
+    }
+}
+
+#[test]
 fn contract_nested_mutation_env() {
     // Mutation analysis itself recurses: inner3 -> inner4 -> leaf2, with
     // `<I as Iterator>::Item` in the nested callee args. Deriving the nested

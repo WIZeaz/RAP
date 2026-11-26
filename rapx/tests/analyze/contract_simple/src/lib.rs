@@ -375,3 +375,25 @@ fn ref_read_generic<T>(r: &T) -> T {
 pub fn ref_nested_generic(r: &u8) -> u8 {
     ref_read_generic(r)
 }
+
+pub unsafe fn array_ref_slice<'a>(a: &'a [u8; 3]) -> &'a [u8] {
+    let p = a as *const [u8; 3] as *const u8;
+    unsafe { core::slice::from_raw_parts(p, 2) }
+}
+
+pub unsafe fn array_ref_too_long<'a>(a: &'a [u8; 3]) -> &'a [u8] {
+    let p = a as *const [u8; 3] as *const u8;
+    unsafe { core::slice::from_raw_parts(p, 4) }
+}
+
+pub unsafe fn slice_ref_exact<'a>(s: &'a [u8]) -> &'a [u8] {
+    unsafe { core::slice::from_raw_parts(s.as_ptr(), s.len()) }
+}
+
+pub unsafe fn slice_ref_too_long<'a>(s: &'a [u8]) -> &'a [u8] {
+    unsafe { core::slice::from_raw_parts(s.as_ptr(), s.len() + 1) }
+}
+
+pub unsafe fn slice_ref_one<'a>(s: &'a [u8]) -> &'a [u8] {
+    unsafe { core::slice::from_raw_parts(s.as_ptr(), 1) }
+}

@@ -12,7 +12,7 @@ use rustc_middle::ty::{
 };
 
 use super::contract::{ApiContract, ApiContractKind, CNumExpr};
-use crate::helpers::mir_utils::catch_panic;
+use crate::helpers::mir_utils::{catch_panic, eval_array_len};
 
 pub(crate) struct SanitizeCx<'tcx> {
     pub tcx: TyCtxt<'tcx>,
@@ -34,6 +34,22 @@ pub(crate) enum SanitizeReason {
     ReferenceRange,
 }
 
+/// Element-range fact of an array/slice reference: the element type, plus
+/// the length a valid reference guarantees — a constant `N` for `[E; N]`,
+/// the exact `Len(source)` for `[E]`.
+enum ElementSource<'tcx> {
+    Array { elem: Ty<'tcx>, count: u64 },
+    Slice { elem: Ty<'tcx>, len: CNumExpr<'tcx> },
+}
+
+impl<'tcx> ElementSource<'tcx> {
+    fn elem(&self) -> Ty<'tcx> {
+        match self {
+            Self::Array { elem, .. } | Self::Slice { elem, .. } => *elem,
+        }
+    }
+}
+
 impl<'tcx> SanitizeCx<'tcx> {
     fn inst_ty(&self, t: Ty<'tcx>) -> Ty<'tcx> {
         self.tcx.instantiate_and_normalize_erasing_regions(
@@ -43,9 +59,8 @@ impl<'tcx> SanitizeCx<'tcx> {
         )
     }
 
-    /// Instantiate a place into the query frame. Unused by the reference
-    /// rules; the array/slice element-range rule needs it for `Len(source)`.
-    #[allow(dead_code)]
+    /// Instantiate a place into the query frame. The array/slice
+    /// element-range rule needs it for `Len(source)`.
     fn inst_place(&self, p: Place<'tcx>) -> Place<'tcx> {
         self.tcx.instantiate_and_normalize_erasing_regions(
             self.generic_args,
@@ -61,6 +76,24 @@ impl<'tcx> SanitizeCx<'tcx> {
         let ty = place.ty(&self.body.local_decls, self.tcx).ty;
         match self.inst_ty(ty).kind() {
             TyKind::Ref(_, referent, _) => Some(*referent),
+            _ => None,
+        }
+    }
+
+    /// The element-range fact when the (already instantiated) referent is an
+    /// array or slice. `source` is the reference place the slice length fact
+    /// names; it is instantiated into the query frame before being compared
+    /// with contract expressions.
+    fn element_source(&self, referent: Ty<'tcx>, source: &Place<'tcx>) -> Option<ElementSource<'tcx>> {
+        match referent.kind() {
+            TyKind::Array(elem, count) => Some(ElementSource::Array {
+                elem: *elem,
+                count: eval_array_len(self.tcx, count)?,
+            }),
+            TyKind::Slice(elem) => Some(ElementSource::Slice {
+                elem: *elem,
+                len: CNumExpr::Len(Box::new(CNumExpr::Place(self.inst_place(*source)))),
+            }),
             _ => None,
         }
     }
@@ -108,7 +141,7 @@ fn sanitize_contract<'tcx>(
             // is covered; occurrences in `depends`, under projections, or
             // nested in other expressions are not.
             let target = CNumExpr::Place(Place::from(*destination));
-            reference_verdict(cx, kind, &target, referent)
+            reference_verdict(cx, kind, &target, referent, source)
         }
     }
 }
@@ -131,18 +164,21 @@ fn sanitize_final_contract<'tcx>(
         return None;
     };
     let referent = cx.reference_referent(place)?;
-    reference_verdict(cx, kind, ptr, referent)
+    reference_verdict(cx, kind, ptr, referent, place)
 }
 
 /// The shared reference-source verdict: a pointer known to derive from a
-/// valid `&T`/`&mut T` is non-null, aligned for `T`, and valid for one `T`.
-/// `target` is the pointer expression a contract must match exactly;
-/// `referent` is the instantiated `T`.
+/// valid `&T`/`&mut T` is non-null, aligned for `T`, and valid for one `T`;
+/// when `T` is an array/slice the element pointer is also aligned for the
+/// element type and valid for the guaranteed element range. `target` is the
+/// pointer expression a contract must match exactly; `referent` is the
+/// instantiated `T`; `source` is the reference place behind the pointer.
 fn reference_verdict<'tcx>(
     cx: &SanitizeCx<'tcx>,
     kind: &ApiContractKind<'tcx>,
     target: &CNumExpr<'tcx>,
     referent: Ty<'tcx>,
+    source: &Place<'tcx>,
 ) -> Option<SanitizeReason> {
     match kind {
         ApiContractKind::NonNull { ptr } if ptr == target => Some(SanitizeReason::ReferenceNonNull),
@@ -152,6 +188,13 @@ fn reference_verdict<'tcx>(
             if *ty == referent {
                 return Some(SanitizeReason::ReferenceAlign);
             }
+            // An element pointer of a valid array/slice reference is aligned
+            // for the element type.
+            if let Some(elem) = cx.element_source(referent, source).map(|e| e.elem()) {
+                if *ty == elem {
+                    return Some(SanitizeReason::ReferenceAlign);
+                }
+            }
             let src = cx.layout_of(referent)?;
             let dst = cx.layout_of(*ty)?;
             (src.align.abi >= dst.align.abi).then_some(SanitizeReason::ReferenceAlign)
@@ -159,15 +202,30 @@ fn reference_verdict<'tcx>(
         ApiContractKind::Allocated { ptr, ty, len }
         | ApiContractKind::InBound { ptr, ty, len }
         | ApiContractKind::Init { ptr, ty, len }
-            if ptr == target
-                && *ty == referent
-                && *len == CNumExpr::Const(1)
-                && referent.is_sized(cx.tcx, cx.typing_env) =>
+            if ptr == target =>
         {
             // A reference guarantees exactly one initialized/allocated/
             // in-bounds element of its referent type. Unsized referents
             // (slices) are excluded: `len == 1` is unproved for them.
-            Some(SanitizeReason::ReferenceRange)
+            if *ty == referent
+                && *len == CNumExpr::Const(1)
+                && referent.is_sized(cx.tcx, cx.typing_env)
+            {
+                return Some(SanitizeReason::ReferenceRange);
+            }
+            // Array/slice element ranges: an array guarantees a constant
+            // prefix of its `N` elements; a slice guarantees exactly
+            // `Len(source)` — a constant `1` stays unproved for a possibly
+            // empty slice.
+            match cx.element_source(referent, source)? {
+                ElementSource::Array { elem, count } => {
+                    (*ty == elem && matches!(*len, CNumExpr::Const(n) if n <= u128::from(count)))
+                        .then_some(SanitizeReason::ReferenceRange)
+                }
+                ElementSource::Slice { elem, len: exact } => {
+                    (*ty == elem && *len == exact).then_some(SanitizeReason::ReferenceRange)
+                }
+            }
         }
         _ => None,
     }

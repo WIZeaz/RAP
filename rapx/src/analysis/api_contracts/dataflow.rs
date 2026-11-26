@@ -159,6 +159,8 @@ pub(crate) enum Replacement<'tcx> {
     BorrowOf(Place<'tcx>),
     /// A scalar constant.
     Const(u128),
+    /// A slice length read `_3 = s.len()`: the value `Len(s)`.
+    Len(Place<'tcx>),
 }
 
 #[derive(Clone)]
@@ -194,7 +196,7 @@ fn subst_contract_local<'tcx>(
                 Replacement::Const(_) => {
                     depends.insert(*p);
                 }
-                Replacement::Place(src) | Replacement::BorrowOf(src) => {
+                Replacement::Place(src) | Replacement::BorrowOf(src) | Replacement::Len(src) => {
                     // Projection caps and unrepresentable borrow shapes are not
                     // evidence of independence. Keep both sides conservatively;
                     // temporary bases are filtered or reduced later.
@@ -245,6 +247,9 @@ fn subst_place_local<'tcx>(
             Some(_) => return None,
         },
         Replacement::Const(_) => return None,
+        // A length value is not a place; only bare expression occurrences are
+        // substitutable (handled in `subst_expr_local`).
+        Replacement::Len(_) => return None,
     };
     if src_proj.len() + rest.len() > MAX_PROJ_LEN {
         return None;
@@ -253,7 +258,7 @@ fn subst_place_local<'tcx>(
     Some(Place {
         local: match replacement {
             Replacement::Place(src) | Replacement::BorrowOf(src) => src.local,
-            Replacement::Const(_) => unreachable!(),
+            Replacement::Const(_) | Replacement::Len(_) => unreachable!(),
         },
         projection: tcx.mk_place_elems(&elems),
     })
@@ -272,6 +277,12 @@ fn subst_expr_local<'tcx>(
                     return None;
                 }
                 CNumExpr::Const(*n)
+            }
+            Replacement::Len(src) if p.local == target => {
+                if !p.projection.is_empty() {
+                    return None;
+                }
+                CNumExpr::Len(Box::new(CNumExpr::Place(*src)))
             }
             _ => CNumExpr::Place(subst_place_local(tcx, p, target, replacement)?),
         },
@@ -469,6 +480,7 @@ impl<'tcx> Analysis<'tcx> for ContractDataflow<'_, 'tcx> {
     ) {
         // `block` is the block holding the Call terminator (backward
         // direction passes the predecessor; see framework/direction.rs).
+        self.sanitize_slice_getter(state, block);
         let penetrated = self.try_penetration(state, block);
         if !penetrated {
             // The call writes its destination: contracts mentioning it
@@ -508,6 +520,60 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
             EarlyBinder::bind(self.tcx, raw_args),
         );
         Some((def_id, callee_args))
+    }
+
+    /// Slice-reference getter calls (R3). `p = s.as_ptr()`/`s.as_mut_ptr()`
+    /// exposes the element pointer of the reference `s`: drop the contracts
+    /// the reference source already guarantees, then carry the survivors
+    /// onto the reference place — the same substitution R1 applies to the
+    /// cast form `p = r as *const T`; the generic penetration summary of
+    /// these getters is a deliberate dependency-only approximation and would
+    /// degrade them instead. `n = s.len()` reduces to `Len(s)` so exact
+    /// element-range contracts can match. Anything left then goes through
+    /// the regular penetration/kill path below.
+    fn sanitize_slice_getter(&self, state: &mut ContractDomain<'tcx>, block: BasicBlock) {
+        let TerminatorKind::Call {
+            func,
+            args,
+            destination,
+            ..
+        } = &self.body[block].terminator().kind
+        else {
+            return;
+        };
+        // Partial writes are not transferred (same gate as penetration).
+        if !destination.projection.is_empty() {
+            return;
+        }
+        let Some((callee, _)) = self.resolve_callee(func) else {
+            return;
+        };
+        let is_as_ptr = Some(callee) == crate::def_id::slice_as_ptr()
+            || Some(callee) == crate::def_id::slice_as_mut_ptr();
+        let is_len = Some(callee) == crate::def_id::slice_len();
+        if !is_as_ptr && !is_len {
+            return;
+        }
+        let Some(receiver) = args.first().and_then(|a| a.node.place()) else {
+            return;
+        };
+        if !receiver.ty(&self.body.local_decls, self.tcx).ty.is_ref() {
+            return;
+        }
+        if is_len {
+            self.subst_or_drop(state, destination.local, &Replacement::Len(receiver));
+            return;
+        }
+        let cx = self.sanitize_cx();
+        sanitize::sanitize_destination(
+            &cx,
+            &mut state.set,
+            &SanitizeFact::Reference {
+                destination: destination.local,
+                source: receiver,
+            },
+        );
+        self.subst_or_drop(state, destination.local, &Replacement::Place(receiver));
     }
 
     /// Call-result penetration: substitute contracts mentioning the call
