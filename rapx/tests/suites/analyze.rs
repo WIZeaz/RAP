@@ -839,6 +839,20 @@ fn contract_call_penetration_nonnull() {
 }
 
 #[test]
+fn contract_sanitize_nonnull_final_direct() {
+    let output = run_with_args("analyze/contract_simple", CMD_ANALYZE_CONTRACT);
+    assert_contain(&output, "API: bar_nonnull_forwarded:");
+    let block = contract_block(&output, "bar_nonnull_forwarded");
+    // The root calls only the local forwarder: return transfer produces the
+    // final NonNull-typed `ptr` place, so R4 cannot remove this contract.
+    assert_not_contain(block, "NonNull(ptr)");
+    assert_contain(block, "Align(ptr, i32)");
+    assert_contain(block, "Init(ptr, i32, 3)");
+    assert_contain(block, "unresolved_local: true");
+    assert_not_contain(block, "unsupported_assign: true");
+}
+
+#[test]
 fn contract_call_penetration_vec() {
     let output = run_with_args("analyze/contract_simple", CMD_ANALYZE_CONTRACT);
     assert_contain(&output, "API: bar_vec:");
@@ -849,6 +863,8 @@ fn contract_call_penetration_vec() {
     assert_contain(block, "Align(*(v).buf.inner.ptr.pointer, i32)");
     assert_contain(block, "Init(*(v).buf.inner.ptr.pointer, i32, *(v).len)");
     assert_contain(block, "ValidNum(size_of(i32) Mul *(v).len Le 9223372036854775807)");
+    assert_not_contain(block, "incomplete");
+    assert_not_contain(block, "(arg");
 }
 
 #[test]

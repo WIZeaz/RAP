@@ -80,6 +80,17 @@ pub unsafe fn bar_nonnull(ptr: std::ptr::NonNull<i32>) -> &'static [i32] {
     unsafe { std::slice::from_raw_parts(ptr.as_ptr(), 3) }
 }
 
+fn forward_nonnull(ptr: std::ptr::NonNull<i32>) -> *const i32 {
+    ptr.as_ptr()
+}
+
+/// Final type-invariant sanitize: return transfer through the local forwarder
+/// leaves a `NonNull`-typed place, without an `as_ptr` call in this body.
+pub unsafe fn bar_nonnull_forwarded(ptr: std::ptr::NonNull<i32>) -> &'static [i32] {
+    let p = forward_nonnull(ptr);
+    unsafe { std::slice::from_raw_parts(p, 3) }
+}
+
 /// Call penetration of two whitelisted getters on a reference receiver.
 pub unsafe fn bar_vec(v: &Vec<i32>) -> &'static [i32] {
     unsafe { std::slice::from_raw_parts(v.as_ptr(), v.len()) }

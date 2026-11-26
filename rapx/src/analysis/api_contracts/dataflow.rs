@@ -1105,11 +1105,12 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
                 })
             }
             // `p = &raw const (*r)` — raw address-of a reference's referent (R2).
-            Rvalue::RawPtr(_, p) => sanitize::reference_deref_source(&cx, p)
-                .map(|source| SanitizeFact::Reference {
+            Rvalue::RawPtr(_, p) => {
+                sanitize::reference_deref_source(&cx, p).map(|source| SanitizeFact::Reference {
                     destination: dst.local,
                     source,
-                }),
+                })
+            }
             _ => None,
         };
         if let Some(fact) = fact {

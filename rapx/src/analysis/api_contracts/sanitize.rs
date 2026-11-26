@@ -24,7 +24,10 @@ pub(crate) struct SanitizeCx<'tcx> {
 pub(crate) enum SanitizeFact<'tcx> {
     /// `destination` was just assigned a pointer derived from the reference
     /// value in `source` (a `&T`/`&mut T` place).
-    Reference { destination: Local, source: Place<'tcx> },
+    Reference {
+        destination: Local,
+        source: Place<'tcx>,
+    },
     /// `destination` was just assigned `NonNull::as_ptr`'s result.
     NonNullGetter { destination: Local },
 }
@@ -88,7 +91,11 @@ impl<'tcx> SanitizeCx<'tcx> {
     /// array or slice. `source` is the reference place the slice length fact
     /// names; it is instantiated into the query frame before being compared
     /// with contract expressions.
-    fn element_source(&self, referent: Ty<'tcx>, source: &Place<'tcx>) -> Option<ElementSource<'tcx>> {
+    fn element_source(
+        &self,
+        referent: Ty<'tcx>,
+        source: &Place<'tcx>,
+    ) -> Option<ElementSource<'tcx>> {
         match referent.kind() {
             TyKind::Array(elem, count) => Some(ElementSource::Array {
                 elem: *elem,
@@ -139,7 +146,10 @@ fn sanitize_contract<'tcx>(
     fact: &SanitizeFact<'tcx>,
 ) -> Option<SanitizeReason> {
     match fact {
-        SanitizeFact::Reference { destination, source } => {
+        SanitizeFact::Reference {
+            destination,
+            source,
+        } => {
             let referent = cx.reference_referent(source)?;
             // Only a pointer expression that is EXACTLY the bare destination
             // is covered; occurrences in `depends`, under projections, or
@@ -270,10 +280,9 @@ fn reference_verdict<'tcx>(
             // `Len(source)` — a constant `1` stays unproved for a possibly
             // empty slice.
             match cx.element_source(referent, source)? {
-                ElementSource::Array { elem, count } => {
-                    (*ty == elem && matches!(*len, CNumExpr::Const(n) if n <= u128::from(count)))
-                        .then_some(SanitizeReason::ReferenceRange)
-                }
+                ElementSource::Array { elem, count } => (*ty == elem
+                    && matches!(*len, CNumExpr::Const(n) if n <= u128::from(count)))
+                .then_some(SanitizeReason::ReferenceRange),
                 ElementSource::Slice { elem, len: exact } => {
                     (*ty == elem && *len == exact).then_some(SanitizeReason::ReferenceRange)
                 }

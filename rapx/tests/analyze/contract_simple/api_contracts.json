@@ -72,6 +72,41 @@
       ]
     },
     {
+      "api": "bar_nonnull_forwarded",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unresolved_local": true,
+        "unsupported_assign": false,
+        "unknown_return": false,
+        "partial_contract": false
+      },
+      "contracts": [
+        {
+          "contract": "Align(ptr, i32)",
+          "origin": null,
+          "provenances": [
+            "bar_nonnull_forwarded@bb1 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "ptr"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "Init(ptr, i32, 3)",
+          "origin": null,
+          "provenances": [
+            "bar_nonnull_forwarded@bb1 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "ptr"
+          ],
+          "partial": false
+        }
+      ]
+    },
+    {
       "api": "bar_vec",
       "flags": {
         "recursion": false,
