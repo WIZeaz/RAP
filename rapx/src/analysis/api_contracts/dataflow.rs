@@ -500,6 +500,7 @@ impl<'tcx> Analysis<'tcx> for ContractDataflow<'_, 'tcx> {
     ) {
         // `block` is the block holding the Call terminator (backward
         // direction passes the predecessor; see framework/direction.rs).
+        self.sanitize_nonnull_getter(state, block);
         self.sanitize_slice_getter(state, block);
         let penetrated = self.try_penetration(state, block);
         if !penetrated {
@@ -540,6 +541,32 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
             EarlyBinder::bind(self.tcx, raw_args),
         );
         Some((def_id, callee_args))
+    }
+
+    fn sanitize_nonnull_getter(&self, state: &mut ContractDomain<'tcx>, block: BasicBlock) {
+        let TerminatorKind::Call {
+            func, destination, ..
+        } = &self.body[block].terminator().kind
+        else {
+            return;
+        };
+        if !destination.projection.is_empty() {
+            return;
+        }
+        let Some((callee, _)) = self.resolve_callee(func) else {
+            return;
+        };
+        if Some(callee) != crate::def_id::nonnull_as_ptr() {
+            return;
+        }
+        let cx = self.sanitize_cx();
+        sanitize::sanitize_destination(
+            &cx,
+            &mut state.set,
+            &SanitizeFact::NonNullGetter {
+                destination: destination.local,
+            },
+        );
     }
 
     /// Slice-reference getter calls (R3). `p = s.as_ptr()`/`s.as_mut_ptr()`

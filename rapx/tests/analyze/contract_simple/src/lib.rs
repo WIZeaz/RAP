@@ -85,6 +85,20 @@ pub unsafe fn bar_vec(v: &Vec<i32>) -> &'static [i32] {
     unsafe { std::slice::from_raw_parts(v.as_ptr(), v.len()) }
 }
 
+pub struct NonNull<T> {
+    ptr: *const T,
+}
+
+impl<T> NonNull<T> {
+    pub fn as_ptr(&self) -> *const T {
+        self.ptr
+    }
+}
+
+pub unsafe fn local_nonnull<'a>(n: &'a NonNull<u8>) -> &'a [u8] {
+    unsafe { core::slice::from_raw_parts(n.as_ptr(), 1) }
+}
+
 /// Partial write: contracts on the overwritten field degrade to `?`; the
 /// independent len operand survives as a partial contract.
 pub unsafe fn internalized_after_field_write(p: *mut Pair, len: usize) {

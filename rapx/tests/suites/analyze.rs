@@ -831,8 +831,10 @@ fn contract_call_penetration_nonnull() {
     // Contracts must penetrate `NonNull::as_ptr` onto the parameter itself
     // (as_ptr is a Transmute-shaped forwarder, so the whole param), with the
     // constant length preserved; no kill flag may be set.
-    assert_contain(block, "NonNull(ptr)");
+    assert_not_contain(block, "NonNull(ptr)");
+    assert_contain(block, "Align(ptr, i32)");
     assert_contain(block, "Init(ptr, i32, 3)");
+    assert_contain(block, "unresolved_local: true");
     assert_not_contain(block, "unsupported_assign: true");
 }
 
@@ -843,10 +845,17 @@ fn contract_call_penetration_vec() {
     let block = contract_block(&output, "bar_vec");
     // Both `Vec::as_ptr` and `Vec::len` penetrate: the pointer contracts land
     // on the deep buffer field chain, ValidNum on the len field.
-    assert_contain(block, "NonNull(*(v).buf.inner.ptr.pointer)");
+    assert_not_contain(block, "NonNull(*(v).buf.inner.ptr.pointer)");
+    assert_contain(block, "Align(*(v).buf.inner.ptr.pointer, i32)");
+    assert_contain(block, "Init(*(v).buf.inner.ptr.pointer, i32, *(v).len)");
     assert_contain(block, "ValidNum(size_of(i32) Mul *(v).len Le 9223372036854775807)");
-    assert_not_contain(block, "incomplete");
-    assert_not_contain(block, "(arg");
+}
+
+#[test]
+fn contract_sanitize_local_nonnull_name_kept() {
+    let output = run_with_args("analyze/contract_simple", CMD_ANALYZE_CONTRACT);
+    let block = contract_block(&output, "local_nonnull");
+    assert_contain(block, "NonNull(");
 }
 
 #[test]

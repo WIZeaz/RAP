@@ -1,8 +1,8 @@
 //! Contract sanitization: drop contracts already guaranteed by how the
-//! pointer value was produced (reference sources in this task; `NonNull`
-//! sources extend the same driver later). A contract is removed only when it
-//! is guaranteed for every defined Rust execution; otherwise it is kept
-//! unchanged. Sanitization never touches `Incompleteness` flags.
+//! pointer value was produced (reference and `NonNull` sources). A contract is
+//! removed only when it is guaranteed for every defined Rust execution;
+//! otherwise it is kept unchanged. Sanitization never touches
+//! `Incompleteness` flags.
 //! See docs/superpowers/specs/2026-11-25-contract-sanitize-design.md.
 
 use rustc_hash::FxHashSet;
@@ -12,7 +12,7 @@ use rustc_middle::ty::{
 };
 
 use super::contract::{ApiContract, ApiContractKind, CNumExpr};
-use crate::helpers::mir_utils::{catch_panic, eval_array_len};
+use crate::helpers::mir_utils::{catch_panic, eval_array_len, is_std_crate_def_id};
 
 pub(crate) struct SanitizeCx<'tcx> {
     pub tcx: TyCtxt<'tcx>,
@@ -25,6 +25,8 @@ pub(crate) enum SanitizeFact<'tcx> {
     /// `destination` was just assigned a pointer derived from the reference
     /// value in `source` (a `&T`/`&mut T` place).
     Reference { destination: Local, source: Place<'tcx> },
+    /// `destination` was just assigned `NonNull::as_ptr`'s result.
+    NonNullGetter { destination: Local },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,6 +34,8 @@ pub(crate) enum SanitizeReason {
     ReferenceNonNull,
     ReferenceAlign,
     ReferenceRange,
+    NonNullGetter,
+    NonNullTypeInvariant,
 }
 
 /// Element-range fact of an array/slice reference: the element type, plus
@@ -143,6 +147,15 @@ fn sanitize_contract<'tcx>(
             let target = CNumExpr::Place(Place::from(*destination));
             reference_verdict(cx, kind, &target, referent, source)
         }
+        SanitizeFact::NonNullGetter { destination } => {
+            let target = CNumExpr::Place(Place::from(*destination));
+            match kind {
+                ApiContractKind::NonNull { ptr } if ptr == &target => {
+                    Some(SanitizeReason::NonNullGetter)
+                }
+                _ => None,
+            }
+        }
     }
 }
 
@@ -163,8 +176,47 @@ fn sanitize_final_contract<'tcx>(
     let CNumExpr::Place(place) = ptr else {
         return None;
     };
+    if matches!(kind, ApiContractKind::NonNull { .. }) && nonnull_type_invariant(cx, place) {
+        return Some(SanitizeReason::NonNullTypeInvariant);
+    }
     let referent = cx.reference_referent(place)?;
     reference_verdict(cx, kind, ptr, referent, place)
+}
+
+fn nonnull_type_invariant<'tcx>(cx: &SanitizeCx<'tcx>, place: &Place<'tcx>) -> bool {
+    let ty = cx.inst_ty(place.ty(&cx.body.local_decls, cx.tcx).ty);
+    if is_std_nonnull(cx, ty) {
+        return true;
+    }
+    let mut peeled = ty;
+    while let TyKind::Pat(inner, _) = peeled.kind() {
+        peeled = *inner;
+    }
+    if !matches!(peeled.kind(), TyKind::RawPtr(..)) {
+        return false;
+    }
+    (0..place.projection.len()).any(|prefix_len| {
+        if !place.projection[prefix_len..]
+            .iter()
+            .all(|elem| matches!(elem, PlaceElem::Field(..)))
+        {
+            return false;
+        }
+        let prefix = Place {
+            local: place.local,
+            projection: cx.tcx.mk_place_elems(&place.projection[..prefix_len]),
+        };
+        let ty = cx.inst_ty(prefix.ty(&cx.body.local_decls, cx.tcx).ty);
+        is_std_nonnull(cx, ty)
+    })
+}
+
+fn is_std_nonnull<'tcx>(cx: &SanitizeCx<'tcx>, ty: Ty<'tcx>) -> bool {
+    let TyKind::Adt(adt, _) = ty.kind() else {
+        return false;
+    };
+    let did = adt.did();
+    crate::def_id::nonnull_types().contains(&did) && is_std_crate_def_id(cx.tcx, did)
 }
 
 /// The shared reference-source verdict: a pointer known to derive from a
