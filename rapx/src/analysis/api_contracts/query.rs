@@ -31,6 +31,8 @@ pub(crate) struct ContractQuery<'tcx> {
     depth: Cell<usize>,
     /// Shared mutation summaries used to transfer call results backward.
     mutation: MutationQuery<'tcx>,
+    /// Apply the sanitize rules during the dataflow (see `sanitize`).
+    pub(crate) sanitize: bool,
 }
 
 impl<'tcx> ContractQuery<'tcx> {
@@ -42,7 +44,13 @@ impl<'tcx> ContractQuery<'tcx> {
             hit_in_progress: Cell::new(false),
             depth: Cell::new(0),
             mutation: MutationQuery::new(tcx),
+            sanitize: true,
         }
+    }
+
+    pub(crate) fn with_sanitize(mut self, sanitize: bool) -> Self {
+        self.sanitize = sanitize;
+        self
     }
 
     /// The shared mutation query (cached per analyzer).

@@ -132,6 +132,8 @@ impl<'tcx> ApiDependencyGraph<'tcx> {
         } else {
             self.update_transform_edges();
         }
+        let stats = self.statistics();
+        stats.info();
     }
 
     pub fn inner_graph(&self) -> &InnerGraph<'tcx> {

@@ -28,6 +28,23 @@ pub struct ApiContractsAnalyzer<'tcx> {
     mono: bool,
     query: ContractQuery<'tcx>,
     report: Vec<ApiReport<'tcx>>,
+    stats: Stats,
+}
+
+/// Dump statistics: contracts remaining after sanitize, and how many the
+/// sanitize rules filtered (0 when sanitize is off).
+#[derive(Clone, Copy, Default, Serialize)]
+struct Stats {
+    num_contract: usize,
+    num_sanitize: usize,
+}
+
+/// Analyzer options that change what the dump contains.
+#[derive(Clone, Copy, Serialize)]
+struct Options<'a> {
+    mono: bool,
+    sanitize: bool,
+    glob: Option<&'a str>,
 }
 
 struct ApiReport<'tcx> {
@@ -64,30 +81,48 @@ impl<'tcx> Analysis for ApiContractsAnalyzer<'tcx> {
 
 impl<'tcx> ApiContractsAnalyzer<'tcx> {
     fn analyze(&mut self, graph: Option<&ApiDependencyGraph<'tcx>>) {
+        let track_stats = self.dump.is_some();
+        // Counterfactual pass for the stats: rerun the same queries without
+        // the sanitize rules to count what they filtered.
+        let unfiltered = (track_stats && self.query.sanitize)
+            .then(|| ContractQuery::new(self.tcx).with_sanitize(false));
+        let mut found = 0;
+        let mut retained = 0;
         for api in self.public_apis() {
             let instances = match graph {
                 Some(graph) => graph.mono_args_for(api),
                 None => vec![ty::GenericArgs::identity_for_item(self.tcx, api)],
             };
             let unresolved = instances.is_empty();
-            let monos: Vec<_> = instances
-                .into_iter()
-                .filter_map(|args| {
-                    let contracts = self.query.query_contracts(api, args);
-                    // Skip only instances carrying no information at all: an
-                    // instance with incompleteness flags is still worth reporting.
-                    if contracts.contracts.is_empty()
-                        && contracts.flags == Incompleteness::default()
-                    {
-                        None
-                    } else {
-                        Some(MonoReport { args, contracts })
-                    }
-                })
-                .collect();
+            let mut monos = Vec::new();
+            for args in instances {
+                let contracts = self.query.query_contracts(api, args);
+                if track_stats {
+                    let kept = self.render_api_contracts(api, &contracts).len();
+                    retained += kept;
+                    found += match &unfiltered {
+                        Some(query) => self
+                            .render_api_contracts(api, &query.query_contracts(api, args))
+                            .len(),
+                        None => kept,
+                    };
+                }
+                // Skip only instances carrying no information at all: an
+                // instance with incompleteness flags is still worth reporting.
+                if contracts.contracts.is_empty() && contracts.flags == Incompleteness::default() {
+                    continue;
+                }
+                monos.push(MonoReport { args, contracts });
+            }
             if !monos.is_empty() || unresolved {
                 self.report.push(ApiReport { api, monos });
             }
+        }
+        if track_stats {
+            self.stats = Stats {
+                num_contract: retained,
+                num_sanitize: found.saturating_sub(retained),
+            };
         }
     }
 
@@ -103,11 +138,17 @@ impl<'tcx> ApiContractsAnalyzer<'tcx> {
             mono: false,
             query: ContractQuery::new(tcx),
             report: Vec::new(),
+            stats: Stats::default(),
         }
     }
 
     pub fn with_mono(mut self, mono: bool) -> Self {
         self.mono = mono;
+        self
+    }
+
+    pub fn with_sanitize(mut self, sanitize: bool) -> Self {
+        self.query = ContractQuery::new(self.tcx).with_sanitize(sanitize);
         self
     }
 
@@ -262,8 +303,15 @@ impl<'tcx> ApiContractsAnalyzer<'tcx> {
         let Some(path) = &self.dump else {
             return;
         };
+        let options = Options {
+            mono: self.mono,
+            sanitize: self.query.sanitize,
+            glob: self.glob.as_ref().map(Pattern::as_str),
+        };
         let json = if self.mono {
             serde_json::to_string_pretty(&JsonGroupedReport {
+                stats: self.stats,
+                options,
                 apis: self
                     .report
                     .iter()
@@ -279,6 +327,8 @@ impl<'tcx> ApiContractsAnalyzer<'tcx> {
             })
         } else {
             serde_json::to_string_pretty(&JsonReport {
+                stats: self.stats,
+                options,
                 apis: self
                     .report
                     .iter()
@@ -299,7 +349,9 @@ impl<'tcx> ApiContractsAnalyzer<'tcx> {
 }
 
 #[derive(Serialize)]
-struct JsonGroupedReport {
+struct JsonGroupedReport<'a> {
+    stats: Stats,
+    options: Options<'a>,
     apis: Vec<JsonGroupedApi>,
 }
 
@@ -310,7 +362,9 @@ struct JsonGroupedApi {
 }
 
 #[derive(Serialize)]
-struct JsonReport {
+struct JsonReport<'a> {
+    stats: Stats,
+    options: Options<'a>,
     apis: Vec<JsonApi>,
 }
 

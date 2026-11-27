@@ -544,6 +544,9 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
     }
 
     fn sanitize_nonnull_getter(&self, state: &mut ContractDomain<'tcx>, block: BasicBlock) {
+        if !self.query.sanitize {
+            return;
+        }
         let TerminatorKind::Call {
             func, destination, ..
         } = &self.body[block].terminator().kind
@@ -612,15 +615,17 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
             self.subst_or_keep(state, destination.local, &Replacement::Len(receiver));
             return;
         }
-        let cx = self.sanitize_cx();
-        sanitize::sanitize_destination(
-            &cx,
-            &mut state.set,
-            &SanitizeFact::Reference {
-                destination: destination.local,
-                source: receiver,
-            },
-        );
+        if self.query.sanitize {
+            let cx = self.sanitize_cx();
+            sanitize::sanitize_destination(
+                &cx,
+                &mut state.set,
+                &SanitizeFact::Reference {
+                    destination: destination.local,
+                    source: receiver,
+                },
+            );
+        }
         self.subst_or_keep(state, destination.local, &Replacement::Place(receiver));
     }
 
@@ -1093,28 +1098,31 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
         // Transfer-time sanitize: drop contracts the just-established source
         // fact already guarantees, BEFORE the remaining contracts go through
         // substitution/kill (which would degrade them instead).
-        let cx = self.sanitize_cx();
-        let fact = match rvalue {
-            // `p = r as *const T` with `r: &T`/`&mut T` (R1).
-            Rvalue::Cast(_, Operand::Copy(p) | Operand::Move(p), cast_ty)
-                if cast_ty.is_raw_ptr() && p.ty(&self.body.local_decls, self.tcx).ty.is_ref() =>
-            {
-                Some(SanitizeFact::Reference {
-                    destination: dst.local,
-                    source: *p,
-                })
+        if self.query.sanitize {
+            let cx = self.sanitize_cx();
+            let fact = match rvalue {
+                // `p = r as *const T` with `r: &T`/`&mut T` (R1).
+                Rvalue::Cast(_, Operand::Copy(p) | Operand::Move(p), cast_ty)
+                    if cast_ty.is_raw_ptr()
+                        && p.ty(&self.body.local_decls, self.tcx).ty.is_ref() =>
+                {
+                    Some(SanitizeFact::Reference {
+                        destination: dst.local,
+                        source: *p,
+                    })
+                }
+                // `p = &raw const (*r)` — raw address-of a reference's referent (R2).
+                Rvalue::RawPtr(_, p) => {
+                    sanitize::reference_deref_source(&cx, p).map(|source| SanitizeFact::Reference {
+                        destination: dst.local,
+                        source,
+                    })
+                }
+                _ => None,
+            };
+            if let Some(fact) = fact {
+                sanitize::sanitize_destination(&cx, &mut state.set, &fact);
             }
-            // `p = &raw const (*r)` — raw address-of a reference's referent (R2).
-            Rvalue::RawPtr(_, p) => {
-                sanitize::reference_deref_source(&cx, p).map(|source| SanitizeFact::Reference {
-                    destination: dst.local,
-                    source,
-                })
-            }
-            _ => None,
-        };
-        if let Some(fact) = fact {
-            sanitize::sanitize_destination(&cx, &mut state.set, &fact);
         }
         let replacement: Option<Replacement<'tcx>> = match rvalue {
             Rvalue::Use(op, ..) => match operand_to_cexpr(op) {
@@ -1603,7 +1611,9 @@ pub(crate) fn run_body_dataflow<'tcx>(
     // signature-place survival check (a satisfied contract must not be
     // degraded to `InternalLocal` or set incompleteness flags).
     let mut set = domain.set;
-    sanitize::sanitize_final(&sanitize_cx, &mut set);
+    if query.sanitize {
+        sanitize::sanitize_final(&sanitize_cx, &mut set);
+    }
 
     let arg_count = body.arg_count;
     let mut flags = domain.flags;

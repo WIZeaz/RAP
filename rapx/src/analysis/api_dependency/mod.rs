@@ -80,7 +80,6 @@ impl<'tcx> Analysis for ApiDependencyAnalyzer<'tcx> {
         api_graph.build(&self.config);
 
         let stats = api_graph.statistics();
-        stats.info();
         let mut num_covered_apis = 0;
         let mut num_covered_generic_apis = 0;
         let mut num_total = 0;
