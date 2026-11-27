@@ -1,6 +1,6 @@
 mod select;
 
-use super::context_builder::ContextBuilder;
+use super::context_builder::{ContextBuilder, MutationUseRelation};
 use crate::analysis::alias::FnAliasMap;
 use crate::analysis::api_contracts::query::ContractQuery;
 use crate::analysis::api_dependency::{ApiDependencyGraph, DepNode, graph::TransformKind};
@@ -102,6 +102,10 @@ pub struct GlobalState<'tcx> {
     drop_prob: HashMap<DepNode<'tcx>, f64>,
     num_estimated: usize,
     num_total: usize,
+    /// Triggered mutation-use relations across all runs.
+    mutation_uses: HashSet<MutationUseRelation<'tcx>>,
+    /// The subset of `mutation_uses` where `g`'s contract mentions arg `j`.
+    mutation_uses_with_contract: HashSet<MutationUseRelation<'tcx>>,
 }
 
 impl<'tcx> GlobalState<'tcx> {
@@ -113,6 +117,8 @@ impl<'tcx> GlobalState<'tcx> {
             drop_prob: HashMap::new(),
             num_estimated: estimated,
             num_total: total,
+            mutation_uses: HashSet::new(),
+            mutation_uses_with_contract: HashSet::new(),
         }
     }
 
@@ -135,6 +141,21 @@ impl<'tcx> GlobalState<'tcx> {
 
     pub fn num_total_api(&self) -> usize {
         self.num_total
+    }
+
+    pub fn record_mutation_use(&mut self, relation: MutationUseRelation<'tcx>) {
+        if relation.with_contract {
+            self.mutation_uses_with_contract.insert(relation);
+        }
+        self.mutation_uses.insert(relation);
+    }
+
+    pub fn num_mutation_use(&self) -> usize {
+        self.mutation_uses.len()
+    }
+
+    pub fn num_mutation_use_with_contract(&self) -> usize {
+        self.mutation_uses_with_contract.len()
     }
 
     pub fn reach(&mut self, node: DepNode<'tcx>) {
@@ -274,6 +295,16 @@ impl<'tcx, 'a, R: Rng> LtGen<'tcx, 'a, R> {
                 }
                 call.args.push(var);
             }
+            // Mutation-use relations triggered by this insertion: memory an
+            // earlier call wrote through one of its parameters is passed here.
+            // Computed before `add_call_stmt` so the call cannot consume its
+            // own writes.
+            let contracts = self
+                .contract_query
+                .query_contracts(call.fn_did, call.generic_args);
+            for relation in builder.mutation_use_relations(&call, &contracts) {
+                self.global.record_mutation_use(relation);
+            }
             let place = builder.add_call_stmt(call);
 
             // 3. update global state
@@ -327,6 +358,11 @@ impl<'tcx, 'a, R: Rng> LtGen<'tcx, 'a, R> {
                 current as f32 / total as f32,
                 global as f32 / total as f32,
                 estimate as f32 / total as f32
+            );
+            rap_info!(
+                "mutation-use relations={} (contract-related={})",
+                self.global.num_mutation_use(),
+                self.global.num_mutation_use_with_contract()
             );
         }
         builder.comment_current_state();

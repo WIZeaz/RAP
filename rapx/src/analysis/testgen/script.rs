@@ -14,6 +14,7 @@
 use std::collections::HashMap;
 
 use anyhow::{Context as _, Result, bail};
+use itertools::Itertools;
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::{GenericArgs, TyCtxt, TyKind};
 
@@ -113,11 +114,30 @@ fn exec_entry<'tcx>(
     let multiplier = contract_weight_multiplier(matches);
     rap_info!("[contract-score] {entry}: matches={matches}, multiplier={multiplier:.6}");
 
-    let ret_var = builder.add_call_stmt(ApiCall {
+    let call = ApiCall {
         fn_did,
         generic_args,
         args,
-    });
+    };
+    let uses = builder.mutation_use_relations(&call, &contracts);
+    let uses = if uses.is_empty() {
+        "none".to_owned()
+    } else {
+        uses.iter()
+            .map(|rel| {
+                format!(
+                    "{}@{}->{}{}",
+                    tcx.def_path_str(rel.f),
+                    rel.i,
+                    rel.j,
+                    if rel.with_contract { " (contract)" } else { "" }
+                )
+            })
+            .join(", ")
+    };
+    rap_info!("[mutation-use] {entry}: {uses}");
+
+    let ret_var = builder.add_call_stmt(call);
     if let Some(name) = binding {
         bindings.insert(name, ret_var);
     }

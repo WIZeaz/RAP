@@ -13,7 +13,7 @@ use crate::analysis::testgen::utils;
 use lifetime::visit_ty_region_with;
 use lifetime::{RegionGraph, Rid};
 use log::debug;
-pub use mutation::{MutSource, MutationInfo};
+pub use mutation::{MutSource, MutationInfo, MutationUseRelation};
 use pattern::PatternProvider;
 use rustc_hir::def_id::DefId;
 use rustc_infer::infer::{InferCtxt, TyCtxtInferExt};
@@ -62,7 +62,7 @@ pub struct ContextBuilder<'tcx, 'a> {
     pat_provider: PatternProvider<'tcx>,
     alias_map: &'a FnAliasMap,
     mutation_query: &'a MutationQuery<'tcx>,
-    mutation: HashMap<Var, MutationInfo>,
+    mutation: HashMap<Var, MutationInfo<'tcx>>,
     explicit_dropped_cnt: usize,
     lack_of_alias: Vec<DefId>,
 }

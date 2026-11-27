@@ -8,15 +8,19 @@
 //! caller variable actually holding the written memory.
 
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 
 use itertools::Itertools;
 use rustc_abi::FieldIdx;
 use rustc_hash::FxHashSet;
 use rustc_hir::def_id::DefId;
 use rustc_middle::mir::{Place, PlaceElem};
-use rustc_middle::ty::{Ty, TyCtxt, TyKind};
+use rustc_middle::ty::{
+    GenericArg, GenericArgKind, GenericArgsRef, Region, Ty, TyCtxt, TyKind, fold_regions,
+};
 
 use super::ContextBuilder;
+use crate::analysis::api_contracts::contract::ApiContracts;
 use crate::analysis::testgen::context::{ApiCall, Var};
 use crate::analysis::testgen::context_builder::var_state::VarState;
 use crate::analysis::testgen::contract_score::paths_overlap;
@@ -27,11 +31,101 @@ pub type FieldPath = Vec<FieldIdx>;
 
 /// The most recent mutation source of one field path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MutSource {
+pub enum MutSource<'tcx> {
     /// The variable is the return value of this API (`v = f(..)`).
-    Ret(DefId),
+    Ret(DefId, GenericArgsRef<'tcx>),
     /// The memory was written through the `arg_no`-th argument (1-based).
-    Arg(DefId, usize),
+    Arg(DefId, GenericArgsRef<'tcx>, usize),
+}
+
+/// A triggered mutation-use relation `(f, g, i, j)`: `f` wrote its `i`-th
+/// parameter (0 = return value) and that memory is `g`'s `j`-th argument
+/// (1-based). Generic args are stored region-canonicalized (see
+/// [`canonicalize_args`]), so instantiations differing only in lifetimes dedup.
+#[derive(Clone, Copy, Debug)]
+pub struct MutationUseRelation<'tcx> {
+    pub f: DefId,
+    pub f_args: GenericArgsRef<'tcx>,
+    pub g: DefId,
+    pub g_args: GenericArgsRef<'tcx>,
+    pub i: usize,
+    pub j: usize,
+    /// `g`'s contract mentions its `j`-th argument. Not part of the identity:
+    /// it is derived from `(g, g_args, j)`.
+    pub with_contract: bool,
+}
+
+impl<'tcx> MutationUseRelation<'tcx> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        tcx: TyCtxt<'tcx>,
+        f: DefId,
+        f_args: GenericArgsRef<'tcx>,
+        g: DefId,
+        g_args: GenericArgsRef<'tcx>,
+        i: usize,
+        j: usize,
+        with_contract: bool,
+    ) -> Self {
+        Self {
+            f,
+            f_args: canonicalize_args(tcx, f_args),
+            g,
+            g_args: canonicalize_args(tcx, g_args),
+            i,
+            j,
+            with_contract,
+        }
+    }
+}
+
+impl PartialEq for MutationUseRelation<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        (self.f, self.f_args, self.g, self.g_args, self.i, self.j)
+            == (
+                other.f,
+                other.f_args,
+                other.g,
+                other.g_args,
+                other.i,
+                other.j,
+            )
+    }
+}
+
+impl Eq for MutationUseRelation<'_> {}
+
+impl Hash for MutationUseRelation<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.f.hash(state);
+        self.f_args.hash(state);
+        self.g.hash(state);
+        self.g_args.hash(state);
+        self.i.hash(state);
+        self.j.hash(state);
+    }
+}
+
+/// Collapse every non-`'static` region to `'_`, keeping `'static` distinct.
+fn canonicalize_args<'tcx>(tcx: TyCtxt<'tcx>, args: GenericArgsRef<'tcx>) -> GenericArgsRef<'tcx> {
+    let canonicalize = |region| canonicalize_region(tcx, region);
+    let args: Vec<GenericArg<'tcx>> = args
+        .iter()
+        .map(|arg| match arg.kind() {
+            GenericArgKind::Lifetime(region) => canonicalize(region).into(),
+            GenericArgKind::Type(ty) => fold_regions(tcx, ty, |r, _| canonicalize(r)).into(),
+            GenericArgKind::Const(_) => arg,
+        })
+        .collect();
+    tcx.mk_args(&args)
+}
+
+fn canonicalize_region<'tcx>(tcx: TyCtxt<'tcx>, region: Region<'tcx>) -> Region<'tcx> {
+    if region.is_static() {
+        region
+    } else {
+        tcx.lifetimes.re_erased
+    }
 }
 
 /// Field-sensitive mutation record of one variable.
@@ -42,19 +136,19 @@ pub enum MutSource {
 /// a parent entry may describe an earlier *whole-field* write whose children
 /// were partially overwritten since.
 #[derive(Clone, Debug, Default)]
-pub struct MutationInfo {
-    map: HashMap<FieldPath, MutSource>,
+pub struct MutationInfo<'tcx> {
+    map: HashMap<FieldPath, MutSource<'tcx>>,
 }
 
-impl MutationInfo {
+impl<'tcx> MutationInfo<'tcx> {
     /// Look up the most recent mutation source of exactly `path`.
     /// Part of the consumer-facing query interface (no in-crate caller yet).
     #[allow(dead_code)]
-    pub fn get(&self, path: &[FieldIdx]) -> Option<MutSource> {
+    pub fn get(&self, path: &[FieldIdx]) -> Option<MutSource<'tcx>> {
         self.map.get(path).copied()
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = (&FieldPath, &MutSource)> {
+    pub fn iter(&self) -> impl Iterator<Item = (&FieldPath, &MutSource<'tcx>)> {
         self.map.iter()
     }
 
@@ -65,14 +159,14 @@ impl MutationInfo {
     /// Record `src` as the most recent write covering exactly `path`.
     /// Drops every record at or below `path` (the parent write overwrites
     /// the memory they describe).
-    fn record_write(&mut self, path: FieldPath, src: MutSource) {
+    fn record_write(&mut self, path: FieldPath, src: MutSource<'tcx>) {
         self.map.retain(|p, _| !p.starts_with(&path));
         self.map.insert(path, src);
     }
 }
 
 impl<'tcx, 'a> ContextBuilder<'tcx, 'a> {
-    pub fn mutation_of(&self, var: Var) -> Option<&MutationInfo> {
+    pub fn mutation_of(&self, var: Var) -> Option<&MutationInfo<'tcx>> {
         self.mutation.get(&var)
     }
 
@@ -115,10 +209,10 @@ impl<'tcx, 'a> ContextBuilder<'tcx, 'a> {
         &mut self,
         call: &ApiCall<'tcx>,
         ret_var: Var,
-    ) -> Vec<(Var, FieldPath, MutSource)> {
+    ) -> Vec<(Var, FieldPath, MutSource<'tcx>)> {
         let mut records = Vec::new();
         if !ret_var.is_dummy() {
-            let src = MutSource::Ret(call.fn_did);
+            let src = MutSource::Ret(call.fn_did, call.generic_args);
             self.record_write(ret_var, Vec::new(), src);
             records.push((ret_var, Vec::new(), src));
         }
@@ -145,7 +239,7 @@ impl<'tcx, 'a> ContextBuilder<'tcx, 'a> {
             else {
                 continue;
             };
-            let src = MutSource::Arg(call.fn_did, arg_no);
+            let src = MutSource::Arg(call.fn_did, call.generic_args, arg_no);
             self.record_write(target, path.clone(), src);
             records.push((target, path, src));
         }
@@ -154,9 +248,92 @@ impl<'tcx, 'a> ContextBuilder<'tcx, 'a> {
         records
     }
 
+    /// Mutation-use relations triggered by inserting `call`: argument `j`
+    /// (1-based) carries memory that an earlier call `f` wrote through
+    /// parameter `i` (0 = return value). References are followed to their
+    /// lender, so `g(&mut x)` counts when an earlier call mutated `x`. The
+    /// flag reports whether the callee's contract mentions argument `j`.
+    ///
+    /// Must be called before `record_call_mutation`, which would otherwise
+    /// let the call consume its own writes.
+    ///
+    /// shortcut: only direct args and borrows are followed, not aliasing
+    /// through aggregate fields; upgrade if mutation tracking learns aggregates.
+    pub(crate) fn mutation_use_relations(
+        &self,
+        call: &ApiCall<'tcx>,
+        contracts: &ApiContracts<'tcx>,
+    ) -> Vec<MutationUseRelation<'tcx>> {
+        let contract_args: FxHashSet<usize> = contracts
+            .contracts
+            .iter()
+            .flat_map(|contract| contract.depends())
+            .filter_map(|place| place.local.as_usize().checked_sub(1))
+            .collect();
+        let mut out = Vec::new();
+        for (idx, arg) in call.args.iter().copied().enumerate() {
+            if arg.is_dummy() {
+                continue;
+            }
+            let j = idx + 1;
+            let in_contract = contract_args.contains(&idx);
+            for var in self.use_roots(arg) {
+                let Some(info) = self.mutation_of(var) else {
+                    continue;
+                };
+                for (_, src) in info.iter() {
+                    let (f, f_args, i) = match src {
+                        MutSource::Ret(f, args) => (*f, *args, 0),
+                        MutSource::Arg(f, args, arg_no) => (*f, *args, *arg_no),
+                    };
+                    out.push(MutationUseRelation::new(
+                        self.tcx,
+                        f,
+                        f_args,
+                        call.fn_did,
+                        call.generic_args,
+                        i,
+                        j,
+                        in_contract,
+                    ));
+                }
+            }
+        }
+        // DefId has no Ord; dedup via set and sort by rendered path for stable
+        // logs.
+        let mut out: Vec<_> = out
+            .into_iter()
+            .collect::<FxHashSet<_>>()
+            .into_iter()
+            .collect();
+        out.sort_unstable_by_key(|rel| {
+            (
+                self.tcx.def_path_str(rel.f),
+                self.tcx.def_path_str_with_args(rel.g, rel.g_args),
+                rel.i,
+                rel.j,
+            )
+        });
+        out
+    }
+
+    /// The variable plus every lender it is (transitively) a reference into.
+    fn use_roots(&self, var: Var) -> Vec<Var> {
+        let mut roots = vec![var];
+        let mut cur = var;
+        while let Some(lender) = self.lender_of(cur) {
+            roots.push(lender);
+            cur = lender;
+        }
+        roots
+    }
+
     /// One-line rendering of freshly recorded mutations, appended as a comment
     /// after each call statement for debugging.
-    pub(crate) fn fmt_mutation_records(&self, records: &[(Var, FieldPath, MutSource)]) -> String {
+    pub(crate) fn fmt_mutation_records(
+        &self,
+        records: &[(Var, FieldPath, MutSource<'tcx>)],
+    ) -> String {
         if records.is_empty() {
             return "mutation: none".to_owned();
         }
@@ -183,7 +360,7 @@ impl<'tcx, 'a> ContextBuilder<'tcx, 'a> {
         })
     }
 
-    fn record_write(&mut self, var: Var, path: FieldPath, src: MutSource) {
+    fn record_write(&mut self, var: Var, path: FieldPath, src: MutSource<'tcx>) {
         self.mutation
             .entry(var)
             .or_default()
@@ -257,10 +434,10 @@ impl<'tcx, 'a> ContextBuilder<'tcx, 'a> {
         }
     }
 
-    fn fmt_source(&self, src: &MutSource) -> String {
+    fn fmt_source(&self, src: &MutSource<'tcx>) -> String {
         match src {
-            MutSource::Ret(did) => format!("{}@ret", self.tcx.def_path_str(*did)),
-            MutSource::Arg(did, arg_no) => {
+            MutSource::Ret(did, _) => format!("{}@ret", self.tcx.def_path_str(*did)),
+            MutSource::Arg(did, _, arg_no) => {
                 format!("{}@arg{}", self.tcx.def_path_str(*did), arg_no)
             }
         }

@@ -72,6 +72,8 @@ struct Stats {
     num_total: usize,
     num_estimated: usize,
     num_covered: usize,
+    num_mutation_use: usize,
+    num_mutation_use_with_contract: usize,
 }
 
 impl Config {
@@ -325,6 +327,9 @@ pub fn driver_main(tcx: TyCtxt<'_>) -> Result<()> {
         global_stats.num_total = ltgen.state().num_total_api();
         global_stats.num_estimated = ltgen.state().num_estimate_covered_api();
         global_stats.num_covered = ltgen.state().num_global_covered_api();
+        global_stats.num_mutation_use = ltgen.state().num_mutation_use();
+        global_stats.num_mutation_use_with_contract =
+            ltgen.state().num_mutation_use_with_contract();
 
         rap_info!("current stats: {:?}", global_stats);
         serde_yaml::to_writer(&mut std::fs::File::create(&stats_path)?, &global_stats)?;

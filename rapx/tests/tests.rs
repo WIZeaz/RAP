@@ -614,3 +614,43 @@ fn test_testgen_mutation_info_overwrite() {
         "unexpected v1 dump line: {dump_line}"
     );
 }
+
+/// Mutation-use: passing memory written by an earlier call as a later call's
+/// argument yields `(f, i, j)` — return value is param 0 and borrows count.
+/// `(contract)` marks arguments the callee's contract mentions.
+#[test]
+fn test_testgen_mutation_use_relations() {
+    let output = run_with_env(
+        "testgen/contract-score",
+        TESTGEN_CMD,
+        &[(
+            "RAPX_TESTGEN_SCRIPT",
+            "let v0 = make(); set_a(v0); need_a(v0); need_second_a(v0, _)",
+        )],
+    );
+    assert_contain(&output, "[mutation-use] let v0 = make(): none");
+    // `set_a` has no contract on arg 1.
+    assert_contain(&output, "[mutation-use] set_a(v0): make@0->1\n");
+
+    let need_a = output
+        .lines()
+        .find(|l| l.contains("[mutation-use] need_a(v0):"))
+        .expect("missing need_a mutation-use line");
+    assert!(
+        need_a.contains("make@0->1 (contract)") && need_a.contains("set_a@1->1 (contract)"),
+        "unexpected need_a line: {need_a}"
+    );
+
+    // `need_second_a`'s contract depends on arg 2, so the relation through
+    // arg 1 is not contract-related.
+    let need_second = output
+        .lines()
+        .find(|l| l.contains("[mutation-use] need_second_a(v0, _):"))
+        .expect("missing need_second_a mutation-use line");
+    assert!(
+        !need_second.contains("(contract)")
+            && need_second.contains("make@0->1")
+            && need_second.contains("set_a@1->1"),
+        "unexpected need_second_a line: {need_second}"
+    );
+}
