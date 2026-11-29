@@ -263,8 +263,18 @@ const CMD_ANALYZE_CALLGRAPH: &[&str] = &["analyze", "callgraph"];
 const CMD_ANALYZE_ADG: &[&str] = &["analyze", "adg", "--dump", "api_graph.yml"];
 const CMD_ANALYZE_ADG_JSON: &[&str] = &["analyze", "adg", "--dump", "api_graph.json"];
 const CMD_ANALYZE_CONTRACT: &[&str] = &["analyze", "contract"];
+const CMD_ANALYZE_CONTRACT_NO_SANITIZE: &[&str] = &["analyze", "contract", "--disable-sanitize"];
 const CMD_ANALYZE_CONTRACT_GLOB: &[&str] = &["analyze", "contract", "--glob", "*via_helper*"];
 const CMD_ANALYZE_CONTRACT_DUMP: &[&str] = &["analyze", "contract", "--dump", "api_contracts.json"];
+const CMD_ANALYZE_CONTRACT_STATS_DUMP: &[&str] =
+    &["analyze", "contract", "--dump", "api_contracts_stats.json"];
+const CMD_ANALYZE_CONTRACT_NO_SANITIZE_STATS_DUMP: &[&str] = &[
+    "analyze",
+    "contract",
+    "--disable-sanitize",
+    "--dump",
+    "api_contracts_raw_stats.json",
+];
 const CMD_ANALYZE_CONTRACT_MONO: &[&str] =
     &["analyze", "contract", "--mono", "--glob", "*read_generic*"];
 const CMD_ANALYZE_CONTRACT_MONO_DUMP: &[&str] = &[
@@ -653,4 +663,21 @@ fn test_testgen_mutation_use_relations() {
             && need_second.contains("set_a@1->1"),
         "unexpected need_second_a line: {need_second}"
     );
+}
+
+/// The API graph of `contract-score` can build two mutation-use relations:
+/// `make -> set_a` (return value) and `set_a -> set_a` (mutated `&mut S` arg).
+/// Neither consumer argument is contract-related, so the contract total is 0.
+#[test]
+fn test_testgen_mutation_use_universe() {
+    let fixture = project_path("testgen/contract-score");
+    let output = run_with_args("testgen/contract-score", TESTGEN_CMD);
+    let _ = std::fs::remove_dir_all(fixture.join("testgen"));
+    let _ = std::fs::remove_file(fixture.join("adg_stats.json"));
+
+    assert_contain(
+        &output,
+        "estimated mutation-use relations=2 (contract-related=0)",
+    );
+    assert_contain(&output, "mutation-use coverage=");
 }

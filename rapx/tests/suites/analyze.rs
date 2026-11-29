@@ -892,6 +892,48 @@ fn contract_nested_generic_env() {
 }
 
 #[test]
+fn contract_sanitize_disable_flag() {
+    let output = run_with_args("analyze/contract_simple", CMD_ANALYZE_CONTRACT_NO_SANITIZE);
+    let block = contract_block(&output, "ref_cast_slice");
+    // With --disable-sanitize the reference-derived contracts must survive.
+    assert_contain(block, "NonNull(r)");
+    assert_contain(block, "Align(r, u8)");
+
+    let path = project_path("analyze/contract_simple").join("api_contracts_raw_stats.json");
+    let _ = std::fs::remove_file(&path);
+    let _ = run_with_args("analyze/contract_simple", CMD_ANALYZE_CONTRACT_NO_SANITIZE_STATS_DUMP);
+    let json = std::fs::read_to_string(path).expect("read api_contracts_raw_stats.json fail");
+    let report: serde_json::Value = serde_json::from_str(&json).expect("parse contract JSON");
+    assert_eq!(report["stats"]["num_sanitize"], 0, "stats: {json}");
+    assert_eq!(report["options"]["sanitize"], false, "options: {json}");
+}
+
+#[test]
+fn contract_dump_stats() {
+    let path = project_path("analyze/contract_simple").join("api_contracts_stats.json");
+    let _ = std::fs::remove_file(&path);
+    let _ = run_with_args("analyze/contract_simple", CMD_ANALYZE_CONTRACT_STATS_DUMP);
+    let json = std::fs::read_to_string(path).expect("read api_contracts_stats.json fail");
+    let report: serde_json::Value = serde_json::from_str(&json).expect("parse contract JSON");
+    let num_contract = report["stats"]["num_contract"]
+        .as_u64()
+        .expect("stats.num_contract");
+    let num_sanitize = report["stats"]["num_sanitize"]
+        .as_u64()
+        .expect("stats.num_sanitize");
+    let reported: u64 = report["apis"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|api| api["contracts"].as_array().unwrap().len() as u64)
+        .sum();
+    assert!(num_sanitize > 0, "fixture must exercise sanitize: {json}");
+    assert_eq!(num_contract, reported, "num_contract must match dump: {json}");
+    assert_eq!(report["options"]["sanitize"], true, "options: {json}");
+    assert_eq!(report["options"]["mono"], false, "options: {json}");
+}
+
+#[test]
 fn contract_sanitize_reference_cast() {
     let output = run_with_args("analyze/contract_simple", CMD_ANALYZE_CONTRACT);
     for api in ["ref_cast_slice", "ref_mut_cast_slice"] {
