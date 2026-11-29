@@ -74,6 +74,8 @@ struct Stats {
     num_covered: usize,
     num_mutation_use: usize,
     num_mutation_use_with_contract: usize,
+    num_total_mutation_use: usize,
+    num_total_mutation_use_with_contract: usize,
 }
 
 impl Config {
@@ -268,6 +270,20 @@ pub fn driver_main(tcx: TyCtxt<'_>) -> Result<()> {
         // 1. generate context
         let cx = ltgen.generate();
 
+        // Dump generation stats immediately: the synth/evaluate steps below
+        // are fallible and slow, but these numbers are already final.
+        global_stats.num_total = ltgen.state().num_total_api();
+        global_stats.num_estimated = ltgen.state().num_estimate_covered_api();
+        global_stats.num_covered = ltgen.state().num_global_covered_api();
+        global_stats.num_mutation_use = ltgen.state().num_mutation_use();
+        global_stats.num_mutation_use_with_contract =
+            ltgen.state().num_mutation_use_with_contract();
+        global_stats.num_total_mutation_use = ltgen.state().num_total_mutation_use();
+        global_stats.num_total_mutation_use_with_contract =
+            ltgen.state().num_total_mutation_use_with_contract();
+        rap_info!("current stats: {:?}", global_stats);
+        dump_stats(&global_stats, &stats_path)?;
+
         // 2. synthesize Rust program
         let option = SynOption {
             crate_name: local_crate_name.to_string(),
@@ -324,16 +340,6 @@ pub fn driver_main(tcx: TyCtxt<'_>) -> Result<()> {
             }
         }
 
-        global_stats.num_total = ltgen.state().num_total_api();
-        global_stats.num_estimated = ltgen.state().num_estimate_covered_api();
-        global_stats.num_covered = ltgen.state().num_global_covered_api();
-        global_stats.num_mutation_use = ltgen.state().num_mutation_use();
-        global_stats.num_mutation_use_with_contract =
-            ltgen.state().num_mutation_use_with_contract();
-
-        rap_info!("current stats: {:?}", global_stats);
-        serde_yaml::to_writer(&mut std::fs::File::create(&stats_path)?, &global_stats)?;
-
         writeln!(&mut report_file, "{}", delimeter)?;
 
         // 6. clear artifact to avoid space waste
@@ -363,9 +369,17 @@ pub fn driver_main(tcx: TyCtxt<'_>) -> Result<()> {
         }
     }
 
+    // Fold the last evaluation results into the file as well.
+    dump_stats(&global_stats, &stats_path)?;
+
     writeln!(&mut report_file, "{}", ltgen.statistic_str())?;
     rap_info!("report saved to: {}", report_path.display());
 
+    Ok(())
+}
+
+fn dump_stats(stats: &Stats, path: &Path) -> Result<()> {
+    serde_yaml::to_writer(std::fs::File::create(path)?, stats)?;
     Ok(())
 }
 

@@ -3,7 +3,10 @@ mod select;
 use super::context_builder::{ContextBuilder, MutationUseRelation};
 use crate::analysis::alias::FnAliasMap;
 use crate::analysis::api_contracts::query::ContractQuery;
-use crate::analysis::api_dependency::{ApiDependencyGraph, DepNode, graph::TransformKind};
+use crate::analysis::api_dependency::{
+    ApiDependencyGraph, DepNode,
+    graph::{TransformKind, TyWrapper},
+};
 use crate::analysis::mutation::query::MutationQuery;
 use crate::analysis::testgen::context::{ApiCall, DUMMY_INPUT_VAR};
 use crate::analysis::testgen::driver;
@@ -12,7 +15,7 @@ use itertools::Itertools;
 use rand::rngs::ThreadRng;
 use rand::{self, Rng};
 use rustc_hir::def_id::DefId;
-use rustc_middle::ty::{self, TyCtxt};
+use rustc_middle::ty::{self, Ty, TyCtxt, TyKind};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ops::{AddAssign, MulAssign};
@@ -106,6 +109,10 @@ pub struct GlobalState<'tcx> {
     mutation_uses: HashSet<MutationUseRelation<'tcx>>,
     /// The subset of `mutation_uses` where `g`'s contract mentions arg `j`.
     mutation_uses_with_contract: HashSet<MutationUseRelation<'tcx>>,
+    /// Relations the API graph could possibly build (see
+    /// [`estimate_mutation_use`]).
+    num_total_mutation_use: usize,
+    num_total_mutation_use_with_contract: usize,
 }
 
 impl<'tcx> GlobalState<'tcx> {
@@ -119,6 +126,8 @@ impl<'tcx> GlobalState<'tcx> {
             num_total: total,
             mutation_uses: HashSet::new(),
             mutation_uses_with_contract: HashSet::new(),
+            num_total_mutation_use: 0,
+            num_total_mutation_use_with_contract: 0,
         }
     }
 
@@ -156,6 +165,14 @@ impl<'tcx> GlobalState<'tcx> {
 
     pub fn num_mutation_use_with_contract(&self) -> usize {
         self.mutation_uses_with_contract.len()
+    }
+
+    pub fn num_total_mutation_use(&self) -> usize {
+        self.num_total_mutation_use
+    }
+
+    pub fn num_total_mutation_use_with_contract(&self) -> usize {
+        self.num_total_mutation_use_with_contract
     }
 
     pub fn reach(&mut self, node: DepNode<'tcx>) {
@@ -198,7 +215,16 @@ impl<'tcx, 'a, R: Rng> LtGen<'tcx, 'a, R> {
             alpha: 0.9,
             initial_drop_prob: get_initial_drop_prob(),
         };
-        let global = GlobalState::new(&api_graph);
+        let mut global = GlobalState::new(&api_graph);
+        let (num_total_mutation_use, num_total_mutation_use_with_contract) =
+            estimate_mutation_use(tcx, &api_graph, mutation_query, contract_query);
+        global.num_total_mutation_use = num_total_mutation_use;
+        global.num_total_mutation_use_with_contract = num_total_mutation_use_with_contract;
+        rap_info!(
+            "estimated mutation-use relations={} (contract-related={})",
+            num_total_mutation_use,
+            num_total_mutation_use_with_contract
+        );
         let depth_map = api_graph.depth_map();
 
         LtGen {
@@ -359,10 +385,18 @@ impl<'tcx, 'a, R: Rng> LtGen<'tcx, 'a, R> {
                 global as f32 / total as f32,
                 estimate as f32 / total as f32
             );
+            let mutation_use = self.global.num_mutation_use();
+            let total_mutation_use = self.global.num_total_mutation_use();
+            let contract_mutation_use = self.global.num_mutation_use_with_contract();
+            let total_contract_mutation_use = self.global.num_total_mutation_use_with_contract();
             rap_info!(
-                "mutation-use relations={} (contract-related={})",
-                self.global.num_mutation_use(),
-                self.global.num_mutation_use_with_contract()
+                "mutation-use coverage={:.3} ({}/{}), contract mutation-use coverage={:.3} ({}/{})",
+                coverage_ratio(mutation_use, total_mutation_use),
+                mutation_use,
+                total_mutation_use,
+                coverage_ratio(contract_mutation_use, total_contract_mutation_use),
+                contract_mutation_use,
+                total_contract_mutation_use
             );
         }
         builder.comment_current_state();
@@ -415,4 +449,107 @@ impl<'tcx, 'a, R: Rng> LtGen<'tcx, 'a, R> {
 
         s
     }
+}
+
+/// Count mutation-use relations the API graph can possibly build, and the
+/// subset whose consumer argument appears in its contract.
+///
+/// Producers mirror the runtime tracker: a non-unit return value is written by
+/// the call (`i = 0`); a written parameter gives a caller variable of the
+/// parameter type or, for references, of its pointee type (a variable holding
+/// the reference itself). Consumers are non-unit arguments; a value flows into
+/// an argument if the argument type is the value type or a reference to it.
+fn estimate_mutation_use<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    graph: &ApiDependencyGraph<'tcx>,
+    mutation_query: &MutationQuery<'tcx>,
+    contract_query: &ContractQuery<'tcx>,
+) -> (usize, usize) {
+    type Producer<'tcx> = (DefId, ty::GenericArgsRef<'tcx>, usize, Ty<'tcx>);
+    type Consumer<'tcx> = (DefId, ty::GenericArgsRef<'tcx>, usize, Ty<'tcx>, bool);
+    let mut producers: Vec<Producer<'tcx>> = Vec::new();
+    let mut consumers: Vec<Consumer<'tcx>> = Vec::new();
+
+    for idx in 0..graph.num_api() {
+        let (did, args) = graph.api_node_at(idx).expect_api();
+        let sig = utils::fn_sig_with_generic_args(did, args, tcx);
+
+        let output = sig.output();
+        if !output.is_unit() {
+            producers.push((did, args, 0, output));
+        }
+
+        let mut written: Vec<usize> = mutation_query
+            .query_mutations(did, args)
+            .writes()
+            .map(|place| place.local.as_usize())
+            .collect();
+        written.sort_unstable();
+        written.dedup();
+        for i in written {
+            let Some(param_ty) = sig.inputs().get(i - 1).copied() else {
+                continue;
+            };
+            producers.push((did, args, i, param_ty));
+            if let TyKind::Ref(_, inner, _) = param_ty.kind() {
+                producers.push((did, args, i, *inner));
+            }
+        }
+
+        let contract_args: HashSet<usize> = contract_query
+            .query_contracts(did, args)
+            .contracts
+            .iter()
+            .flat_map(|contract| contract.depends())
+            .filter_map(|place| place.local.as_usize().checked_sub(1))
+            .collect();
+        for (n, param_ty) in sig.inputs().iter().enumerate() {
+            if !param_ty.is_unit() {
+                consumers.push((did, args, n + 1, *param_ty, contract_args.contains(&n)));
+            }
+        }
+    }
+
+    let mut all: HashSet<MutationUseRelation<'tcx>> = HashSet::new();
+    let mut with_contract: HashSet<MutationUseRelation<'tcx>> = HashSet::new();
+    for &(f, f_args, i, value_ty) in &producers {
+        for &(g, g_args, j, arg_ty, in_contract) in &consumers {
+            if !type_can_provide(arg_ty, value_ty) {
+                continue;
+            }
+            let relation = MutationUseRelation::new(tcx, f, f_args, g, g_args, i, j, in_contract);
+            if in_contract {
+                with_contract.insert(relation);
+            }
+            all.insert(relation);
+        }
+    }
+    (all.len(), with_contract.len())
+}
+
+/// Can a variable of type `value_ty` (or a reference to it) be passed to a
+/// parameter of type `arg_ty`? Mirrors the provider search: at most 3 `&`/`&mut`
+/// layers.
+fn coverage_ratio(covered: usize, total: usize) -> f32 {
+    if total == 0 {
+        0.0
+    } else {
+        covered as f32 / total as f32
+    }
+}
+
+fn type_can_provide<'tcx>(arg_ty: Ty<'tcx>, value_ty: Ty<'tcx>) -> bool {
+    const MAX_REF_DEPTH: usize = 3;
+    let value_ty = TyWrapper::from(value_ty);
+    let mut ty = arg_ty;
+    for _ in 0..=MAX_REF_DEPTH {
+        if TyWrapper::from(ty) == value_ty {
+            return true;
+        }
+        match ty.kind() {
+            TyKind::Ref(_, inner, _) => ty = *inner,
+            _ => return false,
+        }
+    }
+    false
 }
