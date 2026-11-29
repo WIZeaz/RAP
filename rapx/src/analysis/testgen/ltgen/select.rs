@@ -338,6 +338,9 @@ impl<'tcx, 'a, R: Rng> LtGen<'tcx, 'a, R> {
     /// `contract_multiplier = 1 + log2(1 + matched_depends)`;
     ///
     /// `weight = global_penalty * arg_score * contract_multiplier`
+    ///
+    /// When `disable_contract` is set, the multiplier is forced to 1 (match
+    /// counts are still computed and logged).
     fn eligable_actions_with_weights(
         &self,
         builder: &ContextBuilder<'tcx, 'a>,
@@ -388,8 +391,13 @@ impl<'tcx, 'a, R: Rng> LtGen<'tcx, 'a, R> {
                         .collect_vec();
                     let match_count = contract_match_count(builder, &contracts, &contract_args);
                     let base_weight = global_penalty * arg_score;
-                    let multiplier = contract_weight_multiplier(match_count);
-                    let weight = apply_contract_weight(base_weight, match_count);
+                    let scored_matches = if self.config.disable_contract {
+                        0
+                    } else {
+                        match_count
+                    };
+                    let multiplier = contract_weight_multiplier(scored_matches);
+                    let weight = apply_contract_weight(base_weight, scored_matches);
 
                     rap_trace!(
                         "weight of {}: base={:.2}, matches={}, multiplier={:.2}, weight={:.2}",

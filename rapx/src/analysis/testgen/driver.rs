@@ -31,6 +31,9 @@ struct Config {
     pub terminate_on_ub: bool,
     #[serde(default = "default_skip_thresh")]
     pub skip_thresh: usize,
+    /// Ignore contract matches when weighting actions; stats still record them.
+    #[serde(default)]
+    pub disable_contract: bool,
 }
 
 #[derive(Copy, Clone, Debug, Deserialize)]
@@ -247,6 +250,7 @@ pub fn driver_main(tcx: TyCtxt<'_>) -> Result<()> {
     )
     .max_complexity(config.max_complexity)
     .max_iteration(config.max_iteration)
+    .disable_contract(config.disable_contract)
     .build();
 
     ltgen.log_depth_map();
