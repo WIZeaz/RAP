@@ -66,6 +66,10 @@ pub enum AnalysisKind {
         /// Analyze each monomorphic instance resolved by API dependency analysis.
         #[arg(long)]
         mono: bool,
+        /// disable sanitize rules that drop contracts already guaranteed by
+        /// how the pointer value was produced
+        #[arg(long)]
+        disable_sanitize: bool,
         /// dump the report as JSON.
         /// default PATH = `./api_contracts.json`.
         #[arg(

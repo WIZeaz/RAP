@@ -236,9 +236,15 @@ pub fn start_analyzer(tcx: TyCtxt, callback: &RapCallback) {
                     }
                 );
             }
-            AnalysisKind::Contract { glob, dump, mono } => {
-                let mut analyzer =
-                    ApiContractsAnalyzer::new(tcx, glob.clone(), dump.clone()).with_mono(*mono);
+            AnalysisKind::Contract {
+                glob,
+                dump,
+                mono,
+                disable_sanitize,
+            } => {
+                let mut analyzer = ApiContractsAnalyzer::new(tcx, glob.clone(), dump.clone())
+                    .with_mono(*mono)
+                    .with_sanitize(!*disable_sanitize);
                 analyzer.run();
             }
             AnalysisKind::Mutation { glob, dump, mono } => {
