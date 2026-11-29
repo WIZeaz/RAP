@@ -18,7 +18,7 @@ use rustc_middle::ty::{self, Ty, TyCtxt};
 use rustc_type_ir::TypeVisitable;
 use std::collections::{HashMap, HashSet};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CallAction<'tcx> {
     pub node: DepNode<'tcx>,
     pub fn_did: DefId,
@@ -26,7 +26,7 @@ pub struct CallAction<'tcx> {
     pub providers: Vec<Provider>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Provider {
     pub var: Var,
     pub transforms: Vec<TransformKind>,
@@ -65,6 +65,16 @@ impl<'tcx> CallAction<'tcx> {
                 .join(", ")
         )
     }
+}
+
+fn dedup_preserving_order<T: PartialEq>(items: Vec<T>) -> Vec<T> {
+    let mut unique = Vec::with_capacity(items.len());
+    for item in items {
+        if !unique.contains(&item) {
+            unique.push(item);
+        }
+    }
+    unique
 }
 
 fn top_k_idx_by_weight(actions: &[CallAction], weights: &[f32], top_k: usize) -> Vec<usize> {
@@ -327,7 +337,7 @@ impl<'tcx, 'a, R: Rng> LtGen<'tcx, 'a, R> {
             }
         }
 
-        res
+        dedup_preserving_order(res)
     }
 
     /// search all possible next actions, and calculate their weights.
@@ -498,5 +508,36 @@ impl<'tcx, 'a, R: Rng> LtGen<'tcx, 'a, R> {
         let idx = self.rng.borrow_mut().sample(dist);
 
         Some(actions[top_k[idx]].clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Provider, dedup_preserving_order};
+    use crate::analysis::api_dependency::graph::TransformKind;
+    use crate::analysis::testgen::context::Var;
+    use rustc_middle::ty;
+
+    fn provider(mutability: ty::Mutability) -> Provider {
+        Provider {
+            var: Var(1, false),
+            transforms: vec![TransformKind::Ref(mutability)],
+        }
+    }
+
+    #[test]
+    fn dedup_preserves_first_unique_provider_sets() {
+        let borrowed = provider(ty::Mutability::Not);
+        let mut_borrowed = provider(ty::Mutability::Mut);
+        let actions = vec![
+            vec![borrowed.clone()],
+            vec![borrowed.clone()],
+            vec![mut_borrowed.clone()],
+        ];
+
+        assert_eq!(
+            dedup_preserving_order(actions),
+            vec![vec![borrowed], vec![mut_borrowed]]
+        );
     }
 }
