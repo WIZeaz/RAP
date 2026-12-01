@@ -487,6 +487,42 @@ fn test_adg_doc_graph() {
     assert_snapshot!(graph_str);
 }
 
+#[test]
+fn test_testgen_ub_reduce_without_clean() {
+    let fixture = project_path("testgen/ub-reduce");
+    let output = run_with_args("testgen/ub-reduce", TESTGEN_CMD);
+    assert_contain(&output, "this may indicate a UB bug detected");
+    assert_contain(&output, "try reducing line 6...fail :(");
+
+    let poc = fixture.join("testgen/poc/case0");
+    let original = std::fs::read_to_string(poc.join("src/main.rs.orig")).unwrap();
+    let reduced = std::fs::read_to_string(poc.join("src/main.rs")).unwrap();
+    assert!(original.matches("trigger").count() > 1);
+    assert_eq!(reduced.matches("trigger").count(), 1);
+    assert!(reduced.len() < original.len());
+
+    // A fresh target proves that the reduced source, not a stale Miri runner,
+    // still triggers the same UB.
+    let reproduce_target = fixture.join("testgen/target/reproduce");
+    assert!(!reproduce_target.exists());
+    let output = Command::new("cargo")
+        .args(["miri", "run", "--offline"])
+        .current_dir(&poc)
+        .env("CARGO_TARGET_DIR", reproduce_target)
+        .env("MIRIFLAGS", "-Zmiri-ignore-leaks -Zmiri-tree-borrows")
+        .env("RUSTFLAGS", "-Awarnings")
+        .env_remove("RUSTC_WRAPPER")
+        .output()
+        .expect("rerun reduced PoC with Miri");
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_contain(&stderr, "Undefined Behavior");
+    assert_contain(&stderr, "null pointer");
+
+    let _ = std::fs::remove_dir_all(fixture.join("testgen"));
+    let _ = std::fs::remove_file(fixture.join("adg_stats.json"));
+}
+
 fn assert_lifesonar_result(project_path: impl AsRef<Path>) {
     let str = std::fs::read_to_string(project_path.as_ref().join("testgen").join("stats.yaml"))
         .expect("read stats.yaml fail");

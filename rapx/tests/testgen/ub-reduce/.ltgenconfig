@@ -1,0 +1,8 @@
+max_complexity = 4
+max_iteration = 100
+max_run = 1
+mode = "normal"
+override = true
+timeout = 30
+skip_thresh = 0
+terminate_on_ub = true

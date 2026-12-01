@@ -65,7 +65,6 @@ impl PocProject {
             } else {
                 // write file to new content
                 fs::write(&source_path, join_lines_if(&lines, &reserved))?;
-                self.clear_artifact()?;
                 if !self.is_project_still_interesting()? {
                     reserved[end] = true;
                     msg += "fail :(";
@@ -77,7 +76,6 @@ impl PocProject {
             rap_info!("{}", msg);
             end -= 1;
         }
-        self.clear_artifact()?;
 
         // write final source file back
         fs::write(&source_path, join_lines_if(&lines, &reserved))?;

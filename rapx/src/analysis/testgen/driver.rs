@@ -172,6 +172,8 @@ pub fn driver_main(tcx: TyCtxt<'_>) -> Result<()> {
     rap_info!("run on crate: {}", local_crate_name);
 
     let workspace_dir = std::env::current_dir()?.join("testgen");
+    // shortcut: retain case artifacts until testgen is reset; prune them for disk-constrained runs.
+    let target_dir = workspace_dir.join("target");
     let poc_path = workspace_dir.join("poc");
 
     if config.can_override() && fs::exists(&workspace_dir)? {
@@ -308,6 +310,7 @@ pub fn driver_main(tcx: TyCtxt<'_>) -> Result<()> {
             tested_crate_path: (&package_dir).into(),
             project_name: project_name.clone(),
             project_path: project_path.clone(),
+            target_dir: target_dir.clone(),
         };
 
         let project_builder = CargoProjectBuilder::new(project_option).deps(deps);
@@ -345,18 +348,6 @@ pub fn driver_main(tcx: TyCtxt<'_>) -> Result<()> {
         }
 
         writeln!(&mut report_file, "{}", delimeter)?;
-
-        // 6. clear artifact to avoid space waste
-        match project.clear_artifact() {
-            Ok(_) => {}
-            Err(e) => {
-                rap_warn!(
-                    "Fail to clear artifact for {}: {}",
-                    project_path.display(),
-                    e
-                );
-            }
-        }
 
         run_count += 1;
 
