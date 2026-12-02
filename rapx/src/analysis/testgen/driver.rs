@@ -75,6 +75,8 @@ struct Stats {
     num_total: usize,
     num_estimated: usize,
     num_covered: usize,
+    num_hit_q: usize,
+    num_miss_q: usize,
     num_mutation_use: usize,
     num_mutation_use_with_contract: usize,
     num_total_mutation_use: usize,
@@ -271,6 +273,8 @@ pub fn driver_main(tcx: TyCtxt<'_>) -> Result<()> {
 
     let resolver = get_path_resolver(tcx);
     let mut global_stats = Stats::default();
+    let mut csv = csv::Writer::from_path(workspace_dir.join("stats.csv"))?;
+    csv.write_record(STATS_CSV_HEADER)?;
 
     while config.max_run == 0 || run_count < config.max_run {
         // 1. generate context
@@ -281,6 +285,8 @@ pub fn driver_main(tcx: TyCtxt<'_>) -> Result<()> {
         global_stats.num_total = ltgen.state().num_total_api();
         global_stats.num_estimated = ltgen.state().num_estimate_covered_api();
         global_stats.num_covered = ltgen.state().num_global_covered_api();
+        global_stats.num_hit_q = ltgen.state().num_hit_q();
+        global_stats.num_miss_q = ltgen.state().num_miss_q();
         global_stats.num_mutation_use = ltgen.state().num_mutation_use();
         global_stats.num_mutation_use_with_contract =
             ltgen.state().num_mutation_use_with_contract();
@@ -350,6 +356,9 @@ pub fn driver_main(tcx: TyCtxt<'_>) -> Result<()> {
         writeln!(&mut report_file, "{}", delimeter)?;
 
         run_count += 1;
+        dump_stats(&global_stats, &stats_path)?;
+        write_stats_csv_row(&mut csv, run_count, &global_stats)?;
+        csv.flush()?;
 
         if config.terminate_on_ub
             && global_stats
@@ -364,13 +373,77 @@ pub fn driver_main(tcx: TyCtxt<'_>) -> Result<()> {
         }
     }
 
-    // Fold the last evaluation results into the file as well.
-    dump_stats(&global_stats, &stats_path)?;
-
     writeln!(&mut report_file, "{}", ltgen.statistic_str())?;
     rap_info!("report saved to: {}", report_path.display());
 
     Ok(())
+}
+
+const STATS_CSV_HEADER: [&str; 15] = [
+    "run",
+    "num_total",
+    "num_estimated",
+    "num_covered",
+    "num_hit_q",
+    "num_miss_q",
+    "num_mutation_use",
+    "num_mutation_use_with_contract",
+    "num_total_mutation_use",
+    "num_total_mutation_use_with_contract",
+    "success",
+    "ub_detected",
+    "timeout",
+    "compile_failed",
+    "other",
+];
+
+fn write_stats_csv_row(
+    csv: &mut csv::Writer<impl Write>,
+    run: usize,
+    stats: &Stats,
+) -> csv::Result<()> {
+    let count = |result| stats.results.get(&result).copied().unwrap_or_default();
+    csv.serialize((
+        run,
+        stats.num_total,
+        stats.num_estimated,
+        stats.num_covered,
+        stats.num_hit_q,
+        stats.num_miss_q,
+        stats.num_mutation_use,
+        stats.num_mutation_use_with_contract,
+        stats.num_total_mutation_use,
+        stats.num_total_mutation_use_with_contract,
+        count(EvalResult::Success),
+        count(EvalResult::UbDetected),
+        count(EvalResult::Timeout),
+        count(EvalResult::CompileFailed),
+        count(EvalResult::Other),
+    ))
+}
+
+#[cfg(test)]
+mod stats_tests {
+    use super::*;
+
+    #[test]
+    fn csv_keeps_cumulative_snapshots() {
+        let mut csv = csv::Writer::from_writer(Vec::new());
+        csv.write_record(STATS_CSV_HEADER).unwrap();
+        let mut stats = Stats::default();
+        write_stats_csv_row(&mut csv, 1, &stats).unwrap();
+        stats.num_hit_q = 2;
+        stats.num_miss_q = 3;
+        stats.results.insert(EvalResult::Success, 1);
+        write_stats_csv_row(&mut csv, 2, &stats).unwrap();
+
+        let csv = String::from_utf8(csv.into_inner().unwrap()).unwrap();
+        let mut lines = csv.lines();
+        assert_eq!(lines.next().unwrap().split(',').count(), 15);
+        assert_eq!(lines.next(), Some("1,0,0,0,0,0,0,0,0,0,0,0,0,0,0"));
+        assert_eq!(lines.next(), Some("2,0,0,0,2,3,0,0,0,0,1,0,0,0,0"));
+        assert_eq!(lines.next(), None);
+    }
 }
 
 fn dump_stats(stats: &Stats, path: &Path) -> Result<()> {

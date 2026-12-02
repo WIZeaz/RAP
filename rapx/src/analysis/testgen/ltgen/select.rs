@@ -557,6 +557,7 @@ impl<'tcx, 'a, R: Rng> LtGen<'tcx, 'a, R> {
                 candidate.action.pretty_str(self.tcx),
                 candidate.delta_c
             );
+            self.global.num_hit_q += 1;
             return Some(candidate.action.clone());
         }
 
@@ -605,6 +606,7 @@ impl<'tcx, 'a, R: Rng> LtGen<'tcx, 'a, R> {
         let dist = WeightedIndex::new(&weights_top_k).unwrap();
         let idx = self.rng.borrow_mut().sample(dist);
 
+        self.global.num_miss_q += 1;
         Some(candidates[top_k[idx]].action.clone())
     }
 }

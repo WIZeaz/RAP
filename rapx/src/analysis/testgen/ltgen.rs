@@ -110,6 +110,8 @@ fn get_initial_drop_prob() -> f64 {
 
 pub struct GlobalState<'tcx> {
     // covered_api: HashSet<DefId>,
+    num_hit_q: usize,
+    num_miss_q: usize,
     reach_map: HashMap<DepNode<'tcx>, usize>,
     drop_prob: HashMap<DepNode<'tcx>, f64>,
     num_estimated: usize,
@@ -129,6 +131,8 @@ impl<'tcx> GlobalState<'tcx> {
         let (estimated, total) = api_graph.estimate_coverage();
         Self {
             // covered_api: HashSet::new(),
+            num_hit_q: 0,
+            num_miss_q: 0,
             reach_map: HashMap::new(),
             drop_prob: HashMap::new(),
             num_estimated: estimated,
@@ -147,6 +151,14 @@ impl<'tcx> GlobalState<'tcx> {
                 DepNode::Api(did, args) if *count > 0 => Some((*did, *args)),
                 _ => None,
             })
+    }
+
+    pub fn num_hit_q(&self) -> usize {
+        self.num_hit_q
+    }
+
+    pub fn num_miss_q(&self) -> usize {
+        self.num_miss_q
     }
 
     pub fn num_global_covered_api(&self) -> usize {
