@@ -67,6 +67,15 @@ impl<'tcx> CallAction<'tcx> {
     }
 }
 
+/// A candidate call together with the two scores the selector needs:
+/// `weight` for the fallback weighted sampling, `delta_c` for the priority
+/// queue (uncovered contract mutation-use relations it would trigger).
+struct ScoredAction<'tcx> {
+    action: CallAction<'tcx>,
+    weight: f32,
+    delta_c: usize,
+}
+
 fn dedup_preserving_order<T: PartialEq>(items: Vec<T>) -> Vec<T> {
     let mut unique = Vec::with_capacity(items.len());
     for item in items {
@@ -77,9 +86,55 @@ fn dedup_preserving_order<T: PartialEq>(items: Vec<T>) -> Vec<T> {
     unique
 }
 
-fn top_k_idx_by_weight(actions: &[CallAction], weights: &[f32], top_k: usize) -> Vec<usize> {
-    let mut res = (0..actions.len()).collect_vec();
-    res.sort_by(|lhs, rhs| weights[*lhs].partial_cmp(&weights[*rhs]).unwrap().reverse());
+fn sample_accepted_provider<T, R: Rng>(
+    providers: &[T],
+    rng: &mut R,
+    mut accept: impl FnMut(&T) -> bool,
+) -> Option<usize> {
+    let mut candidates = (0..providers.len()).collect_vec();
+    while !candidates.is_empty() {
+        let idx = rng.random_range(0..candidates.len());
+        let provider = candidates.swap_remove(idx);
+        if accept(&providers[provider]) {
+            return Some(provider);
+        }
+    }
+    None
+}
+
+fn count_uncovered_contract_relations<T>(
+    relations: impl IntoIterator<Item = (T, bool)>,
+    mut is_covered: impl FnMut(&T) -> bool,
+) -> usize {
+    relations
+        .into_iter()
+        .filter(|(relation, with_contract)| *with_contract && !is_covered(relation))
+        .count()
+}
+
+fn sample_new_coverage_action<R: Rng>(delta_c: &[usize], rng: &mut R) -> Option<usize> {
+    let queue = delta_c
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &delta)| (delta > 0).then_some(idx))
+        .collect_vec();
+    if queue.is_empty() {
+        return None;
+    }
+    let weights = queue.iter().map(|&idx| delta_c[idx]).collect_vec();
+    let dist = WeightedIndex::new(weights).unwrap();
+    Some(queue[rng.sample(dist)])
+}
+
+fn top_k_idx_by_weight(candidates: &[ScoredAction], top_k: usize) -> Vec<usize> {
+    let mut res = (0..candidates.len()).collect_vec();
+    res.sort_by(|lhs, rhs| {
+        candidates[*lhs]
+            .weight
+            .partial_cmp(&candidates[*rhs].weight)
+            .unwrap()
+            .reverse()
+    });
     res[..top_k.min(res.len())].to_vec()
 }
 
@@ -138,73 +193,69 @@ impl<'tcx, 'a, R: Rng> LtGen<'tcx, 'a, R> {
         let mut args = Vec::with_capacity(8);
 
         let mut select_provider = |providers: &[Provider], is_move| -> bool {
-            const MAX_FAIL_COUNT: usize = 10;
-
             if providers.is_empty() {
                 rap_trace!("no possible providers");
                 return false;
             }
 
-            for _ in 0..MAX_FAIL_COUNT {
-                let idx = self.rng.borrow_mut().random_range(0..providers.len());
-                let provider = &providers[idx];
-                let var = provider.var;
+            let selected =
+                sample_accepted_provider(providers, &mut *self.rng.borrow_mut(), |provider| {
+                    let var = provider.var;
 
-                // if provider is from input, there is no chance to fail
-                if var.is_from_input() {
-                    args.push(provider.clone());
-                    return true;
-                }
-
-                // if the provider is moved before, or we cannot acquire
-                // the ownership of this var, we cannot use this provider
-                if moved_vars.contains(&var) || !builder.test_move_var(var) {
-                    continue;
-                }
-
-                let (mut borrowed, mut mut_borrowed) = self.borrow_from(var, builder);
-
-                // If the API call try to borrow the var itself, we have to make sure we
-                // can acquire the ownership of this var.
-                if let Some(TransformKind::Ref(mutability)) = provider.transforms.first() {
-                    if !builder.test_borrow_var(var, *mutability) {
-                        continue;
+                    // if provider is from input, there is no chance to fail
+                    if var.is_from_input() {
+                        return true;
                     }
-                    if mutability.is_mut() {
-                        mut_borrowed.push(var);
-                    } else {
-                        borrowed.push(var);
+
+                    // if the provider is moved before, or we cannot acquire
+                    // the ownership of this var, we cannot use this provider
+                    if moved_vars.contains(&var) || !builder.test_move_var(var) {
+                        return false;
                     }
-                }
 
-                // a potential immut borrowed var cannot be moved or mut borrowed
-                if borrowed
-                    .iter()
-                    .any(|v| moved_vars.contains(v) || mut_borrowed_vars.contains(v))
-                    // a potential mut borrowed var cannot be moved, borrowed or mut borrowed
-                    || mut_borrowed.iter().any(|v| {
-                        moved_vars.contains(v)
-                            || borrowed_vars.contains(v)
-                            || mut_borrowed_vars.contains(v)
-                    })
-                {
-                    continue;
-                }
+                    let (mut borrowed, mut mut_borrowed) = self.borrow_from(var, builder);
 
-                args.push(provider.clone());
+                    // If the API call try to borrow the var itself, we have to make sure we
+                    // can acquire the ownership of this var.
+                    if let Some(TransformKind::Ref(mutability)) = provider.transforms.first() {
+                        if !builder.test_borrow_var(var, *mutability) {
+                            return false;
+                        }
+                        if mutability.is_mut() {
+                            mut_borrowed.push(var);
+                        } else {
+                            borrowed.push(var);
+                        }
+                    }
 
-                if is_move {
-                    moved_vars.push(var);
-                }
-                mut_borrowed_vars.extend(mut_borrowed);
-                borrowed_vars.extend(borrowed);
+                    // a potential immut borrowed var cannot be moved or mut borrowed
+                    if borrowed
+                        .iter()
+                        .any(|v| moved_vars.contains(v) || mut_borrowed_vars.contains(v))
+                        // a potential mut borrowed var cannot be moved, borrowed or mut borrowed
+                        || mut_borrowed.iter().any(|v| {
+                            moved_vars.contains(v)
+                                || borrowed_vars.contains(v)
+                                || mut_borrowed_vars.contains(v)
+                        })
+                    {
+                        return false;
+                    }
 
-                return true;
+                    if is_move {
+                        moved_vars.push(var);
+                    }
+                    mut_borrowed_vars.extend(mut_borrowed);
+                    borrowed_vars.extend(borrowed);
+                    true
+                });
+
+            if let Some(idx) = selected {
+                args.push(providers[idx].clone());
+                true
+            } else {
+                false
             }
-
-            // test whether static constraint is satisfied
-
-            false
         };
 
         for (providers, is_move) in list_of_providers.iter().zip(is_ty_move) {
@@ -351,13 +402,12 @@ impl<'tcx, 'a, R: Rng> LtGen<'tcx, 'a, R> {
     ///
     /// When `disable_contract` is set, the multiplier is forced to 1 (match
     /// counts are still computed and logged).
-    fn eligable_actions_with_weights(
+    fn scored_candidates(
         &self,
         builder: &ContextBuilder<'tcx, 'a>,
         uniform_dist: bool,
-    ) -> (Vec<CallAction<'tcx>>, Vec<f32>) {
-        let mut actions = Vec::new();
-        let mut weights = Vec::new();
+    ) -> Vec<ScoredAction<'tcx>> {
+        let mut candidates = Vec::new();
 
         for idx in 0..self.api_graph.num_api() {
             let node = self.api_graph.api_node_at(idx);
@@ -371,71 +421,98 @@ impl<'tcx, 'a, R: Rng> LtGen<'tcx, 'a, R> {
                     self.sample_k_eligable_actions(node, fn_did, &generic_args, &builder);
                 let contracts = self.contract_query.query_contracts(fn_did, &generic_args);
 
-                let current_weights = current_actions.iter().map(|action| {
-                    if uniform_dist {
-                        return 1.0;
-                    }
-                    // calculate score for each action
-                    // The arg_score is initialized to 1.0, and then we add the steps for each provider.
-                    let arg_score = action.providers.iter().fold(1.0, |acc, provider| {
-                        acc + builder.step_of(provider.var) as f32
-                    });
-
-                    // FIXME: depth_of sometimes return LARGE_ENOUGH
-                    // let _api_score = self
-                    //     .depth_of(action.node)
-                    //     .expect(&format!("visit unexpected node: {:?}", action.node))
-                    //     as f32;
-
-                    let contract_args = action
-                        .providers
-                        .iter()
-                        .map(|provider| ContractArg {
-                            var: provider.var,
-                            pending_borrows: provider
-                                .transforms
-                                .iter()
-                                .filter(|transform| matches!(transform, TransformKind::Ref(_)))
-                                .count(),
-                        })
-                        .collect_vec();
-                    let match_count = contract_match_count(builder, &contracts, &contract_args);
-                    let base_weight = global_penalty * arg_score;
-                    let scored_matches = if self.config.disable_contract {
+                let current_actions = current_actions
+                    .into_iter()
+                    .map(|action| {
+                    let delta_c = if self.config.disable_contract {
                         0
                     } else {
-                        match_count
+                        // Pending Ref transforms point back to these same use roots.
+                        let call = ApiCall {
+                            fn_did: action.fn_did,
+                            generic_args: action.generic_args,
+                            args: action
+                                .providers
+                                .iter()
+                                .map(|provider| provider.var)
+                                .collect(),
+                        };
+                        let relations = builder.mutation_use_relations(&call, &contracts);
+                        count_uncovered_contract_relations(
+                            relations
+                                .into_iter()
+                                .map(|relation| (relation, relation.with_contract)),
+                            |relation| self.global.is_mutation_use_with_contract_covered(relation),
+                        )
                     };
-                    let multiplier = contract_weight_multiplier(scored_matches);
-                    let weight = apply_contract_weight(base_weight, scored_matches);
+                    let weight = if uniform_dist {
+                        1.0
+                    } else {
+                        // calculate score for each action
+                        // The arg_score is initialized to 1.0, and then we add the steps for each provider.
+                        let arg_score = action.providers.iter().fold(1.0, |acc, provider| {
+                            acc + builder.step_of(provider.var) as f32
+                        });
+
+                        // FIXME: depth_of sometimes return LARGE_ENOUGH
+                        // let _api_score = self
+                        //     .depth_of(action.node)
+                        //     .expect(&format!("visit unexpected node: {:?}", action.node))
+                        //     as f32;
+
+                        let contract_args = action
+                            .providers
+                            .iter()
+                            .map(|provider| ContractArg {
+                                var: provider.var,
+                                pending_borrows: provider
+                                    .transforms
+                                    .iter()
+                                    .filter(|transform| matches!(transform, TransformKind::Ref(_)))
+                                    .count(),
+                            })
+                            .collect_vec();
+                        let match_count = contract_match_count(builder, &contracts, &contract_args);
+                        let base_weight = global_penalty * arg_score;
+                        let scored_matches = if self.config.disable_contract {
+                            0
+                        } else {
+                            match_count
+                        };
+                        let multiplier = contract_weight_multiplier(scored_matches);
+                        let weight = apply_contract_weight(base_weight, scored_matches);
+
+                        rap_trace!(
+                            "weight of {}: base={:.2}, matches={}, multiplier={:.2}, weight={:.2}",
+                            action.pretty_str(self.tcx),
+                            base_weight,
+                            match_count,
+                            multiplier,
+                            weight
+                        );
+
+                        weight
+                    };
 
                     rap_trace!(
-                        "weight of {}: base={:.2}, matches={}, multiplier={:.2}, weight={:.2}",
+                        "{}: {}: delta_C={}",
+                        self.tcx.def_path_str_with_args(fn_did, generic_args),
                         action.pretty_str(self.tcx),
-                        base_weight,
-                        match_count,
-                        multiplier,
-                        weight
+                        delta_c
                     );
 
-                    weight
-                });
+                    ScoredAction {
+                        action,
+                        weight,
+                        delta_c,
+                    }
+                })
+                .collect_vec();
 
-                rap_trace!(
-                    "{}: {}",
-                    self.tcx.def_path_str_with_args(fn_did, generic_args),
-                    current_actions
-                        .iter()
-                        .map(|act| act.pretty_str(self.tcx))
-                        .join(", ")
-                );
-
-                weights.extend(current_weights);
-                actions.extend(current_actions);
+                candidates.extend(current_actions);
             }
         }
-        assert!(actions.len() == weights.len());
-        (actions, weights)
+        candidates
     }
 
     pub fn next_call_action(
@@ -460,13 +537,27 @@ impl<'tcx, 'a, R: Rng> LtGen<'tcx, 'a, R> {
         );
 
         let uniform_dist = utils::is_env_var_exist("TESTGEN_DISABLE_WEIGHT");
-        let (actions, weights) = self.eligable_actions_with_weights(builder, uniform_dist);
+        let candidates = self.scored_candidates(builder, uniform_dist);
 
-        rap_debug!("# eligible actions = {}", actions.len());
+        rap_debug!("# eligible actions = {}", candidates.len());
 
         // No action can do
-        if actions.is_empty() {
+        if candidates.is_empty() {
             return None;
+        }
+
+        let delta_cs = candidates
+            .iter()
+            .map(|candidate| candidate.delta_c)
+            .collect_vec();
+        if let Some(idx) = sample_new_coverage_action(&delta_cs, &mut *self.rng.borrow_mut()) {
+            let candidate = &candidates[idx];
+            rap_debug!(
+                "[priority] select API call: {}, delta_C={}",
+                candidate.action.pretty_str(self.tcx),
+                candidate.delta_c
+            );
+            return Some(candidate.action.clone());
         }
 
         // rap_debug!("raw weights = {:?}", weights);
@@ -474,31 +565,38 @@ impl<'tcx, 'a, R: Rng> LtGen<'tcx, 'a, R> {
         // Softmax
         // weights.iter_mut().for_each(|weight| *weight = weight.exp());
 
-        rap_debug!("weights = {:?}", weights);
-
         rap_trace!(
             "actions, weights: {}",
-            actions
+            candidates
                 .iter()
-                .zip(weights.iter())
-                .map(|(action, weight)| {
-                    format!("{}: {:.2}", action.pretty_str(self.tcx), weight)
+                .map(|candidate| {
+                    format!(
+                        "{}: {:.2}",
+                        candidate.action.pretty_str(self.tcx),
+                        candidate.weight
+                    )
                 })
                 .collect::<Vec<_>>()
                 .join(", ")
         );
 
-        let top_k = top_k_idx_by_weight(&actions, &weights, self.config.top_k);
-        let weights_top_k = top_k.iter().map(|&idx| weights[idx]).collect_vec();
+        let top_k = top_k_idx_by_weight(&candidates, self.config.top_k);
+        let weights_top_k = top_k
+            .iter()
+            .map(|&idx| candidates[idx].weight)
+            .collect_vec();
 
         rap_trace!(
             "(top_k) actions, weights: {}",
             top_k
                 .iter()
                 .map(|&idx| {
-                    let action = &actions[idx];
-                    let weight = &weights[idx];
-                    format!("{}: {:.2}", action.pretty_str(self.tcx), weight)
+                    let candidate = &candidates[idx];
+                    format!(
+                        "{}: {:.2}",
+                        candidate.action.pretty_str(self.tcx),
+                        candidate.weight
+                    )
                 })
                 .collect::<Vec<_>>()
                 .join(", ")
@@ -507,13 +605,16 @@ impl<'tcx, 'a, R: Rng> LtGen<'tcx, 'a, R> {
         let dist = WeightedIndex::new(&weights_top_k).unwrap();
         let idx = self.rng.borrow_mut().sample(dist);
 
-        Some(actions[top_k[idx]].clone())
+        Some(candidates[top_k[idx]].action.clone())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Provider, dedup_preserving_order};
+    use super::{
+        Provider, count_uncovered_contract_relations, dedup_preserving_order,
+        sample_accepted_provider, sample_new_coverage_action,
+    };
     use crate::analysis::api_dependency::graph::TransformKind;
     use crate::analysis::testgen::context::Var;
     use rustc_middle::ty;
@@ -539,5 +640,36 @@ mod tests {
             dedup_preserving_order(actions),
             vec![vec![borrowed], vec![mut_borrowed]]
         );
+    }
+
+    #[test]
+    fn rejected_providers_are_not_sampled_twice() {
+        let providers = [0, 1, 2];
+        let mut visited = Vec::new();
+
+        let selected = sample_accepted_provider(&providers, &mut rand::rng(), |provider| {
+            visited.push(*provider);
+            false
+        });
+
+        assert_eq!(selected, None);
+        visited.sort_unstable();
+        assert_eq!(visited, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn delta_c_ignores_covered_and_non_contract_relations() {
+        let relations = [(1, true), (2, true), (3, false), (4, true)];
+        let covered = |relation: &i32| *relation == 1;
+
+        assert_eq!(count_uncovered_contract_relations(relations, covered), 2);
+    }
+
+    #[test]
+    fn q_only_samples_actions_with_new_contract_coverage() {
+        let rng = &mut rand::rng();
+
+        assert_eq!(sample_new_coverage_action(&[0, 2, 0], rng), Some(1));
+        assert_eq!(sample_new_coverage_action(&[0, 0], rng), None);
     }
 }

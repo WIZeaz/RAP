@@ -168,6 +168,10 @@ impl<'tcx> GlobalState<'tcx> {
         self.mutation_uses.insert(relation);
     }
 
+    fn is_mutation_use_with_contract_covered(&self, relation: &MutationUseRelation<'tcx>) -> bool {
+        self.mutation_uses_with_contract.contains(relation)
+    }
+
     pub fn num_mutation_use(&self) -> usize {
         self.mutation_uses.len()
     }
