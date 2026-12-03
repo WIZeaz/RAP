@@ -66,22 +66,20 @@ impl<'tcx> SanitizeCx<'tcx> {
         )
     }
 
-    /// Instantiate a place into the query frame. The array/slice
-    /// element-range rule needs it for `Len(source)`.
-    fn inst_place(&self, p: Place<'tcx>) -> Place<'tcx> {
-        self.tcx.instantiate_and_normalize_erasing_regions(
-            self.generic_args,
-            self.typing_env,
-            EarlyBinder::bind(self.tcx, p),
-        )
+    // Contract projections already carry root-frame field types; only the local declaration is raw MIR.
+    fn place_ty(&self, place: &Place<'tcx>) -> Ty<'tcx> {
+        let base = self.inst_ty(self.body.local_decls[place.local].ty);
+        place
+            .projection
+            .iter()
+            .fold(rustc_middle::mir::PlaceTy::from_ty(base), |ty, elem| {
+                ty.projection_ty(self.tcx, elem)
+            })
+            .ty
     }
 
-    /// The instantiated referent `T` when `place` has type `&T`/`&mut T`.
-    /// MIR local types live in the analyzed body's generic frame; instantiate
-    /// into the current query frame before comparing with contract types.
     fn reference_referent(&self, place: &Place<'tcx>) -> Option<Ty<'tcx>> {
-        let ty = place.ty(&self.body.local_decls, self.tcx).ty;
-        match self.inst_ty(ty).kind() {
+        match self.place_ty(place).kind() {
             TyKind::Ref(_, referent, _) => Some(*referent),
             _ => None,
         }
@@ -103,7 +101,7 @@ impl<'tcx> SanitizeCx<'tcx> {
             }),
             TyKind::Slice(elem) => Some(ElementSource::Slice {
                 elem: *elem,
-                len: CNumExpr::Len(Box::new(CNumExpr::Place(self.inst_place(*source)))),
+                len: CNumExpr::Len(Box::new(CNumExpr::Place(*source))),
             }),
             _ => None,
         }
@@ -181,20 +179,25 @@ fn sanitize_final_contract<'tcx>(
         | ApiContractKind::Align { ptr, .. } => ptr,
         ApiContractKind::ValidNum { .. } => return None,
     };
-    // Address-of convention: the pointer expression still IS a reference
-    // place (`r`, `s.f`, `(*s).f`), possibly behind Field/Deref projections.
-    let CNumExpr::Place(place) = ptr else {
+    let source = match ptr {
+        CNumExpr::Place(place) => {
+            if matches!(kind, ApiContractKind::NonNull { .. }) && nonnull_type_invariant(cx, place)
+            {
+                return Some(SanitizeReason::NonNullTypeInvariant);
+            }
+            *place
+        }
+        CNumExpr::AddrOf { place, .. } => reference_deref_source(cx, place)?,
+        _ => return None,
+    };
+    let TyKind::Ref(_, referent, _) = cx.place_ty(&source).kind() else {
         return None;
     };
-    if matches!(kind, ApiContractKind::NonNull { .. }) && nonnull_type_invariant(cx, place) {
-        return Some(SanitizeReason::NonNullTypeInvariant);
-    }
-    let referent = cx.reference_referent(place)?;
-    reference_verdict(cx, kind, ptr, referent, place)
+    reference_verdict(cx, kind, ptr, *referent, &source)
 }
 
 fn nonnull_type_invariant<'tcx>(cx: &SanitizeCx<'tcx>, place: &Place<'tcx>) -> bool {
-    let ty = cx.inst_ty(place.ty(&cx.body.local_decls, cx.tcx).ty);
+    let ty = cx.place_ty(place);
     if is_std_nonnull(cx, ty) {
         return true;
     }
@@ -317,6 +320,6 @@ pub(crate) fn reference_deref_source<'tcx>(
         local: place.local,
         projection: cx.tcx.mk_place_elems(prefix),
     };
-    let ty = prefix.ty(&cx.body.local_decls, cx.tcx).ty;
+    let ty = cx.place_ty(&prefix);
     ty.is_ref().then_some(prefix)
 }

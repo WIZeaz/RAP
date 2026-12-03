@@ -139,12 +139,7 @@ pub unsafe fn use_pick(a: *mut u8, b: *mut u8, c: bool) {
 
 /// Permuted operands make a whole-contract `instantiate_args` observably
 /// wrong: caller `len` is Local(2) and collides with callee arg 2.
-pub unsafe fn use_pick_len<'a>(
-    a: *mut u8,
-    len: usize,
-    b: *mut u8,
-    c: bool,
-) -> &'a [u8] {
+pub unsafe fn use_pick_len<'a>(a: *mut u8, len: usize, b: *mut u8, c: bool) -> &'a [u8] {
     let q = pick_ptr(b, a, c);
     unsafe { core::slice::from_raw_parts(q, len) }
 }
@@ -172,13 +167,18 @@ pub unsafe fn use_node_ptr(n: &mut Node) {
     unsafe { core::ptr::write(p, 0) };
 }
 
-pub fn id_pair(s: Pair) -> Pair {
+pub struct PointerPair {
+    pub a: *mut u8,
+    pub b: u8,
+}
+
+pub fn id_pair(s: PointerPair) -> PointerPair {
     s
 }
 
-pub unsafe fn use_id_pair(s: Pair) {
-    let mut q = id_pair(s);
-    unsafe { core::ptr::write(core::ptr::addr_of_mut!(q.a), 0u8) };
+pub unsafe fn use_id_pair(s: PointerPair) {
+    let q = id_pair(s);
+    unsafe { core::ptr::write(q.a, 0u8) };
 }
 
 pub fn inc_len(n: usize) -> usize {
@@ -259,11 +259,7 @@ pub unsafe fn use_same_place<'a>(a: *mut u8, b: *mut u8, c: bool) -> &'a [u8] {
 
 /// Unsupported indexed operands still contribute both their supported base
 /// prefix and the index local to a degraded contract's dependencies.
-pub unsafe fn use_indexed_len<'a>(
-    p: *const u8,
-    data: &[usize; 4],
-    idx: usize,
-) -> &'a [u8] {
+pub unsafe fn use_indexed_len<'a>(p: *const u8, data: &[usize; 4], idx: usize) -> &'a [u8] {
     let len = data[idx];
     unsafe { core::slice::from_raw_parts(p, len) }
 }
@@ -312,11 +308,7 @@ unsafe fn opaque_len_callee<'a>(p: *const u8, n: usize) -> &'a [u8] {
 /// The formal length is dependency-only in the partial callee contract. An
 /// indexed actual cannot enter `CNumExpr`, but its base and index must still
 /// survive as caller dependencies.
-pub unsafe fn use_indexed_actual<'a>(
-    p: *const u8,
-    data: &[usize; 4],
-    idx: usize,
-) -> &'a [u8] {
+pub unsafe fn use_indexed_actual<'a>(p: *const u8, data: &[usize; 4], idx: usize) -> &'a [u8] {
     unsafe { opaque_len_callee(p, data[idx]) }
 }
 
@@ -391,6 +383,15 @@ pub struct PackedU64 {
 pub unsafe fn packed_field_addr<'a>(s: &'a PackedU64) -> &'a [u64] {
     let p = &raw const (*s).f;
     unsafe { core::slice::from_raw_parts(p, 1) }
+}
+
+#[repr(packed)]
+pub struct PackedRef<'a> {
+    pub f: &'a u64,
+}
+
+pub unsafe fn packed_ref_field_addr<'a>(s: &PackedRef<'a>) -> &'a u64 {
+    unsafe { core::ptr::read(&raw const (*s).f) }
 }
 
 fn ref_read_generic<T>(r: &T) -> T {

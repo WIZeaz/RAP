@@ -3,20 +3,91 @@
 use rustc_hash::FxHashSet;
 use rustc_hir::def_id::DefId;
 use rustc_middle::mir::{
-    BasicBlock, Body, Local, Location, Operand, Place, PlaceElem, Rvalue, Statement, StatementKind,
-    Terminator, TerminatorKind,
+    BasicBlock, Body, BorrowKind, Local, Location, Operand, Place, PlaceElem, RawPtrKind, Rvalue,
+    Statement, StatementKind, Terminator, TerminatorKind,
 };
 use rustc_middle::ty::{self, EarlyBinder, GenericArgsRef, TyCtxt, TypingEnv};
+
+pub(crate) fn instantiate_contract_types<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    args: GenericArgsRef<'tcx>,
+    env: TypingEnv<'tcx>,
+    contract: &ApiContract<'tcx>,
+) -> ApiContract<'tcx> {
+    let place = |p: Place<'tcx>| {
+        tcx.instantiate_and_normalize_erasing_regions(args, env, EarlyBinder::bind(tcx, p))
+    };
+    let ty = |t: ty::Ty<'tcx>| {
+        tcx.instantiate_and_normalize_erasing_regions(args, env, EarlyBinder::bind(tcx, t))
+    };
+    let mut contract = contract.clone();
+    contract.kind = contract
+        .kind
+        .map_exprs_tys(&mut |e| Some(map_expr_types(e, &place, &ty)), &mut |t| {
+            ty(t)
+        })
+        .unwrap();
+    contract.depends = contract.depends.into_iter().map(place).collect();
+    contract
+}
+
+fn map_expr_types<'tcx>(
+    expr: &CNumExpr<'tcx>,
+    place: &impl Fn(Place<'tcx>) -> Place<'tcx>,
+    ty: &impl Fn(ty::Ty<'tcx>) -> ty::Ty<'tcx>,
+) -> CNumExpr<'tcx> {
+    match expr {
+        CNumExpr::Place(p) => CNumExpr::Place(place(*p)),
+        CNumExpr::AddrOf { place: p, kind } => CNumExpr::AddrOf {
+            place: place(*p),
+            kind: *kind,
+        },
+        CNumExpr::Depend(ps) => CNumExpr::Depend(ps.iter().copied().map(place).collect()),
+        CNumExpr::SizeOf(t) => CNumExpr::SizeOf(ty(*t)),
+        CNumExpr::AlignOf(t) => CNumExpr::AlignOf(ty(*t)),
+        CNumExpr::Len(x) => CNumExpr::Len(Box::new(map_expr_types(x, place, ty))),
+        CNumExpr::Binary { op, lhs, rhs } => CNumExpr::Binary {
+            op: *op,
+            lhs: Box::new(map_expr_types(lhs, place, ty)),
+            rhs: Box::new(map_expr_types(rhs, place, ty)),
+        },
+        _ => expr.clone(),
+    }
+}
 use rustc_mir_dataflow::fmt::DebugWithContext;
 use rustc_mir_dataflow::{Analysis, Backward, JoinSemiLattice};
 
 use super::contract::{
-    ApiContract, ApiContractKind, ApiContracts, CNumExpr, Incompleteness, expr_dependencies,
-    kind_dependencies,
+    AddrKind, ApiContract, ApiContractKind, ApiContracts, CNumExpr, Incompleteness,
+    expr_dependencies, kind_dependencies,
 };
 use super::query::ContractQuery;
 use super::sanitize::{self, SanitizeCx, SanitizeFact};
-use crate::analysis::mutation::summary::{MutationSummary, ValueSet, canonical_depend};
+use crate::analysis::mutation::summary::{
+    MAX_EXPR_DEPTH, MutationSummary, ValueSet, canonical_depend, expr_depth,
+};
+
+fn bound_contract<'tcx>(
+    mut contract: ApiContract<'tcx>,
+    flags: &mut Incompleteness,
+) -> ApiContract<'tcx> {
+    contract.kind = contract
+        .kind
+        .map_exprs_tys(
+            &mut |expr| {
+                if expr_depth(expr) > MAX_EXPR_DEPTH {
+                    contract.depends.extend(expr_dependencies(expr));
+                    flags.partial_contract = true;
+                    Some(CNumExpr::InternalLocal)
+                } else {
+                    Some(expr.clone())
+                }
+            },
+            &mut |ty| ty,
+        )
+        .unwrap();
+    contract
+}
 
 /// Cap on projection-chain length after substitution: bounds the contract
 /// universe so loop-carried substitution (`_3=_4; _4=_3`) cannot diverge.
@@ -152,11 +223,8 @@ fn rvalue_dependencies<'tcx>(tcx: TyCtxt<'tcx>, rvalue: &Rvalue<'tcx>) -> FxHash
 pub(crate) enum Replacement<'tcx> {
     /// Plain value/place copy (`_3 = _1`, casts, penetration templates).
     Place(Place<'tcx>),
-    /// A (re)borrow `_3 = &X` / `&raw X`: a contract on `_3` with a leading
-    /// `Deref` cancels the borrow (`*(&X) ≡ X`); without a leading `Deref`
-    /// the contract talks about the address value itself, so `_3 ≡ X` under
-    /// the address-of convention.
-    BorrowOf(Place<'tcx>),
+    /// A leading dereference cancels the borrow; a bare use keeps the address.
+    BorrowOf(Place<'tcx>, AddrKind),
     /// A scalar constant.
     Const(u128),
     /// A slice length read `_3 = s.len()`: the value `Len(s)`.
@@ -201,7 +269,7 @@ fn subst_contract_local<'tcx>(
                 Replacement::Len(src) if p.projection.is_empty() => {
                     depends.insert(*src);
                 }
-                Replacement::Place(src) | Replacement::BorrowOf(src) | Replacement::Len(src) => {
+                Replacement::Place(src) | Replacement::BorrowOf(src, _) | Replacement::Len(src) => {
                     // Projection caps and unrepresentable borrow shapes are not
                     // evidence of independence. Keep both sides conservatively;
                     // temporary bases are filtered or reduced later.
@@ -230,7 +298,7 @@ fn subst_place_local<'tcx>(
     }
     let (src_proj, rest): (&[PlaceElem<'tcx>], &[PlaceElem<'tcx>]) = match replacement {
         Replacement::Place(src) => (src.projection, p.projection),
-        Replacement::BorrowOf(src) => match p.projection.split_first() {
+        Replacement::BorrowOf(src, _) => match p.projection.split_first() {
             // `*(&X).rest` ≡ `X.rest`: cancel one leading Deref.
             Some((PlaceElem::Deref, rest)) => (src.projection, rest),
             // Address-of convention: the borrow's address value is the
@@ -262,7 +330,7 @@ fn subst_place_local<'tcx>(
     let elems: Vec<PlaceElem<'tcx>> = src_proj.iter().chain(rest.iter()).copied().collect();
     Some(Place {
         local: match replacement {
-            Replacement::Place(src) | Replacement::BorrowOf(src) => src.local,
+            Replacement::Place(src) | Replacement::BorrowOf(src, _) => src.local,
             Replacement::Const(_) | Replacement::Len(_) => unreachable!(),
         },
         projection: tcx.mk_place_elems(&elems),
@@ -289,10 +357,24 @@ fn subst_expr_local<'tcx>(
                 }
                 CNumExpr::Len(Box::new(CNumExpr::Place(*src)))
             }
+            Replacement::BorrowOf(src, kind)
+                if p.local == target
+                    && p.projection.is_empty()
+                    && !matches!(&src.projection[..], [PlaceElem::Deref]) =>
+            {
+                CNumExpr::AddrOf {
+                    place: *src,
+                    kind: *kind,
+                }
+            }
             _ => CNumExpr::Place(subst_place_local(tcx, p, target, replacement)?),
         },
         CNumExpr::AddrOf { place, kind } => CNumExpr::AddrOf {
-            place: subst_place_local(tcx, place, target, replacement)?,
+            place: if place.local == target && !place.projection.contains(&PlaceElem::Deref) {
+                *place // A local's storage address does not depend on its assigned value.
+            } else {
+                subst_place_local(tcx, place, target, replacement)?
+            },
             kind: *kind,
         },
         CNumExpr::Depend(places) => {
@@ -524,7 +606,7 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
     /// Resolve a call's func operand to `(callee_def_id, callee_args)` with
     /// the callee's generic args already instantiated into this caller's
     /// generic context.
-    fn resolve_callee(&self, func: &Operand<'tcx>) -> Option<(DefId, GenericArgsRef<'tcx>)> {
+    fn declared_callee(&self, func: &Operand<'tcx>) -> Option<(DefId, GenericArgsRef<'tcx>)> {
         let (def_id, raw_args) = match func {
             Operand::Constant(c) => match c.ty().kind() {
                 ty::FnDef(def_id, args) => (*def_id, *args),
@@ -543,6 +625,26 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
         Some((def_id, callee_args))
     }
 
+    fn resolve_callee(
+        &self,
+        (def_id, callee_args): (DefId, GenericArgsRef<'tcx>),
+    ) -> Option<(DefId, GenericArgsRef<'tcx>)> {
+        if self
+            .tcx
+            .opt_associated_item(def_id)
+            .is_some_and(|item| item.trait_container(self.tcx).is_some())
+        {
+            let instance =
+                ty::Instance::try_resolve(self.tcx, self.typing_env, def_id, callee_args)
+                    .ok()??;
+            let ty::InstanceKind::Item(def_id) = instance.def else {
+                return None;
+            };
+            return Some((def_id, instance.args));
+        }
+        Some((def_id, callee_args))
+    }
+
     fn sanitize_nonnull_getter(&self, state: &mut ContractDomain<'tcx>, block: BasicBlock) {
         if !self.query.sanitize {
             return;
@@ -556,7 +658,7 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
         if !destination.projection.is_empty() {
             return;
         }
-        let Some((callee, _)) = self.resolve_callee(func) else {
+        let Some((callee, _)) = self.declared_callee(func) else {
             return;
         };
         if Some(callee) != crate::def_id::nonnull_as_ptr() {
@@ -596,7 +698,7 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
         if !destination.projection.is_empty() {
             return;
         }
-        let Some((callee, _)) = self.resolve_callee(func) else {
+        let Some((callee, _)) = self.declared_callee(func) else {
             return;
         };
         let is_as_ptr = Some(callee) == crate::def_id::slice_as_ptr()
@@ -644,7 +746,10 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
         else {
             return false;
         };
-        let Some((callee, callee_args)) = self.resolve_callee(func) else {
+        let Some((callee, callee_args)) = self
+            .declared_callee(func)
+            .and_then(|target| self.resolve_callee(target))
+        else {
             return false;
         };
         // Partial writes are not transferred; the kill path degrades them.
@@ -660,12 +765,16 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
             return true;
         }
         let operands: Vec<Option<CNumExpr<'tcx>>> =
-            args.iter().map(|a| operand_to_cexpr(&a.node)).collect();
+            args.iter().map(|a| self.local_operand(&a.node)).collect();
         let mut all_operand_deps = FxHashSet::default();
         for arg in args {
             insert_operand_dependency(self.tcx, &arg.node, &mut all_operand_deps);
         }
 
+        let all_operand_deps = all_operand_deps
+            .into_iter()
+            .map(|p| self.local_place(p))
+            .collect();
         // Mutation-driven transfer. Untransferable value identities degrade
         // to `InternalLocal` in place (never a may-set substitution).
         let summary =
@@ -689,7 +798,11 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
                 callee_args,
                 &all_operand_deps,
             );
-            new_set.extend(transferred);
+            new_set.extend(
+                transferred
+                    .into_iter()
+                    .map(|c| bound_contract(c, &mut state.flags)),
+            );
             unknown_return |= unknown;
         }
         state.set = new_set;
@@ -967,7 +1080,7 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
         for c in state.set.drain() {
             match subst_contract_local(tcx, &c, dst_local, replacement) {
                 Some(nc) => {
-                    new_set.insert(nc);
+                    new_set.insert(bound_contract(nc, &mut state.flags));
                 }
                 None => state.flags.unresolved_local = true,
             }
@@ -991,7 +1104,7 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
         let mut new_set = FxHashSet::default();
         for c in state.set.drain() {
             match subst_contract_local(tcx, &c, dst_local, replacement) {
-                Some(nc) => new_set.insert(nc),
+                Some(nc) => new_set.insert(bound_contract(nc, &mut state.flags)),
                 None => new_set.insert(c),
             };
         }
@@ -1087,7 +1200,10 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
             return;
         };
         let (dst, rvalue) = &**assign;
-        let sources = rvalue_dependencies(self.tcx, rvalue);
+        let sources = rvalue_dependencies(self.tcx, rvalue)
+            .into_iter()
+            .map(|p| self.local_place(p))
+            .collect();
         if !dst.projection.is_empty() {
             // Partial write: kill contracts on places overlapping the
             // overwritten projection (prefix-compatible); contracts on
@@ -1125,7 +1241,7 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
             }
         }
         let replacement: Option<Replacement<'tcx>> = match rvalue {
-            Rvalue::Use(op, ..) => match operand_to_cexpr(op) {
+            Rvalue::Use(op, ..) => match self.local_operand(op) {
                 Some(CNumExpr::Place(p)) => Some(Replacement::Place(p)),
                 Some(CNumExpr::Const(n)) => Some(Replacement::Const(n)),
                 _ => None,
@@ -1143,10 +1259,24 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
                 }
                 _ => None,
             },
-            Rvalue::Ref(_, _, p) | Rvalue::RawPtr(_, p) | Rvalue::CopyForDeref(p)
-                if projections_supported(p) =>
-            {
-                Some(Replacement::BorrowOf(*p))
+            Rvalue::Ref(_, kind, p) if projections_supported(p) => {
+                let kind = if matches!(kind, BorrowKind::Mut { .. }) {
+                    AddrKind::Mut
+                } else {
+                    AddrKind::Shared
+                };
+                Some(Replacement::BorrowOf(self.local_place(*p), kind))
+            }
+            Rvalue::RawPtr(kind, p) if projections_supported(p) => {
+                let kind = if matches!(kind, RawPtrKind::Mut) {
+                    AddrKind::RawMut
+                } else {
+                    AddrKind::RawConst
+                };
+                Some(Replacement::BorrowOf(self.local_place(*p), kind))
+            }
+            Rvalue::CopyForDeref(p) if projections_supported(p) => {
+                Some(Replacement::Place(self.local_place(*p)))
             }
             _ => None,
         };
@@ -1172,13 +1302,13 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
         let TerminatorKind::Call { func, args, .. } = &terminator.kind else {
             return;
         };
-        let Some((callee, callee_args)) = self.resolve_callee(func) else {
+        let Some(callee_contracts) = self.declared_callee(func).and_then(|target| {
+            self.query
+                .query_call_contracts(target, self.typing_env, || self.resolve_callee(target))
+        }) else {
             state.flags.indirect_call = true;
             return;
         };
-        let callee_contracts = self
-            .query
-            .query_contracts_in(callee, callee_args, self.typing_env);
         // Propagate flags upward.
         state.flags.recursion |= callee_contracts.flags.recursion;
         state.flags.indirect_call |= callee_contracts.flags.indirect_call;
@@ -1188,38 +1318,18 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
         state.flags.partial_contract |= callee_contracts.flags.partial_contract;
 
         let operands: Vec<Option<CNumExpr<'tcx>>> =
-            args.iter().map(|a| operand_to_cexpr(&a.node)).collect();
+            args.iter().map(|a| self.local_operand(&a.node)).collect();
         let mut actual_deps = FxHashSet::default();
         for arg in args {
             insert_operand_dependency(self.tcx, &arg.node, &mut actual_deps);
         }
+        let actual_deps = actual_deps
+            .into_iter()
+            .map(|p| self.local_place(p))
+            .collect();
         for c in &callee_contracts.contracts {
-            // Instantiate types (incl. Tys embedded in place projections) with
-            // the call-site (callee) args: callee contracts may carry the
-            // callee's own generic params (e.g. from JSON leaf annotations),
-            // and `callee_args` is their replacement source already expressed
-            // in this caller's context.
-            let Some(instantiated) = c
-                .kind
-                .map_exprs_tys(&mut |e| Some(self.inst_expr(callee_args, e)), &mut |t| {
-                    self.inst_ty(callee_args, t)
-                })
-            else {
-                continue; // inst_expr never fails today
-            };
-            let depends = c
-                .depends
-                .iter()
-                .map(|p| self.inst_place(callee_args, p))
-                .collect();
-            let c = ApiContract {
-                kind: instantiated,
-                depends,
-                origin: c.origin.clone(),
-                provenance: c.provenance.clone(),
-            };
-            // Simultaneous arg substitution (see Global Constraints).
-            let Some(mut substituted) = instantiate_args(self.tcx, &c, &operands, &actual_deps)
+            // The queried summary is already in the root caller's type frame.
+            let Some(mut substituted) = instantiate_args(self.tcx, c, &operands, &actual_deps)
             else {
                 state.flags.unresolved_local = true;
                 continue;
@@ -1229,8 +1339,18 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
                 .provenance
                 .path
                 .insert(0, (self.def_id, location));
-            state.set.insert(substituted);
+            state
+                .set
+                .insert(bound_contract(substituted, &mut state.flags));
         }
+    }
+
+    fn local_place(&self, p: Place<'tcx>) -> Place<'tcx> {
+        self.inst_place(self.generic_args, &p)
+    }
+
+    fn local_operand(&self, operand: &Operand<'tcx>) -> Option<CNumExpr<'tcx>> {
+        operand_to_cexpr(operand).map(|expr| self.inst_expr(self.generic_args, &expr))
     }
 
     fn inst_ty(&self, args: GenericArgsRef<'tcx>, t: ty::Ty<'tcx>) -> ty::Ty<'tcx> {

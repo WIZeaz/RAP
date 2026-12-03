@@ -1,7 +1,8 @@
-
 fn assert_any(output: &str, patterns: &[&str], msg: &str, full: &str) {
     for p in patterns {
-        if output.contains(p) { return; }
+        if output.contains(p) {
+            return;
+        }
     }
     panic!("{}: tried {:?}\nFull output:\n{}", msg, patterns, full);
 }
@@ -10,15 +11,23 @@ fn assert_any(output: &str, patterns: &[&str], msg: &str, full: &str) {
 #[test]
 fn alias_01_mop() {
     let output = run_with_args("analyze/alias_1", CMD_ANALYZE_ALIAS);
-    assert_any(&output, &["(0.0,1)", "(0,1)"],
-        "Missing (0.0,1) or (0,1) for alias_1", &output);
+    assert_any(
+        &output,
+        &["(0.0,1)", "(0,1)"],
+        "Missing (0.0,1) or (0,1) for alias_1",
+        &output,
+    );
 }
 
 #[test]
 fn alias_02_mop() {
     let output = run_with_args("analyze/alias_2", CMD_ANALYZE_ALIAS);
-    assert_any(&output, &["(0.0,1)", "(0,1)"],
-        "Missing (0.0,1) or (0,1) for alias_2", &output);
+    assert_any(
+        &output,
+        &["(0.0,1)", "(0,1)"],
+        "Missing (0.0,1) or (0,1) for alias_2",
+        &output,
+    );
 }
 
 #[test]
@@ -32,71 +41,96 @@ fn alias_04_mop() {
     let output = run_with_args("analyze/alias_4", CMD_ANALYZE_ALIAS);
     let has_either = (output.contains("(0,1.1)") && output.contains("(0,1.0)"))
         || (output.contains("(0,1.0)") && output.contains("(0,1.1)"));
-    assert!(has_either, "Missing alias field variations\nFull output:\n{}", output);
+    assert!(
+        has_either,
+        "Missing alias field variations\nFull output:\n{}",
+        output
+    );
 }
 
 #[test]
 fn alias_05_mop() {
     let output = run_with_args("analyze/alias_5", CMD_ANALYZE_ALIAS);
-    assert_any(&output, &["(0.0,1.0)", "(0.0,1)"],
-        "Missing alias for alias_5", &output);
+    assert_any(
+        &output,
+        &["(0.0,1.0)", "(0.0,1)"],
+        "Missing alias for alias_5",
+        &output,
+    );
 }
 
 #[test]
 fn alias_06_mop() {
     let output = run_with_args("analyze/alias_6", CMD_ANALYZE_ALIAS);
-    assert_any(&output, &["(0,1)"],
-        "Missing (0,1) for alias_6", &output);
+    assert_any(&output, &["(0,1)"], "Missing (0,1) for alias_6", &output);
 }
 
 #[test]
 fn alias_07_mop() {
     let output = run_with_args("analyze/alias_7", CMD_ANALYZE_ALIAS);
-    assert_any(&output, &["(0,1)"],
-        "Missing (0,1) for alias_7", &output);
+    assert_any(&output, &["(0,1)"], "Missing (0,1) for alias_7", &output);
 }
 
 #[test]
 fn alias_08_mop() {
     let output = run_with_args("analyze/alias_8", CMD_ANALYZE_ALIAS);
-    assert_any(&output, &["(0,1)", "(0,2)"],
-        "Missing (0,1) or (0,2) for alias_8", &output);
+    assert_any(
+        &output,
+        &["(0,1)", "(0,2)"],
+        "Missing (0,1) or (0,2) for alias_8",
+        &output,
+    );
 }
 
 #[test]
 fn alias_09_mop() {
     let output = run_with_args("analyze/alias_9", CMD_ANALYZE_ALIAS);
-    assert_any(&output, &["(0,1)"],
-        "Missing (0,1) for alias_9", &output);
+    assert_any(&output, &["(0,1)"], "Missing (0,1) for alias_9", &output);
 }
 
 #[test]
 fn alias_10_mop() {
     let output = run_with_args("analyze/alias_10", CMD_ANALYZE_ALIAS);
-    assert_any(&output, &["(0.0,1.0)", "(0.0,1)"],
-        "Missing alias for alias_10", &output);
+    assert_any(
+        &output,
+        &["(0.0,1.0)", "(0.0,1)"],
+        "Missing alias for alias_10",
+        &output,
+    );
 }
 
 #[test]
 fn alias_11_mop() {
     let output = run_with_args("analyze/alias_11", CMD_ANALYZE_ALIAS);
-    assert_any(&output, &["(0.0,1.0)", "(0.0,1)"],
-        "Missing alias for alias_11", &output);
+    assert_any(
+        &output,
+        &["(0.0,1.0)", "(0.0,1)"],
+        "Missing alias for alias_11",
+        &output,
+    );
 }
 
 // ===============Alias(MFP) Analysis Tests==============
 #[test]
 fn alias_01_mfp() {
     let output = run_with_args("analyze/alias_1", CMD_ANALYZE_ALIAS_MFP);
-    assert_any(&output, &["(0.0,1)", "(0,1)"],
-        "Missing (0.0,1) or (0,1) for alias_1", &output);
+    assert_any(
+        &output,
+        &["(0.0,1)", "(0,1)"],
+        "Missing (0.0,1) or (0,1) for alias_1",
+        &output,
+    );
 }
 
 #[test]
 fn alias_02_mfp() {
     let output = run_with_args("analyze/alias_2", CMD_ANALYZE_ALIAS_MFP);
-    assert_any(&output, &["(0.0,1)", "(0,1)"],
-        "Missing (0.0,1) or (0,1) for alias_2", &output);
+    assert_any(
+        &output,
+        &["(0.0,1)", "(0,1)"],
+        "Missing (0.0,1) or (0,1) for alias_2",
+        &output,
+    );
 }
 
 #[test]
@@ -110,56 +144,73 @@ fn alias_04_mfp() {
     let output = run_with_args("analyze/alias_4", CMD_ANALYZE_ALIAS_MFP);
     let has_either = (output.contains("(0,1.1)") && output.contains("(0,1.0)"))
         || (output.contains("(0,1.0)") && output.contains("(0,1.1)"));
-    assert!(has_either, "Missing alias field variations\nFull output:\n{}", output);
+    assert!(
+        has_either,
+        "Missing alias field variations\nFull output:\n{}",
+        output
+    );
 }
 
 #[test]
 fn alias_05_mfp() {
     let output = run_with_args("analyze/alias_5", CMD_ANALYZE_ALIAS_MFP);
-    assert_any(&output, &["(0.0,1.0)", "(0.0,1)"],
-        "Missing alias for alias_5", &output);
+    assert_any(
+        &output,
+        &["(0.0,1.0)", "(0.0,1)"],
+        "Missing alias for alias_5",
+        &output,
+    );
 }
 
 #[test]
 fn alias_06_mfp() {
     let output = run_with_args("analyze/alias_6", CMD_ANALYZE_ALIAS_MFP);
-    assert_any(&output, &["(0,1)"],
-        "Missing (0,1) for alias_6", &output);
+    assert_any(&output, &["(0,1)"], "Missing (0,1) for alias_6", &output);
 }
 
 #[test]
 fn alias_07_mfp() {
     let output = run_with_args("analyze/alias_7", CMD_ANALYZE_ALIAS_MFP);
-    assert_any(&output, &["(0,1)"],
-        "Missing (0,1) for alias_7", &output);
+    assert_any(&output, &["(0,1)"], "Missing (0,1) for alias_7", &output);
 }
 
 #[test]
 fn alias_08_mfp() {
     let output = run_with_args("analyze/alias_8", CMD_ANALYZE_ALIAS_MFP);
-    assert_any(&output, &["(0,1)", "(0,2)"],
-        "Missing (0,1) or (0,2) for alias_8", &output);
+    assert_any(
+        &output,
+        &["(0,1)", "(0,2)"],
+        "Missing (0,1) or (0,2) for alias_8",
+        &output,
+    );
 }
 
 #[test]
 fn alias_09_mfp() {
     let output = run_with_args("analyze/alias_9", CMD_ANALYZE_ALIAS_MFP);
-    assert_any(&output, &["(0,1)"],
-        "Missing (0,1) for alias_9", &output);
+    assert_any(&output, &["(0,1)"], "Missing (0,1) for alias_9", &output);
 }
 
 #[test]
 fn alias_10_mfp() {
     let output = run_with_args("analyze/alias_10", CMD_ANALYZE_ALIAS_MFP);
-    assert_any(&output, &["(0.0,1.0)", "(0.0,1)"],
-        "Missing alias for alias_10", &output);
+    assert_any(
+        &output,
+        &["(0.0,1.0)", "(0.0,1)"],
+        "Missing alias for alias_10",
+        &output,
+    );
 }
 
 #[test]
 fn alias_11_mfp() {
     let output = run_with_args("analyze/alias_11", CMD_ANALYZE_ALIAS_MFP);
-    assert_any(&output, &["(0.0,1.0)", "(0.0,1)"],
-        "Missing alias for alias_11", &output);
+    assert_any(
+        &output,
+        &["(0.0,1.0)", "(0.0,1)"],
+        "Missing alias for alias_11",
+        &output,
+    );
 }
 
 // ===============HeapOwnership Analysis Tests==============
@@ -329,13 +380,19 @@ fn path_false_1_repeat_2() {
 #[test]
 fn init_std_unsound_08_paths() {
     let output = run_with_args("verify_units/init_std_unsound_8", CMD_ANALYZE_PATHS);
-    assert_eq!(path_count_for(&output, "unsound_len_bound_loop_skips_even_indices"), 1);
+    assert_eq!(
+        path_count_for(&output, "unsound_len_bound_loop_skips_even_indices"),
+        1
+    );
 }
 
 #[test]
 fn align_unsound_05_paths() {
     let output = run_with_args("verify_units/align_unsound_5", CMD_ANALYZE_PATHS);
-    assert_eq!(path_count_for(&output, "unsound_iteration_count_can_leave_unaligned"), 4);
+    assert_eq!(
+        path_count_for(&output, "unsound_iteration_count_can_leave_unaligned"),
+        4
+    );
 }
 
 // ===============Range Analysis Tests==============
@@ -531,7 +588,9 @@ fn scan_static_mut() {
 /// next `API: ` header (or end of output). Empty string if the API is absent.
 fn contract_block<'a>(output: &'a str, api: &str) -> &'a str {
     let marker = format!("API: {api}:");
-    let Some(pos) = output.find(&marker) else { return "" };
+    let Some(pos) = output.find(&marker) else {
+        return "";
+    };
     let rest = &output[pos + marker.len()..];
     match rest.find("API: ") {
         Some(end) => &rest[..end],
@@ -550,7 +609,10 @@ fn contract_simple() {
     // The intermediate private function must show up in a provenance path.
     assert_contain(&output, "slice_helper");
     let block = contract_block(&output, "make_slice_via_helper");
-    assert_contain(block, "from: make_slice_via_helper@bb0 -> slice_helper@bb0 -> std::slice::from_raw_parts");
+    assert_contain(
+        block,
+        "from: make_slice_via_helper@bb0 -> slice_helper@bb0 -> std::slice::from_raw_parts",
+    );
 }
 
 #[test]
@@ -626,9 +688,8 @@ fn mono_analysis_does_not_write_adg_stats() {
 fn contract_dump_json() {
     // Delete first: a crashed analyzer must not leave the committed artifact
     // behind to satisfy these assertions.
-    let _ = std::fs::remove_file(
-        project_path("analyze/contract_simple").join("api_contracts.json"),
-    );
+    let _ =
+        std::fs::remove_file(project_path("analyze/contract_simple").join("api_contracts.json"));
     let output = run_with_args("analyze/contract_simple", CMD_ANALYZE_CONTRACT_DUMP);
     // With --dump, the contract report goes to the JSON file only,
     // not to stdout.
@@ -656,9 +717,8 @@ fn contract_dump_json() {
 
 #[test]
 fn contract_dump_json_depends() {
-    let _ = std::fs::remove_file(
-        project_path("analyze/contract_simple").join("api_contracts.json"),
-    );
+    let _ =
+        std::fs::remove_file(project_path("analyze/contract_simple").join("api_contracts.json"));
     let _ = run_with_args("analyze/contract_simple", CMD_ANALYZE_CONTRACT_DUMP);
     let json =
         std::fs::read_to_string(project_path("analyze/contract_simple").join("api_contracts.json"))
@@ -687,7 +747,10 @@ fn contract_dump_json_depends() {
         depends
     };
 
-    assert_eq!(depends("make_slice", "Init(data, u8, len)"), ["data", "len"]);
+    assert_eq!(
+        depends("make_slice", "Init(data, u8, len)"),
+        ["data", "len"]
+    );
     assert_eq!(depends("use_id_pair", "NonNull(s.a)"), ["s.a"]);
     assert_eq!(
         depends("internalized_after_field_write", "Init(?, u8, len)"),
@@ -697,10 +760,7 @@ fn contract_dump_json_depends() {
         depends("internalized_after_int_arith", "Init(?, u8, len)"),
         ["len", "q"]
     );
-    assert_eq!(
-        depends("use_offset_ptr", "Init(?, u8, len)"),
-        ["len", "q"]
-    );
+    assert_eq!(depends("use_offset_ptr", "Init(?, u8, len)"), ["len", "q"]);
     assert_eq!(
         depends("use_precise_then_unknown", "Init(?, u8, len)"),
         ["len", "q"]
@@ -713,10 +773,7 @@ fn contract_dump_json_depends() {
         depends("use_indexed_len", "Init(p, u8, ?)"),
         ["*(data)", "idx", "p"]
     );
-    assert_eq!(
-        depends("use_partial_parent", "Init(p, u8, ?)"),
-        ["p", "s"]
-    );
+    assert_eq!(depends("use_partial_parent", "Init(p, u8, ?)"), ["p", "s"]);
     assert_eq!(
         depends("use_deep_projection", "Init(p, u8, ?)"),
         ["*(d).next.next.next.next", "p"]
@@ -807,9 +864,8 @@ fn contract_partial_write() {
 
 #[test]
 fn contract_dump_json_flags() {
-    let _ = std::fs::remove_file(
-        project_path("analyze/contract_simple").join("api_contracts.json"),
-    );
+    let _ =
+        std::fs::remove_file(project_path("analyze/contract_simple").join("api_contracts.json"));
     let _ = run_with_args("analyze/contract_simple", CMD_ANALYZE_CONTRACT_DUMP);
     let json =
         std::fs::read_to_string(project_path("analyze/contract_simple").join("api_contracts.json"))
@@ -862,7 +918,10 @@ fn contract_call_penetration_vec() {
     assert_not_contain(block, "NonNull(*(v).buf.inner.ptr.pointer)");
     assert_contain(block, "Align(*(v).buf.inner.ptr.pointer, i32)");
     assert_contain(block, "Init(*(v).buf.inner.ptr.pointer, i32, *(v).len)");
-    assert_contain(block, "ValidNum(size_of(i32) Mul *(v).len Le 9223372036854775807)");
+    assert_contain(
+        block,
+        "ValidNum(size_of(i32) Mul *(v).len Le 9223372036854775807)",
+    );
     assert_not_contain(block, "incomplete");
     assert_not_contain(block, "(arg");
 }
@@ -901,7 +960,10 @@ fn contract_sanitize_disable_flag() {
 
     let path = project_path("analyze/contract_simple").join("api_contracts_raw_stats.json");
     let _ = std::fs::remove_file(&path);
-    let _ = run_with_args("analyze/contract_simple", CMD_ANALYZE_CONTRACT_NO_SANITIZE_STATS_DUMP);
+    let _ = run_with_args(
+        "analyze/contract_simple",
+        CMD_ANALYZE_CONTRACT_NO_SANITIZE_STATS_DUMP,
+    );
     let json = std::fs::read_to_string(path).expect("read api_contracts_raw_stats.json fail");
     let report: serde_json::Value = serde_json::from_str(&json).expect("parse contract JSON");
     assert_eq!(report["stats"]["num_sanitize"], 0, "stats: {json}");
@@ -928,7 +990,10 @@ fn contract_dump_stats() {
         .map(|api| api["contracts"].as_array().unwrap().len() as u64)
         .sum();
     assert!(num_sanitize > 0, "fixture must exercise sanitize: {json}");
-    assert_eq!(num_contract, reported, "num_contract must match dump: {json}");
+    assert_eq!(
+        num_contract, reported,
+        "num_contract must match dump: {json}"
+    );
     assert_eq!(report["options"]["sanitize"], true, "options: {json}");
     assert_eq!(report["options"]["mono"], false, "options: {json}");
 }
@@ -977,6 +1042,16 @@ fn contract_sanitize_reference_keeps_unproved() {
     let block = contract_block(&output, "packed_field_addr");
     assert_contain(block, "NonNull(");
     assert_contain(block, "Align(");
+}
+
+#[test]
+fn contract_packed_reference_field_address() {
+    for args in [CMD_ANALYZE_CONTRACT, CMD_ANALYZE_CONTRACT_NO_SANITIZE] {
+        let output = run_with_watchdog("analyze/contract_simple", args);
+        let block = contract_block(&output, "packed_ref_field_addr");
+        assert_contain(block, "Align(&raw const *(s).f,");
+        assert_not_contain(block, "Align(*(s).f,");
+    }
 }
 
 #[test]
@@ -1076,7 +1151,10 @@ fn contract_sanitize_slice_len_depend_json() {
     // vanish with the overwritten length temp.
     assert_eq!(depends("slice_len_depend", "Init(p, u8, ?)"), ["p", "s"]);
     // The non-R3 length reduction keeps both the pointer and the slice.
-    assert_eq!(depends("slice_len_raw_ptr", "Init(p, u8, len(s))"), ["p", "s"]);
+    assert_eq!(
+        depends("slice_len_raw_ptr", "Init(p, u8, len(s))"),
+        ["p", "s"]
+    );
 }
 
 #[test]
@@ -1093,6 +1171,41 @@ fn contract_nested_mutation_env() {
 }
 
 #[test]
+fn contract_permuted_type_arguments() {
+    let output = run_with_watchdog("analyze/contract_nested_env", CMD_ANALYZE_CONTRACT);
+    let block = contract_block(&output, "permuted_type_args");
+    assert_contain(block, "Align(p, B)");
+    assert_not_contain(block, "Align(p, A)");
+}
+
+#[test]
+fn contract_cache_separates_root_typing_environments() {
+    let output = run_with_watchdog("analyze/contract_nested_env", CMD_ANALYZE_CONTRACT);
+    for (api, expected, other) in [
+        ("projection_u16", "u16", "u32"),
+        ("projection_u32", "u32", "u16"),
+    ] {
+        let block = contract_block(&output, api);
+        assert_contain(block, &format!("Align(p, {expected})"));
+        assert_not_contain(block, &format!("Align(p, {other})"));
+    }
+}
+
+#[test]
+fn contract_trait_dispatch_resolves_contract_and_return() {
+    let output = run_with_watchdog("analyze/contract_nested_env", CMD_ANALYZE_CONTRACT);
+    let concrete = contract_block(&output, "concrete_dispatch");
+    assert_contain(concrete, "Align(p, u16)");
+    assert_contain(concrete, "Align(q, u16)");
+    assert_not_contain(concrete, "indirect_call: true");
+    assert_not_contain(concrete, "unknown_return: true");
+
+    let unresolved = contract_block(&output, "unresolved_dispatch");
+    assert_contain(unresolved, "indirect_call: true");
+    assert_not_contain(unresolved, "  contract: ");
+}
+
+#[test]
 fn contract_mutual_recursion_terminates() {
     // `a <-> b` mutual recursion. The Kleene convergence comparison used to be
     // asymmetric (the cached value carried the informational `recursion` flag,
@@ -1100,13 +1213,65 @@ fn contract_mutual_recursion_terminates() {
     // at the bare placeholder and `b`'s loop never converged — the analysis
     // hung. Direct recursion (`rec_slice`) never caught this because the callee
     // reads its own already-flagged entry.
-    let output = run_with_args("analyze/contract_recursion", CMD_ANALYZE_CONTRACT);
+    let output = run_with_watchdog("analyze/contract_recursion", CMD_ANALYZE_CONTRACT);
     assert_contain(&output, "API: a:");
     assert_contain(&output, "API: b:");
     let block = contract_block(&output, "a");
     assert_contain(block, "NonNull(p)");
     assert_contain(block, "recursion: true");
     assert_contain(block, "std::ptr::write");
+}
+
+#[test]
+fn contract_mutual_recursion_matches_single_query() {
+    fn semantics(block: &str) -> std::collections::BTreeSet<&str> {
+        block
+            .lines()
+            .filter(|line| line.starts_with("  contract: ") || line.starts_with("  incomplete: "))
+            .collect()
+    }
+
+    let fixture = "analyze/contract_recursion";
+    let full = run_with_watchdog(fixture, CMD_ANALYZE_CONTRACT);
+    for api in ["a", "b"] {
+        let single = run_with_watchdog(fixture, &["analyze", "contract", "--glob", api]);
+        let block = contract_block(&full, api);
+        assert_contain(block, "Align(p, u8)");
+        assert_contain(block, "Align(q, u16)");
+        assert_contain(block, "recursion: true");
+        assert_eq!(
+            semantics(block),
+            semantics(contract_block(&single, api)),
+            "{api}"
+        );
+    }
+}
+
+#[test]
+fn contract_loop_expression_growth_is_bounded() {
+    let output = run_with_watchdog(
+        "analyze/contract_recursion",
+        &["analyze", "contract", "--glob", "loop_length"],
+    );
+    let block = contract_block(&output, "loop_length");
+    assert_contain(block, "NonNull(p)");
+    assert_contain(block, "Init(p, u8, len)");
+    assert_contain(block, "Init(p, u8, ?)");
+    assert_contain(block, "(partial)");
+    assert_contain(block, "partial_contract: true");
+}
+
+#[test]
+fn contract_depth_cutoff_does_not_poison_shallow_query() {
+    let fixture = "analyze/contract_recursion";
+    let full = run_with_watchdog(fixture, CMD_ANALYZE_CONTRACT);
+    let deep = contract_block(&full, "a_depth_cutoff");
+    assert_contain(deep, "incomplete:");
+    assert_not_contain(deep, "NonNull(p)");
+
+    let shallow = contract_block(&full, "z_depth_shallow");
+    assert_contain(shallow, "NonNull(p)");
+    assert_not_contain(shallow, "incomplete:");
 }
 
 #[test]
@@ -1132,9 +1297,8 @@ fn contract_internalized_unsupported_rvalue_keeps_len() {
 
 #[test]
 fn contract_dump_json_partial_marker() {
-    let _ = std::fs::remove_file(
-        project_path("analyze/contract_simple").join("api_contracts.json"),
-    );
+    let _ =
+        std::fs::remove_file(project_path("analyze/contract_simple").join("api_contracts.json"));
     let _ = run_with_args("analyze/contract_simple", CMD_ANALYZE_CONTRACT_DUMP);
     let json =
         std::fs::read_to_string(project_path("analyze/contract_simple").join("api_contracts.json"))
@@ -1212,9 +1376,8 @@ fn contract_ret_transfer_imprecise_degrades() {
 
 #[test]
 fn contract_dump_json_unknown_return() {
-    let _ = std::fs::remove_file(
-        project_path("analyze/contract_simple").join("api_contracts.json"),
-    );
+    let _ =
+        std::fs::remove_file(project_path("analyze/contract_simple").join("api_contracts.json"));
     let _ = run_with_args("analyze/contract_simple", CMD_ANALYZE_CONTRACT_DUMP);
     let json =
         std::fs::read_to_string(project_path("analyze/contract_simple").join("api_contracts.json"))
@@ -1262,7 +1425,9 @@ fn contract_ret_transfer_simultaneous_identity() {
 /// next `API: ` header (or end of output). Empty string if the API is absent.
 fn mutation_block<'a>(output: &'a str, api: &str) -> &'a str {
     let marker = format!("API: {api}:");
-    let Some(pos) = output.find(&marker) else { return "" };
+    let Some(pos) = output.find(&marker) else {
+        return "";
+    };
     let rest = &output[pos + marker.len()..];
     match rest.find("API: ") {
         Some(end) => &rest[..end],
@@ -1274,9 +1439,14 @@ fn mutation_block<'a>(output: &'a str, api: &str) -> &'a str {
 /// next `"api": "` (or end of file). Empty string if the API is absent.
 fn json_api_block<'a>(json: &'a str, api: &str) -> &'a str {
     let marker = format!("\"api\": \"{api}\"");
-    let Some(pos) = json.find(&marker) else { return "" };
+    let Some(pos) = json.find(&marker) else {
+        return "";
+    };
     let rest = &json[pos..];
-    let end = rest[1..].find("\"api\": \"").map(|i| i + 1).unwrap_or(rest.len());
+    let end = rest[1..]
+        .find("\"api\": \"")
+        .map(|i| i + 1)
+        .unwrap_or(rest.len());
     &rest[..end]
 }
 
@@ -1422,9 +1592,8 @@ fn mutation_mono_uses_pruned_graph() {
 fn mutation_dump_json_creates_file() {
     // Drop any stale dump first (the fixture artifact is committed): the read
     // below must only succeed because the live run recreated the file.
-    let _ = std::fs::remove_file(
-        project_path("analyze/mutation_simple").join("api_mutations.json"),
-    );
+    let _ =
+        std::fs::remove_file(project_path("analyze/mutation_simple").join("api_mutations.json"));
     let output = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION_DUMP);
     assert_not_contain(&output, "Mutation Report:");
     let json =
@@ -1619,10 +1788,9 @@ fn mutation_field_ptr_addr_of() {
 #[test]
 fn mutation_relation_values_in_json() {
     let _ = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION_DUMP);
-    let json = std::fs::read_to_string(
-        project_path("analyze/mutation_simple").join("api_mutations.json"),
-    )
-    .expect("read api_mutations.json fail");
+    let json =
+        std::fs::read_to_string(project_path("analyze/mutation_simple").join("api_mutations.json"))
+            .expect("read api_mutations.json fail");
     assert_contain(&json, "\"value\": \"v\"");
     assert_contain(&json, "\"returns\"");
 }
@@ -1638,10 +1806,9 @@ fn mutation_rebind_param_targets_new_pointee() {
 #[test]
 fn mutation_pointer_copy_not_pointee() {
     let _ = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION_DUMP);
-    let json = std::fs::read_to_string(
-        project_path("analyze/mutation_simple").join("api_mutations.json"),
-    )
-    .expect("read api_mutations.json fail");
+    let json =
+        std::fs::read_to_string(project_path("analyze/mutation_simple").join("api_mutations.json"))
+            .expect("read api_mutations.json fail");
     // `*out = p` copies the pointer value (`p`), never the pointee (7).
     let block = json_api_block(&json, "store_ptr_after_write");
     assert_contain(block, "\"place\": \"*out\"");
@@ -1654,10 +1821,9 @@ fn mutation_pointer_copy_not_pointee() {
 #[test]
 fn mutation_addr_of_resolves_reborrow_chain() {
     let _ = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION_DUMP);
-    let json = std::fs::read_to_string(
-        project_path("analyze/mutation_simple").join("api_mutations.json"),
-    )
-    .expect("read api_mutations.json fail");
+    let json =
+        std::fs::read_to_string(project_path("analyze/mutation_simple").join("api_mutations.json"))
+            .expect("read api_mutations.json fail");
     // `&mut self.a` passes through reborrow temps; the ret fact must name the
     // signature place, not die as `Depend([])`.
     let block = json_api_block(&json, "S::field_ptr_after_write");
@@ -1667,10 +1833,9 @@ fn mutation_addr_of_resolves_reborrow_chain() {
 #[test]
 fn mutation_aggregate_return_fields() {
     let _ = run_with_args("analyze/mutation_simple", CMD_ANALYZE_MUTATION_DUMP);
-    let json = std::fs::read_to_string(
-        project_path("analyze/mutation_simple").join("api_mutations.json"),
-    )
-    .expect("read api_mutations.json fail");
+    let json =
+        std::fs::read_to_string(project_path("analyze/mutation_simple").join("api_mutations.json"))
+            .expect("read api_mutations.json fail");
     // The aggregate return of `make_pair_args` is replayed field-wise through
     // the caller's `*out = p`, not collapsed to one whole-place fact.
     assert_contain(&json, "\"place\": \"out.x\"");

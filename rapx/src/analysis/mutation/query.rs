@@ -15,10 +15,12 @@ use crate::compat::{FxHashMap, FxHashSet};
 /// empty writes + recursion flag (under-approximation, per spec).
 pub const MAX_QUERY_DEPTH: usize = 32;
 
+type QueryKey<'tcx> = (DefId, GenericArgsRef<'tcx>, TypingEnv<'tcx>);
+
 pub(crate) struct MutationQuery<'tcx> {
     pub tcx: TyCtxt<'tcx>,
-    cache: RefCell<FxHashMap<(DefId, GenericArgsRef<'tcx>), Rc<MutationSummary<'tcx>>>>,
-    in_progress: RefCell<FxHashSet<(DefId, GenericArgsRef<'tcx>)>>,
+    cache: RefCell<FxHashMap<QueryKey<'tcx>, Rc<MutationSummary<'tcx>>>>,
+    in_progress: RefCell<FxHashSet<QueryKey<'tcx>>>,
     hit_in_progress: Cell<bool>,
     depth: Cell<usize>,
 }
@@ -57,7 +59,7 @@ impl<'tcx> MutationQuery<'tcx> {
         generic_args: GenericArgsRef<'tcx>,
         typing_env: TypingEnv<'tcx>,
     ) -> Rc<MutationSummary<'tcx>> {
-        let key = (def_id, generic_args);
+        let key = (def_id, generic_args, typing_env);
         if let Some(hit) = self.cache.borrow().get(&key) {
             if self.in_progress.borrow().contains(&key) {
                 self.hit_in_progress.set(true);

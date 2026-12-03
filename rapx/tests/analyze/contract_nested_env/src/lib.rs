@@ -17,11 +17,7 @@ fn return_ptr_after<I>(_it: I, p: *mut u8) -> *mut u8 {
     p
 }
 
-pub unsafe fn consume_and_write<T: IntoIterator<Item = bool>>(
-    t: T,
-    t2: T,
-    p: *mut u8,
-) {
+pub unsafe fn consume_and_write<T: IntoIterator<Item = bool>>(t: T, t2: T, p: *mut u8) {
     t.into_iter().for_each(|_b| {});
     let q = return_ptr_after(t2.into_iter(), p);
     unsafe { core::ptr::write(q, 0) };
@@ -47,3 +43,45 @@ pub unsafe fn root2<T: IntoIterator<Item = bool>>(t: T, p: *mut u8) {
     unsafe { core::ptr::write(q, 0) };
 }
 
+unsafe fn read_first<T: Copy, U>(p: *const T, _unused: *const U) -> T {
+    unsafe { core::ptr::read(p) }
+}
+
+pub unsafe fn permuted_type_args<A, B: Copy>(p: *const B, unused: *const A) -> B {
+    unsafe { read_first::<B, A>(p, unused) }
+}
+
+unsafe fn projection_leaf<T: Iterator>(p: *const T::Item) -> T::Item {
+    unsafe { core::ptr::read(p) }
+}
+
+pub unsafe fn projection_u16<T: Iterator<Item = u16>>(p: *const u16) -> u16 {
+    unsafe { projection_leaf::<T>(p) }
+}
+
+pub unsafe fn projection_u32<T: Iterator<Item = u32>>(p: *const u32) -> u32 {
+    unsafe { projection_leaf::<T>(p) }
+}
+
+pub trait ContractDispatch<T> {
+    unsafe fn forward(p: *const T, q: *const T) -> *const T;
+}
+
+#[derive(Debug)]
+pub struct Dispatch;
+
+impl<T: Copy> ContractDispatch<T> for Dispatch {
+    unsafe fn forward(p: *const T, q: *const T) -> *const T {
+        let _value = unsafe { core::ptr::read(p) };
+        q
+    }
+}
+
+pub unsafe fn concrete_dispatch(p: *const u16, q: *const u16) -> u16 {
+    let r = unsafe { <Dispatch as ContractDispatch<u16>>::forward(p, q) };
+    unsafe { core::ptr::read(r) }
+}
+
+pub unsafe fn unresolved_dispatch<D: ContractDispatch<u16>>(p: *const u16) -> *const u16 {
+    unsafe { D::forward(p, p) }
+}

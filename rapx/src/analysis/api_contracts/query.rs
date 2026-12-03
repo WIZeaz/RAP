@@ -5,16 +5,17 @@
 //! iteration, so the loop's convergence check compares only semantic content
 //! (kind+depends+flags), ignoring provenance (see [`semantically_same`]).
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::{GenericArgsRef, TyCtxt, TypingEnv};
 
 use super::contract::{ApiContracts, Incompleteness, contracts_from_property};
+use super::dataflow::instantiate_contract_types;
 use crate::analysis::mutation::query::MutationQuery;
 use crate::analysis::mutation::summary::canonical_depend;
-use crate::compat::{FxHashMap, FxHashSet};
+use crate::compat::FxHashMap;
 use crate::helpers::mir_utils::is_std_crate_def_id;
 use crate::verify::contract::json::query_json_contracts;
 
@@ -22,13 +23,26 @@ use crate::verify::contract::json::query_json_contracts;
 /// where cache keys never repeat and cycle detection cannot fire.
 pub const MAX_QUERY_DEPTH: usize = 32;
 
+type QueryKey<'tcx> = (DefId, GenericArgsRef<'tcx>, TypingEnv<'tcx>);
+type RoundSummaries<'tcx> = FxHashMap<(QueryKey<'tcx>, usize), Rc<ApiContracts<'tcx>>>;
+
+#[derive(Default)]
+struct RootQuery<'tcx> {
+    // A summary computed with less depth remaining must not mask a shallower query.
+    current: RoundSummaries<'tcx>,
+    previous: RoundSummaries<'tcx>,
+    // Back edges match the instance regardless of depth; each frame tracks (depth, hit).
+    active: FxHashMap<QueryKey<'tcx>, (usize, bool)>,
+    cyclic: bool,
+    truncated: bool,
+}
+
 pub(crate) struct ContractQuery<'tcx> {
     pub tcx: TyCtxt<'tcx>,
-    cache: RefCell<FxHashMap<(DefId, GenericArgsRef<'tcx>), Rc<ApiContracts<'tcx>>>>,
-    in_progress: RefCell<FxHashSet<(DefId, GenericArgsRef<'tcx>)>>,
-    /// Set when a query reads an in-progress entry (i.e. is on a cycle).
-    hit_in_progress: Cell<bool>,
-    depth: Cell<usize>,
+    // Body summaries are shared only for root lookups, where the depth budget is full.
+    cache: RefCell<FxHashMap<QueryKey<'tcx>, Rc<ApiContracts<'tcx>>>>,
+    annotations: RefCell<FxHashMap<QueryKey<'tcx>, Option<Rc<ApiContracts<'tcx>>>>>,
+    root: RefCell<Option<RootQuery<'tcx>>>,
     /// Shared mutation summaries used to transfer call results backward.
     mutation: MutationQuery<'tcx>,
     /// Apply the sanitize rules during the dataflow (see `sanitize`).
@@ -40,9 +54,8 @@ impl<'tcx> ContractQuery<'tcx> {
         Self {
             tcx,
             cache: RefCell::new(FxHashMap::default()),
-            in_progress: RefCell::new(FxHashSet::default()),
-            hit_in_progress: Cell::new(false),
-            depth: Cell::new(0),
+            annotations: RefCell::new(FxHashMap::default()),
+            root: RefCell::new(None),
             mutation: MutationQuery::new(tcx),
             sanitize: true,
         }
@@ -87,97 +100,142 @@ impl<'tcx> ContractQuery<'tcx> {
         generic_args: GenericArgsRef<'tcx>,
         typing_env: TypingEnv<'tcx>,
     ) -> Rc<ApiContracts<'tcx>> {
-        let key = (def_id, generic_args);
-        if let Some(hit) = self.cache.borrow().get(&key) {
-            if self.in_progress.borrow().contains(&key) {
-                self.hit_in_progress.set(true);
-            }
-            return hit.clone();
+        let key = (def_id, generic_args, typing_env);
+        let nested = self.root.borrow().is_some();
+        if nested {
+            return self.query_in_round(key);
         }
-        if self.depth.get() >= MAX_QUERY_DEPTH {
-            return Rc::new(ApiContracts {
-                contracts: Vec::new(),
-                flags: Incompleteness {
-                    recursion: true,
-                    ..Default::default()
-                },
-            });
+        if let Some(hit) = self.cache.borrow().get(&key).cloned() {
+            return hit;
         }
 
-        // Leaf: std/core/alloc with JSON annotations takes priority.
-        if is_std_crate_def_id(self.tcx, def_id) {
-            let props = query_json_contracts(self.tcx, def_id);
-            if !props.is_empty() {
-                let contracts = props
-                    .iter()
-                    .flat_map(|p| contracts_from_property(self.tcx, p, def_id))
-                    .collect();
-                let result = Rc::new(ApiContracts {
-                    contracts,
-                    flags: Incompleteness::default(),
-                });
-                self.cache.borrow_mut().insert(key, result.clone());
-                return result;
+        self.root.replace(Some(RootQuery::default()));
+        let mut result = loop {
+            let result = self.query_in_round(key);
+            let mut root = self.root.borrow_mut();
+            let root = root.as_mut().unwrap();
+            debug_assert!(root.active.is_empty());
+            if !root.cyclic
+                || (root.current.len() == root.previous.len()
+                    && root.current.iter().all(|(key, summary)| {
+                        root.previous
+                            .get(key)
+                            .is_some_and(|old| semantically_same(old, summary))
+                    }))
+            {
+                break result;
             }
-        }
-
-        // No MIR (extern fns etc.): empty.
-        if !self.tcx.is_mir_available(def_id) {
-            let result = Rc::new(ApiContracts::default());
-            self.cache.borrow_mut().insert(key, result.clone());
-            return result;
-        }
-
-        // Kleene iteration from the empty set. Transfers/meets are monotone
-        // (union), so iterating to a fixed point yields the least solution.
-        self.cache
-            .borrow_mut()
-            .insert(key, Rc::new(ApiContracts::default()));
-        self.in_progress.borrow_mut().insert(key);
-        self.depth.set(self.depth.get() + 1);
-        let result = loop {
-            let outer_hit = self.hit_in_progress.replace(false);
-            let mut new = self.analyze_body(def_id, generic_args, typing_env);
-            let hit = self.hit_in_progress.get();
-            self.hit_in_progress.set(outer_hit);
-            // Apply the recursion informational flag BEFORE the convergence
-            // comparison, so the compared value and the cached value go through
-            // the same augmentation. Comparing a flagged cached value against an
-            // unflagged fresh value never converges on multi-function cycles
-            // (A -> B -> A): while B iterates, A's cache entry is still the bare
-            // placeholder (A only updates it after B returns), so B's fresh
-            // result can never acquire the flag its cached copy carries and the
-            // loop spins forever. Direct recursion self-healed only because the
-            // callee reads its own already-flagged entry.
-            if hit {
-                new.flags.recursion = true;
-            }
-            let changed = !semantically_same(self.cache.borrow().get(&key).unwrap(), &new);
-            let new = Rc::new(new);
-            self.cache.borrow_mut().insert(key, new.clone());
-            if !changed || !hit {
-                break new;
-            }
+            root.previous = std::mem::take(&mut root.current);
         };
-        self.depth.set(self.depth.get() - 1);
-        self.in_progress.borrow_mut().remove(&key);
+        let root = self.root.take().unwrap();
+        if root.truncated {
+            Rc::make_mut(&mut result).flags.recursion = true;
+        } else {
+            self.cache.borrow_mut().insert(key, result.clone());
+        }
         result
     }
 
-    /// Intraprocedural backward dataflow over `def_id`'s optimized MIR,
-    /// extracting signature-view contracts at IN[START_BLOCK].
-    ///
-    /// `typing_env` is the env `generic_args` are well-formed in (see
-    /// [`Self::query_contracts_in`]); it — not `def_id`'s own env — is used
-    /// for every instantiation/normalization inside the dataflow.
-    fn analyze_body(
+    pub(crate) fn query_call_contracts(
         &self,
-        def_id: DefId,
-        generic_args: GenericArgsRef<'tcx>,
+        declared: (DefId, GenericArgsRef<'tcx>),
         typing_env: TypingEnv<'tcx>,
-    ) -> ApiContracts<'tcx> {
-        super::dataflow::run_body_dataflow(self, def_id, generic_args, typing_env)
+        resolve: impl FnOnce() -> Option<(DefId, GenericArgsRef<'tcx>)>,
+    ) -> Option<Rc<ApiContracts<'tcx>>> {
+        // JSON annotations are expressed in the declaration's parameter frame.
+        let (def_id, args) = declared;
+        let (callee, callee_args) = if self
+            .annotated_contracts((def_id, args, typing_env))
+            .is_some()
+        {
+            declared
+        } else {
+            resolve()?
+        };
+        Some(self.query_contracts_in(callee, callee_args, typing_env))
     }
+
+    fn query_in_round(&self, key: QueryKey<'tcx>) -> Rc<ApiContracts<'tcx>> {
+        let depth = {
+            let mut root = self.root.borrow_mut();
+            let root = root.as_mut().unwrap();
+            if let Some((depth, recursive)) = root.active.get_mut(&key) {
+                *recursive = true;
+                root.cyclic = true;
+                return root
+                    .previous
+                    .get(&(key, *depth))
+                    .cloned()
+                    .unwrap_or_else(recursive_bottom);
+            }
+            let depth = root.active.len();
+            if depth >= MAX_QUERY_DEPTH {
+                root.truncated = true;
+                return recursive_bottom();
+            }
+            if let Some(hit) = root.current.get(&(key, depth)).cloned() {
+                return hit;
+            }
+            depth
+        };
+
+        if let Some(leaf) = self.annotated_contracts(key) {
+            return leaf;
+        }
+        if !self.tcx.is_mir_available(key.0) {
+            return Rc::new(ApiContracts::default());
+        }
+
+        self.root
+            .borrow_mut()
+            .as_mut()
+            .unwrap()
+            .active
+            .insert(key, (depth, false));
+        let (def_id, generic_args, typing_env) = key;
+        let mut result = super::dataflow::run_body_dataflow(self, def_id, generic_args, typing_env);
+        let mut root = self.root.borrow_mut();
+        let root = root.as_mut().unwrap();
+        let (_, recursive) = root.active.remove(&key).unwrap();
+        result.flags.recursion |= recursive;
+        let result = Rc::new(result);
+        root.current.insert((key, depth), result.clone());
+        result
+    }
+
+    fn annotated_contracts(&self, key: QueryKey<'tcx>) -> Option<Rc<ApiContracts<'tcx>>> {
+        let (def_id, generic_args, typing_env) = key;
+        if !is_std_crate_def_id(self.tcx, def_id) {
+            return None;
+        }
+        if let Some(hit) = self.annotations.borrow().get(&key).cloned() {
+            return hit;
+        }
+        let props = query_json_contracts(self.tcx, def_id);
+        let result = (!props.is_empty()).then(|| {
+            let contracts = props
+                .iter()
+                .flat_map(|p| contracts_from_property(self.tcx, p, def_id))
+                .map(|c| instantiate_contract_types(self.tcx, generic_args, typing_env, &c))
+                .collect();
+            Rc::new(ApiContracts {
+                contracts,
+                flags: Incompleteness::default(),
+            })
+        });
+        self.annotations.borrow_mut().insert(key, result.clone());
+        result
+    }
+}
+
+fn recursive_bottom<'tcx>() -> Rc<ApiContracts<'tcx>> {
+    Rc::new(ApiContracts {
+        contracts: Vec::new(),
+        flags: Incompleteness {
+            recursion: true,
+            ..Default::default()
+        },
+    })
 }
 
 /// Semantic convergence check for the Kleene loop: compares kind+depends as an

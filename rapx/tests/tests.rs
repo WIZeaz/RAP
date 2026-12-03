@@ -60,6 +60,14 @@ impl Drop for LockGuard {
 
 #[inline(always)]
 fn run_with_env(dir: &str, args: &[&str], env: &[(&str, &str)]) -> String {
+    run_fixture(dir, args, env, false)
+}
+
+fn run_with_watchdog(dir: &str, args: &[&str]) -> String {
+    run_fixture(dir, args, &[], true)
+}
+
+fn run_fixture(dir: &str, args: &[&str], env: &[(&str, &str)], watchdog: bool) -> String {
     let project_path = project_path(dir);
     let _lock = LockGuard::new(project_path.join(".rapx-test.lock"));
 
@@ -79,6 +87,20 @@ fn run_with_env(dir: &str, args: &[&str], env: &[(&str, &str)]) -> String {
     }
 
     let mut command = cargo_rapx_command();
+    if watchdog {
+        // The analyzer runs under Cargo; bound the entire process group.
+        let mut timeout = Command::new("timeout");
+        timeout
+            .args(["-k", "5s", "30s"])
+            .arg(command.get_program())
+            .args(command.get_args())
+            .envs(
+                command
+                    .get_envs()
+                    .filter_map(|(key, value)| value.map(|value| (key, value))),
+            );
+        command = timeout;
+    }
     for (key, value) in env {
         command.env(key, value);
     }
@@ -89,6 +111,13 @@ fn run_with_env(dir: &str, args: &[&str], env: &[(&str, &str)]) -> String {
         .expect("Failed to execute cargo rapx");
 
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    if watchdog {
+        assert!(
+            output.status.success(),
+            "{dir} exited with {}:\n{stderr}",
+            output.status
+        );
+    }
     assert_no_parse_error(&stderr);
     stderr
 }
