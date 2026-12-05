@@ -4,12 +4,12 @@ use rustc_abi::FieldIdx;
 use rustc_hash::{FxHashMap, FxHashSet};
 use rustc_hir::def_id::DefId;
 use rustc_middle::mir::{Local, Place, PlaceElem};
-use rustc_middle::ty::{GenericArgsRef, Mutability, Ty, TyCtxt, TyKind};
+use rustc_middle::ty::{EarlyBinder, GenericArgsRef, Mutability, Ty, TyCtxt, TyKind, TypingEnv};
 use serde::Serialize;
 
 use super::table::{PlaceTemplate, TableEntry, ValueTemplate};
 use crate::analysis::alias::adt_from_ty;
-use crate::analysis::api_contracts::contract::{AddrKind, CNumExpr};
+use crate::analysis::api_contracts::contract::{AddrKind, CNumExpr, map_expr_types};
 
 #[cfg(not(rapx_has_skip_norm_wip))]
 use crate::compat::SkipNormWip;
@@ -243,6 +243,40 @@ impl<'tcx> MutationSummary<'tcx> {
     /// Return-value facts (`local == 0`, projection included).
     pub(crate) fn ret_values(&self) -> impl Iterator<Item = (&Place<'tcx>, &ValueSet<'tcx>)> {
         self.values.iter().filter(|(p, _)| p.local.as_usize() == 0)
+    }
+}
+
+/// Instantiate a raw-body summary into the caller's type frame exactly once,
+/// at the query boundary. Nested queries therefore never leak callee generics.
+pub(crate) fn instantiate_summary<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    args: GenericArgsRef<'tcx>,
+    env: TypingEnv<'tcx>,
+    summary: &MutationSummary<'tcx>,
+) -> MutationSummary<'tcx> {
+    let place = |p: Place<'tcx>| {
+        tcx.instantiate_and_normalize_erasing_regions(args, env, EarlyBinder::bind(tcx, p))
+    };
+    let ty = |t: Ty<'tcx>| {
+        tcx.instantiate_and_normalize_erasing_regions(args, env, EarlyBinder::bind(tcx, t))
+    };
+    let value = |v: &ValueSet<'tcx>| ValueSet {
+        exprs: v
+            .exprs
+            .iter()
+            .map(|e| map_expr_types(e, &place, &ty))
+            .collect(),
+        impact: v.impact.iter().copied().map(&place).collect(),
+        widened: v.widened,
+    };
+    MutationSummary {
+        values: summary
+            .values
+            .iter()
+            .map(|(p, v)| (place(*p), value(v)))
+            .collect(),
+        ret_derives: summary.ret_derives.iter().copied().map(place).collect(),
+        flags: summary.flags,
     }
 }
 

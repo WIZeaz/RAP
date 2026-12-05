@@ -1419,6 +1419,25 @@ fn contract_ret_transfer_simultaneous_identity() {
     assert_not_contain(block, "Init(a, u8, b)");
 }
 
+#[test]
+fn contract_nested_mutation_instantiates_summary_once() {
+    let output = run_with_watchdog(
+        "analyze/contract_simple",
+        &["analyze", "contract", "--glob", "use_generic_vec_ptr"],
+    );
+    assert_contain(&output, "API: use_generic_vec_ptr:");
+}
+
+#[test]
+fn contract_sanitize_prefix_uses_instantiated_place() {
+    let output = run_with_watchdog(
+        "analyze/contract_simple",
+        &["analyze", "contract", "--glob", "nested_mut_as_ref"],
+    );
+    assert_contain(&output, "API: nested_mut_as_ref:");
+    assert_contain(&output, "NonNull(");
+}
+
 // ===============Mutation Analysis Tests==============
 
 /// Extract the report block for one API: from its `API: <api>:` header to the

@@ -58,6 +58,30 @@ pub(crate) enum CNumExpr<'tcx> {
     InternalLocal,
 }
 
+pub(crate) fn map_expr_types<'tcx>(
+    expr: &CNumExpr<'tcx>,
+    place: &impl Fn(Place<'tcx>) -> Place<'tcx>,
+    ty: &impl Fn(Ty<'tcx>) -> Ty<'tcx>,
+) -> CNumExpr<'tcx> {
+    match expr {
+        CNumExpr::Place(p) => CNumExpr::Place(place(*p)),
+        CNumExpr::AddrOf { place: p, kind } => CNumExpr::AddrOf {
+            place: place(*p),
+            kind: *kind,
+        },
+        CNumExpr::Depend(ps) => CNumExpr::Depend(ps.iter().copied().map(place).collect()),
+        CNumExpr::SizeOf(t) => CNumExpr::SizeOf(ty(*t)),
+        CNumExpr::AlignOf(t) => CNumExpr::AlignOf(ty(*t)),
+        CNumExpr::Len(x) => CNumExpr::Len(Box::new(map_expr_types(x, place, ty))),
+        CNumExpr::Binary { op, lhs, rhs } => CNumExpr::Binary {
+            op: *op,
+            lhs: Box::new(map_expr_types(lhs, place, ty)),
+            rhs: Box::new(map_expr_types(rhs, place, ty)),
+        },
+        _ => expr.clone(),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct CNumericPredicate<'tcx> {
     pub lhs: CNumExpr<'tcx>,

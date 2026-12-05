@@ -351,12 +351,8 @@ impl<'tcx> Analysis<'tcx> for MutationDataflow<'_, 'tcx> {
             self.typing_env,
             EarlyBinder::bind(self.tcx, raw_callee_args),
         );
-        // The callee args were instantiated into THIS body's typing env (the
-        // root caller's, for nested contract-driven queries). Deriving the
-        // nested callee's own env would fail to normalize root projections.
-        // The callee args were instantiated into THIS body's typing env (the
-        // root caller's, for nested contract-driven queries). Deriving the
-        // nested callee's own env would fail to normalize root projections.
+        // This body is analyzed with identity args in its own typing env;
+        // the nested query returns its summary in that same frame.
         let summary = self
             .query
             .query_mutations_in(callee, callee_args, self.typing_env);

@@ -31,35 +31,12 @@ pub(crate) fn instantiate_contract_types<'tcx>(
     contract
 }
 
-fn map_expr_types<'tcx>(
-    expr: &CNumExpr<'tcx>,
-    place: &impl Fn(Place<'tcx>) -> Place<'tcx>,
-    ty: &impl Fn(ty::Ty<'tcx>) -> ty::Ty<'tcx>,
-) -> CNumExpr<'tcx> {
-    match expr {
-        CNumExpr::Place(p) => CNumExpr::Place(place(*p)),
-        CNumExpr::AddrOf { place: p, kind } => CNumExpr::AddrOf {
-            place: place(*p),
-            kind: *kind,
-        },
-        CNumExpr::Depend(ps) => CNumExpr::Depend(ps.iter().copied().map(place).collect()),
-        CNumExpr::SizeOf(t) => CNumExpr::SizeOf(ty(*t)),
-        CNumExpr::AlignOf(t) => CNumExpr::AlignOf(ty(*t)),
-        CNumExpr::Len(x) => CNumExpr::Len(Box::new(map_expr_types(x, place, ty))),
-        CNumExpr::Binary { op, lhs, rhs } => CNumExpr::Binary {
-            op: *op,
-            lhs: Box::new(map_expr_types(lhs, place, ty)),
-            rhs: Box::new(map_expr_types(rhs, place, ty)),
-        },
-        _ => expr.clone(),
-    }
-}
 use rustc_mir_dataflow::fmt::DebugWithContext;
 use rustc_mir_dataflow::{Analysis, Backward, JoinSemiLattice};
 
 use super::contract::{
     AddrKind, ApiContract, ApiContractKind, ApiContracts, CNumExpr, Incompleteness,
-    expr_dependencies, kind_dependencies,
+    expr_dependencies, kind_dependencies, map_expr_types,
 };
 use super::query::ContractQuery;
 use super::sanitize::{self, SanitizeCx, SanitizeFact};
@@ -795,7 +772,6 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
                 destination.local,
                 &summary,
                 &operands,
-                callee_args,
                 &all_operand_deps,
             );
             new_set.extend(
@@ -819,7 +795,6 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
         dst: Local,
         summary: &MutationSummary<'tcx>,
         operands: &[Option<CNumExpr<'tcx>>],
-        callee_args: GenericArgsRef<'tcx>,
         all_operand_deps: &FxHashSet<Place<'tcx>>,
     ) -> (Vec<ApiContract<'tcx>>, bool) {
         let mut identities: Vec<Place<'tcx>> = Vec::new();
@@ -850,7 +825,6 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
                     // remaining candidates would not be exhaustive).
                     let mut ok = true;
                     for cand in exprs {
-                        let cand = self.inst_expr(callee_args, &cand);
                         match instantiate_expr_args(self.tcx, &cand, operands) {
                             Some(cand) => {
                                 let depends = expr_dependencies(&cand);
@@ -872,7 +846,6 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
                             depends: self.return_dependency_fallback(
                                 &value,
                                 operands,
-                                callee_args,
                                 all_operand_deps,
                             ),
                         }];
@@ -885,7 +858,6 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
                         depends: self.return_dependency_fallback(
                             &value,
                             operands,
-                            callee_args,
                             all_operand_deps,
                         ),
                     });
@@ -951,7 +923,6 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
                         p,
                         summary,
                         operands,
-                        callee_args,
                         &assignment,
                         all_operand_deps,
                     ));
@@ -987,7 +958,6 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
         place: &Place<'tcx>,
         summary: &MutationSummary<'tcx>,
         operands: &[Option<CNumExpr<'tcx>>],
-        callee_args: GenericArgsRef<'tcx>,
         assignment: &[(Place<'tcx>, TransferCandidate<'tcx>)],
         all_operand_deps: &FxHashSet<Place<'tcx>>,
     ) -> FxHashSet<Place<'tcx>> {
@@ -998,12 +968,7 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
             return all_operand_deps.clone();
         };
         if !value.is_precise() {
-            return self.return_dependency_fallback(
-                &value,
-                operands,
-                callee_args,
-                all_operand_deps,
-            );
+            return self.return_dependency_fallback(&value, operands, all_operand_deps);
         }
 
         let mut out = FxHashSet::default();
@@ -1011,19 +976,13 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
         let mut exprs: Vec<_> = value.exprs.iter().cloned().collect();
         exprs.sort_by_cached_key(|e| format!("{e:?}"));
         for cand in exprs {
-            let cand = self.inst_expr(callee_args, &cand);
             match instantiate_expr_args(self.tcx, &cand, operands) {
                 Some(cand) => out.extend(expr_dependencies(&cand)),
                 None => failed = true,
             }
         }
         if failed {
-            out.extend(self.return_dependency_fallback(
-                &value,
-                operands,
-                callee_args,
-                all_operand_deps,
-            ));
+            out.extend(self.return_dependency_fallback(&value, operands, all_operand_deps));
         }
         out
     }
@@ -1032,7 +991,6 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
         &self,
         value: &ValueSet<'tcx>,
         operands: &[Option<CNumExpr<'tcx>>],
-        callee_args: GenericArgsRef<'tcx>,
         all_operand_deps: &FxHashSet<Place<'tcx>>,
     ) -> FxHashSet<Place<'tcx>> {
         let deps = value.deps();
@@ -1042,7 +1000,6 @@ impl<'a, 'tcx> ContractDataflow<'a, 'tcx> {
         let mut out = FxHashSet::default();
         let mut failed = false;
         for p in deps {
-            let p = self.inst_place(callee_args, &p);
             let i = p.local.as_usize();
             if i == 0 {
                 failed = true;

@@ -53,6 +53,7 @@ impl<'tcx> MutationQuery<'tcx> {
     /// when called from contract analysis, that is the ROOT caller's env (the
     /// args may mention its type parameters behind projections), not
     /// `def_id`'s own env. Normalizing them in the callee's env ICEs.
+    /// The returned MIR summary is instantiated into this same type frame.
     pub(crate) fn query_mutations_in(
         &self,
         def_id: DefId,
@@ -125,8 +126,13 @@ impl<'tcx> MutationQuery<'tcx> {
         self.depth.set(self.depth.get() + 1);
         let result = loop {
             let outer_hit = self.hit_in_progress.replace(false);
+            // Analyze the body in its own parameter frame. Each nested query
+            // instantiates its result into this frame at its own boundary.
+            let body_args = rustc_middle::ty::GenericArgs::identity_for_item(self.tcx, def_id);
+            let body_env = TypingEnv::post_analysis(self.tcx, def_id);
+            let raw = super::dataflow::run_body_dataflow(self, def_id, body_args, body_env);
             let mut new =
-                super::dataflow::run_body_dataflow(self, def_id, generic_args, typing_env);
+                super::summary::instantiate_summary(self.tcx, generic_args, typing_env, &raw);
             let hit = self.hit_in_progress.get();
             self.hit_in_progress.set(outer_hit);
             // Augment BEFORE the convergence comparison: the compared value must

@@ -438,3 +438,29 @@ pub unsafe fn slice_len_depend<'a>(s: &'a [u8], p: *const u8) -> &'a [u8] {
 pub unsafe fn slice_len_raw_ptr<'a>(s: &'a [u8], p: *const u8) -> &'a [u8] {
     unsafe { core::slice::from_raw_parts(p, s.len()) }
 }
+
+fn generic_vec_ptr<T>(v: &Vec<T>) -> *const T {
+    v.as_ptr()
+}
+
+/// A one-parameter wrapper must not leak Vec's allocator parameter from its
+/// nested mutation summary into the caller's type frame.
+pub unsafe fn use_generic_vec_ptr(v: &Vec<u64>) {
+    let p = generic_vec_ptr(v);
+    unsafe { core::ptr::read(p) };
+}
+
+pub struct ByteString(pub *const u8);
+
+impl AsRef<[u8]> for ByteString {
+    fn as_ref(&self) -> &[u8] {
+        let p = self.0;
+        unsafe { core::slice::from_raw_parts(p, 1) }
+    }
+}
+
+/// The blanket `AsRef` impl combines a generic MIR receiver with projections
+/// instantiated from ByteString; sanitize must use one consistent type frame.
+pub fn nested_mut_as_ref(s: &mut &mut ByteString) {
+    let _ = <&mut &mut ByteString as AsRef<[u8]>>::as_ref(&s);
+}

@@ -219,7 +219,7 @@ fn nonnull_type_invariant<'tcx>(cx: &SanitizeCx<'tcx>, place: &Place<'tcx>) -> b
             local: place.local,
             projection: cx.tcx.mk_place_elems(&place.projection[..prefix_len]),
         };
-        let ty = cx.inst_ty(prefix.ty(&cx.body.local_decls, cx.tcx).ty);
+        let ty = cx.place_ty(&prefix);
         is_std_nonnull(cx, ty)
     })
 }
