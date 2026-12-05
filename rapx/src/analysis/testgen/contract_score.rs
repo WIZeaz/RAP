@@ -16,7 +16,8 @@ pub(crate) fn paths_overlap(depends: &[FieldIdx], mutated: &[FieldIdx]) -> bool 
 }
 
 pub(crate) fn contract_weight_multiplier(match_count: usize) -> f32 {
-    1.0 + (1.0 + match_count as f32).log2()
+    // 1.0 + (1.0 + match_count as f32).log2()
+    1.0 + match_count as f32
 }
 
 pub(crate) fn apply_contract_weight(base_weight: f32, match_count: usize) -> f32 {
