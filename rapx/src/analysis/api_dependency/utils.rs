@@ -7,7 +7,12 @@ use crate::compat::SkipNormWip;
 use rustc_hir::LangItem;
 #[cfg(rapx_ge_100)]
 use rustc_hir::attrs::lang_items::LangItem;
-use rustc_hir::def_id::DefId;
+use rustc_hir::{
+    Block, BlockCheckMode,
+    def_id::DefId,
+    intravisit::{self, Visitor, walk_block},
+};
+use rustc_middle::hir::nested_filter;
 use rustc_middle::ty::{self, FnSig, GenericArgKind, GenericArgsRef, Ty, TyCtxt, TyKind};
 use rustc_span::sym;
 
@@ -56,6 +61,43 @@ pub fn fn_sig_with_generic_args<'tcx>(
 
 pub fn fn_requires_monomorphization<'tcx>(fn_did: DefId, tcx: TyCtxt<'_>) -> bool {
     tcx.generics_of(fn_did).requires_monomorphization(tcx)
+}
+
+/// A safe `fn` whose body contains an unsafe block (nested bodies included).
+pub fn is_safe_encap_fn(fn_did: DefId, tcx: TyCtxt<'_>) -> bool {
+    if tcx.fn_sig(fn_did).skip_binder().safety().is_unsafe() {
+        return false;
+    }
+    let Some(local_id) = fn_did.as_local() else {
+        return false;
+    };
+    let Some(body) = tcx.hir_maybe_body_owned_by(local_id) else {
+        return false;
+    };
+
+    struct UnsafeBlockFinder<'tcx> {
+        tcx: TyCtxt<'tcx>,
+        found: bool,
+    }
+
+    impl<'tcx> Visitor<'tcx> for UnsafeBlockFinder<'tcx> {
+        type NestedFilter = nested_filter::OnlyBodies;
+
+        fn maybe_tcx(&mut self) -> Self::MaybeTyCtxt {
+            self.tcx
+        }
+
+        fn visit_block(&mut self, block: &'tcx Block<'tcx>) {
+            if matches!(block.rules, BlockCheckMode::UnsafeBlock(_)) {
+                self.found = true;
+            }
+            walk_block(self, block);
+        }
+    }
+
+    let mut finder = UnsafeBlockFinder { tcx, found: false };
+    intravisit::walk_body(&mut finder, body);
+    finder.found
 }
 
 pub fn is_ty_eq<'tcx>(ty1: Ty<'tcx>, ty2: Ty<'tcx>, tcx: TyCtxt<'tcx>) -> bool {

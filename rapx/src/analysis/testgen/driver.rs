@@ -72,6 +72,9 @@ pub fn disable_alias() -> bool {
 #[serde(rename_all = "snake_case")]
 struct Stats {
     results: HashMap<EvalResult, usize>,
+    num_api: usize,
+    num_generic_api: usize,
+    num_safe_encap_api: usize,
     num_total: usize,
     num_estimated: usize,
     num_covered: usize,
@@ -210,6 +213,7 @@ pub fn driver_main(tcx: TyCtxt<'_>) -> Result<()> {
     );
     api_analyzer.run();
     let api_dep_graph = api_analyzer.get_api_dependency_graph();
+    let graph_stats = api_dep_graph.statistics();
 
     api_dep_graph.dump_to_file(workspace_dir.join("api_graph.dot"))?;
 
@@ -272,7 +276,12 @@ pub fn driver_main(tcx: TyCtxt<'_>) -> Result<()> {
     let package_dir = std::env::var("CARGO_MANIFEST_DIR")?;
 
     let resolver = get_path_resolver(tcx);
-    let mut global_stats = Stats::default();
+    let mut global_stats = Stats {
+        num_api: graph_stats.num_api,
+        num_generic_api: graph_stats.num_generic_api,
+        num_safe_encap_api: graph_stats.num_safe_encap_api,
+        ..Default::default()
+    };
     let mut csv = csv::Writer::from_path(workspace_dir.join("stats.csv"))?;
     csv.write_record(STATS_CSV_HEADER)?;
 
@@ -379,8 +388,11 @@ pub fn driver_main(tcx: TyCtxt<'_>) -> Result<()> {
     Ok(())
 }
 
-const STATS_CSV_HEADER: [&str; 15] = [
+const STATS_CSV_HEADER: [&str; 18] = [
     "run",
+    "num_api",
+    "num_generic_api",
+    "num_safe_encap_api",
     "num_total",
     "num_estimated",
     "num_covered",
@@ -403,23 +415,26 @@ fn write_stats_csv_row(
     stats: &Stats,
 ) -> csv::Result<()> {
     let count = |result| stats.results.get(&result).copied().unwrap_or_default();
-    csv.serialize((
-        run,
-        stats.num_total,
-        stats.num_estimated,
-        stats.num_covered,
-        stats.num_hit_q,
-        stats.num_miss_q,
-        stats.num_mutation_use,
-        stats.num_mutation_use_with_contract,
-        stats.num_total_mutation_use,
-        stats.num_total_mutation_use_with_contract,
-        count(EvalResult::Success),
-        count(EvalResult::UbDetected),
-        count(EvalResult::Timeout),
-        count(EvalResult::CompileFailed),
-        count(EvalResult::Other),
-    ))
+    csv.write_record([
+        run.to_string(),
+        stats.num_api.to_string(),
+        stats.num_generic_api.to_string(),
+        stats.num_safe_encap_api.to_string(),
+        stats.num_total.to_string(),
+        stats.num_estimated.to_string(),
+        stats.num_covered.to_string(),
+        stats.num_hit_q.to_string(),
+        stats.num_miss_q.to_string(),
+        stats.num_mutation_use.to_string(),
+        stats.num_mutation_use_with_contract.to_string(),
+        stats.num_total_mutation_use.to_string(),
+        stats.num_total_mutation_use_with_contract.to_string(),
+        count(EvalResult::Success).to_string(),
+        count(EvalResult::UbDetected).to_string(),
+        count(EvalResult::Timeout).to_string(),
+        count(EvalResult::CompileFailed).to_string(),
+        count(EvalResult::Other).to_string(),
+    ])
 }
 
 #[cfg(test)]
@@ -439,9 +454,9 @@ mod stats_tests {
 
         let csv = String::from_utf8(csv.into_inner().unwrap()).unwrap();
         let mut lines = csv.lines();
-        assert_eq!(lines.next().unwrap().split(',').count(), 15);
-        assert_eq!(lines.next(), Some("1,0,0,0,0,0,0,0,0,0,0,0,0,0,0"));
-        assert_eq!(lines.next(), Some("2,0,0,0,2,3,0,0,0,0,1,0,0,0,0"));
+        assert_eq!(lines.next().unwrap().split(',').count(), 18);
+        assert_eq!(lines.next(), Some("1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0"));
+        assert_eq!(lines.next(), Some("2,0,0,0,0,0,0,2,3,0,0,0,0,1,0,0,0,0"));
         assert_eq!(lines.next(), None);
     }
 }

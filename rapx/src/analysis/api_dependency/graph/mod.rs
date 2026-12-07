@@ -50,6 +50,7 @@ pub struct ApiDependencyGraph<'tcx> {
 pub struct Statistics {
     pub num_api: usize,
     pub num_generic_api: usize,
+    pub num_safe_encap_api: usize,
     pub type_count: usize,
     pub edge_cnt: usize,
 }
@@ -57,9 +58,10 @@ pub struct Statistics {
 impl Statistics {
     pub fn info(&self) {
         rap_info!(
-            "API Graph contains {} API nodes, {} generic API nodes, {} type nodes, {} edges",
+            "API Graph contains {} API nodes, {} generic API nodes, {} safe-encap API nodes, {} type nodes, {} edges",
             self.num_api,
             self.num_generic_api,
+            self.num_safe_encap_api,
             self.type_count,
             self.edge_cnt
         );
@@ -143,8 +145,11 @@ impl<'tcx> ApiDependencyGraph<'tcx> {
     pub fn statistics(&self) -> Statistics {
         let mut num_api = 0;
         let mut num_generic_api = 0;
+        let mut num_safe_encap_api = 0;
         let mut ty_cnt = 0;
         let mut edge_cnt = 0;
+        // Generic API nodes share one body per DefId; scan each body once.
+        let mut safe_encap_cache: HashMap<DefId, bool> = HashMap::new();
 
         for node in self.graph.node_indices() {
             match self.graph[node] {
@@ -152,6 +157,12 @@ impl<'tcx> ApiDependencyGraph<'tcx> {
                     num_api += 1;
                     if utils::fn_requires_monomorphization(did, self.tcx) {
                         num_generic_api += 1;
+                    }
+                    if *safe_encap_cache
+                        .entry(did)
+                        .or_insert_with(|| utils::is_safe_encap_fn(did, self.tcx))
+                    {
+                        num_safe_encap_api += 1;
                     }
                 }
                 DepNode::Ty(_) => ty_cnt += 1,
@@ -165,6 +176,7 @@ impl<'tcx> ApiDependencyGraph<'tcx> {
         Statistics {
             num_api,
             num_generic_api,
+            num_safe_encap_api,
             type_count: ty_cnt,
             edge_cnt,
         }
