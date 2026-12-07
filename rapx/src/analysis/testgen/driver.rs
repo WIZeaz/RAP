@@ -84,6 +84,7 @@ struct Stats {
     num_mutation_use_with_contract: usize,
     num_total_mutation_use: usize,
     num_total_mutation_use_with_contract: usize,
+    elapsed_secs: usize,
 }
 
 impl Config {
@@ -172,6 +173,7 @@ pub fn driver_main(tcx: TyCtxt<'_>) -> Result<()> {
         return super::script::run(tcx, &script);
     }
 
+    let start = std::time::Instant::now();
     let config = Config::load()?;
     let local_crate_name = tcx.crate_name(LOCAL_CRATE);
     rap_info!("run on crate: {}", local_crate_name);
@@ -303,6 +305,7 @@ pub fn driver_main(tcx: TyCtxt<'_>) -> Result<()> {
         global_stats.num_total_mutation_use = ltgen.state().num_total_mutation_use();
         global_stats.num_total_mutation_use_with_contract =
             ltgen.state().num_total_mutation_use_with_contract();
+        global_stats.elapsed_secs = start.elapsed().as_secs() as usize;
         rap_info!("current stats: {:?}", global_stats);
         dump_stats(&global_stats, &stats_path)?;
 
@@ -366,6 +369,7 @@ pub fn driver_main(tcx: TyCtxt<'_>) -> Result<()> {
         writeln!(&mut report_file, "{}", delimeter)?;
 
         run_count += 1;
+        global_stats.elapsed_secs = start.elapsed().as_secs() as usize;
         dump_stats(&global_stats, &stats_path)?;
         write_stats_csv_row(&mut csv, run_count, &global_stats)?;
         csv.flush()?;
@@ -389,7 +393,7 @@ pub fn driver_main(tcx: TyCtxt<'_>) -> Result<()> {
     Ok(())
 }
 
-const STATS_CSV_HEADER: [&str; 18] = [
+const STATS_CSV_HEADER: [&str; 19] = [
     "run",
     "num_api",
     "num_generic_api",
@@ -408,6 +412,7 @@ const STATS_CSV_HEADER: [&str; 18] = [
     "timeout",
     "compile_failed",
     "other",
+    "elapsed_secs",
 ];
 
 fn write_stats_csv_row(
@@ -435,6 +440,7 @@ fn write_stats_csv_row(
         count(EvalResult::Timeout).to_string(),
         count(EvalResult::CompileFailed).to_string(),
         count(EvalResult::Other).to_string(),
+        stats.elapsed_secs.to_string(),
     ])
 }
 
@@ -455,9 +461,9 @@ mod stats_tests {
 
         let csv = String::from_utf8(csv.into_inner().unwrap()).unwrap();
         let mut lines = csv.lines();
-        assert_eq!(lines.next().unwrap().split(',').count(), 18);
-        assert_eq!(lines.next(), Some("1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0"));
-        assert_eq!(lines.next(), Some("2,0,0,0,0,0,0,2,3,0,0,0,0,1,0,0,0,0"));
+        assert_eq!(lines.next().unwrap().split(',').count(), 19);
+        assert_eq!(lines.next(), Some("1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0"));
+        assert_eq!(lines.next(), Some("2,0,0,0,0,0,0,2,3,0,0,0,0,1,0,0,0,0,0"));
         assert_eq!(lines.next(), None);
     }
 }
