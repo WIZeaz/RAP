@@ -7,11 +7,16 @@ nodes:
 - type: api
   path: bar
   generic_args: []
-- type: ty
-  path: std::vec::Vec::<i32, std::alloc::Global::<>>
+- type: api
+  path: <Item::<> as std::cmp::PartialEq<Item::<>>>::eq
+  generic_args: []
 - type: api
   path: vec_arg
   generic_args: []
+- type: ty
+  path: std::vec::Vec::<i32, std::alloc::Global::<>>
+- type: ty
+  path: '&''_ Item::<>'
 edges:
 - from: 0
   to: 1
@@ -22,8 +27,23 @@ edges:
   kind:
     type: Arg
     no: 0
-- from: 3
+- from: 6
+  to: 3
+  kind:
+    type: Arg
+    no: 1
+- from: 5
   to: 4
+  kind:
+    type: Arg
+    no: 0
+- from: 1
+  to: 6
+  kind:
+    type: Transform
+    transform_kind: ref
+- from: 6
+  to: 3
   kind:
     type: Arg
     no: 0

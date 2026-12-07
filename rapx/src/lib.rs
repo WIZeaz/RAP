@@ -207,6 +207,7 @@ pub fn start_analyzer(tcx: TyCtxt, callback: &RapCallback) {
                         ignore_const_generic: true,
                         include_unsafe: args.include_unsafe,
                         include_drop: args.include_drop,
+                        include_unstable_api: args.include_unstable_api,
                     },
                     max_generic_search_iteration: args.max_iteration,
                     dump: args.dump.clone(),

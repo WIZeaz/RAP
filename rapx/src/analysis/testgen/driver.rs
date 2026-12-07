@@ -206,6 +206,7 @@ pub fn driver_main(tcx: TyCtxt<'_>) -> Result<()> {
                 ignore_const_generic: true,
                 include_unsafe: false,
                 include_drop: false,
+                include_unstable_api: false,
             },
             max_generic_search_iteration: 10,
             dump: None,

@@ -14,7 +14,7 @@ use rustc_hir::{
     intravisit::{FnKind, Visitor},
 };
 use rustc_middle::ty::{self, FnSig, ParamEnv, Ty, TyCtxt, TyKind};
-use rustc_span::Span;
+use rustc_span::{Span, sym};
 use std::io::Write;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Hash)]
@@ -22,6 +22,7 @@ pub struct Config {
     pub ignore_const_generic: bool,
     pub include_unsafe: bool,
     pub include_drop: bool,
+    pub include_unstable_api: bool,
     pub include_generic: bool,
     pub pub_only: bool,
 }
@@ -33,6 +34,7 @@ impl Default for Config {
             ignore_const_generic: true,
             include_unsafe: false,
             include_drop: false,
+            include_unstable_api: false,
             include_generic: true,
         }
     }
@@ -139,6 +141,22 @@ impl<'tcx> Visitor<'tcx> for FnVisitor<'tcx> {
         if self.config.pub_only && !can_visit {
             rap_trace!("skip for non-public");
             return;
+        }
+
+        if !self.config.include_unstable_api {
+            let has_unstable_feature = |def_id: DefId| {
+                self.tcx.lookup_stability(def_id).is_some_and(|stability| {
+                    stability.is_unstable() && stability.feature != sym::allocator_api
+                })
+            };
+            let trait_item = self
+                .tcx
+                .opt_associated_item(fn_did)
+                .and_then(|item| item.trait_item_def_id());
+            if has_unstable_feature(fn_did) || trait_item.is_some_and(has_unstable_feature) {
+                rap_trace!("skip unstable fn");
+                return;
+            }
         }
 
         if !self.config.include_drop && is_drop_impl(self.tcx, fn_did) {

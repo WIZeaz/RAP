@@ -506,25 +506,53 @@ fn adg_projection_unification_does_not_escape_infer_vars() {
 
 #[test]
 fn adg_simple_graph() {
-    let _ = run_with_args("analyze/adg_simple_graph", CMD_ANALYZE_ADG);
-    let graph_str =
-        std::fs::read_to_string(project_path("analyze/adg_simple_graph").join("api_graph.yml"))
-            .expect("read api_graph.yml fail");
+    let stats_path = project_path("analyze/adg_simple_graph").join("adg_stats.json");
+    let stats = std::fs::read_to_string(&stats_path).expect("read ADG stats fail");
+    let path = project_path("analyze/adg_simple_graph").join("api_graph.yml");
+    let _ = std::fs::remove_file(&path);
+    let _ = run_with_watchdog("analyze/adg_simple_graph", CMD_ANALYZE_ADG);
+    let graph_str = std::fs::read_to_string(&path).expect("read api_graph.yml fail");
     assert_contain(&graph_str, "path: foo");
     assert_contain(&graph_str, "path: bar");
     assert_contain(&graph_str, "path: vec_arg");
-    assert_contain(&graph_str, "path: std::vec::Vec::<i32, std::alloc::Global>");
+    assert_not_contain(&graph_str, "path: unstable_api");
+    assert_not_contain(&graph_str, "assert_fields_are_eq");
+    assert_contain(
+        &graph_str,
+        "path: std::vec::Vec::<i32, std::alloc::Global::<>>",
+    );
     assert_contain(&graph_str, "path: Item");
-    assert_contain(&graph_str, "type: Api");
-    assert_contain(&graph_str, "type: Ty");
+    assert_contain(&graph_str, "type: api");
+    assert_contain(&graph_str, "type: ty");
     assert_contain(&graph_str, "type: Ret");
     assert_contain(&graph_str, "type: Arg");
     assert_contain(&graph_str, "from: 0");
     assert_contain(&graph_str, "to: 1");
     assert_contain(&graph_str, "from: 1");
     assert_contain(&graph_str, "to: 2");
-    assert_contain(&graph_str, "from: 3");
-    assert_contain(&graph_str, "to: 4");
+    assert_contain(
+        &graph_str,
+        "path: <Item::<> as std::cmp::PartialEq<Item::<>>>::eq",
+    );
+
+    let unstable_path = project_path("analyze/adg_simple_graph").join("api_graph_unstable.yml");
+    let _ = std::fs::remove_file(&unstable_path);
+    let _ = run_with_watchdog(
+        "analyze/adg_simple_graph",
+        &[
+            "analyze",
+            "adg",
+            "--include-unstable-api",
+            "--dump",
+            "api_graph_unstable.yml",
+        ],
+    );
+    let graph_str = std::fs::read_to_string(&unstable_path).expect("read unstable API graph fail");
+    assert_contain(&graph_str, "path: unstable_api");
+    assert_contain(&graph_str, "assert_fields_are_eq");
+    assert_contain(&graph_str, "path: vec_arg");
+    std::fs::remove_file(unstable_path).expect("remove unstable API graph fail");
+    std::fs::write(stats_path, stats).expect("restore ADG stats fail");
 }
 
 #[test]

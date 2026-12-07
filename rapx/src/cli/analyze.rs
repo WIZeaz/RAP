@@ -14,6 +14,9 @@ pub struct AdgArgs {
     /// Include Drop trait in API graph. By default, Drop is not included.
     #[arg(long)]
     pub include_drop: bool,
+    /// Include unstable APIs in API graph. By default, unstable APIs except allocator_api are excluded.
+    #[arg(long)]
+    pub include_unstable_api: bool,
     /// The maximum number of iterations to search for generic APIs.
     #[arg(long, default_value_t = 10)]
     pub max_iteration: usize,

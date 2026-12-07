@@ -50,6 +50,7 @@ impl<'tcx> Analysis for MutationAnalyzer<'tcx> {
             let config = api_dependency::Config {
                 visit_config: api_dependency::VisitConfig {
                     include_unsafe: true,
+                    include_unstable_api: true,
                     ..api_dependency::VisitConfig::default()
                 },
                 ..api_dependency::Config::default()

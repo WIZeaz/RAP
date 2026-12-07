@@ -63,6 +63,7 @@ impl<'tcx> Analysis for ApiContractsAnalyzer<'tcx> {
             let config = api_dependency::Config {
                 visit_config: api_dependency::VisitConfig {
                     include_unsafe: true,
+                    include_unstable_api: true,
                     ..api_dependency::VisitConfig::default()
                 },
                 ..api_dependency::Config::default()
