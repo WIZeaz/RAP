@@ -12,8 +12,8 @@ use rustc_middle::ty::{Ty, TyCtxt};
 
 use crate::analysis::mutation::summary::{canonical_depend, visit_leaves};
 use crate::verify::contract::types::{
-    ContractExpr, ContractPlace, ContractProjection, NumericBinOp, PlaceBase, Property,
-    PropertyArg, PropertyKind, RelOp,
+    ContractExpr, ContractOrigin, ContractPlace, ContractProjection, NumericBinOp, PlaceBase,
+    Property, PropertyArg, PropertyKind, RelOp,
 };
 
 /// Which kind of address `AddrOf` denotes.
@@ -395,6 +395,7 @@ fn convert_atom<'tcx>(
     tcx: TyCtxt<'tcx>,
     atom: &crate::verify::contract::types::AtomProperty<'tcx>,
     source: DefId,
+    inherited_origin: Option<&ContractOrigin>,
 ) -> Option<ApiContract<'tcx>> {
     use ApiContractKind as K;
     use PropertyArg as A;
@@ -443,7 +444,7 @@ fn convert_atom<'tcx>(
     Some(ApiContract {
         kind,
         depends,
-        origin: atom.origin.as_ref().map(|o| COrigin {
+        origin: inherited_origin.or(atom.origin.as_ref()).map(|o| COrigin {
             name: o.name.clone(),
             args: o.args.clone(),
             meaning: o.meaning.clone(),
@@ -455,28 +456,42 @@ fn convert_atom<'tcx>(
     })
 }
 
-/// Convert one `Property` into zero or more `ApiContract`s.
-/// `And` flattens; `Or`, unsupported kinds/shapes, and `for_each` properties
-/// are silently dropped.
+/// Convert one `Property` into zero or more candidate `ApiContract`s.
+/// Both `And` and `Or` flatten into an over-approximated candidate set; boolean
+/// semantics are not preserved. Unsupported kinds/shapes and `for_each` properties
+/// are silently dropped without affecting their sibling branches.
 pub(crate) fn contracts_from_property<'tcx>(
     tcx: TyCtxt<'tcx>,
     prop: &Property<'tcx>,
     source: DefId,
 ) -> Vec<ApiContract<'tcx>> {
-    let mut out = Vec::new();
-    match prop {
-        Property::And(and) => {
-            for conjunct in &and.conjuncts {
-                out.extend(contracts_from_property(tcx, conjunct, source));
+    fn collect<'tcx>(
+        tcx: TyCtxt<'tcx>,
+        prop: &Property<'tcx>,
+        source: DefId,
+        inherited_origin: Option<&ContractOrigin>,
+        out: &mut Vec<ApiContract<'tcx>>,
+    ) {
+        // The outermost compound describes the whole expansion, so its origin
+        // takes precedence over origins on nested compounds and leaves.
+        let origin = inherited_origin.or_else(|| prop.origin());
+        let children = match prop {
+            Property::And(and) => &and.conjuncts,
+            Property::Or(or) => &or.disjuncts,
+            Property::Atom(atom) => {
+                if atom.for_each.is_none() {
+                    out.extend(convert_atom(tcx, atom, source, origin));
+                }
+                return;
             }
-        }
-        Property::Or(_) => {}
-        Property::Atom(atom) => {
-            if atom.for_each.is_none() {
-                out.extend(convert_atom(tcx, atom, source));
-            }
+        };
+        for child in children {
+            collect(tcx, child, source, origin, out);
         }
     }
+
+    let mut out = Vec::new();
+    collect(tcx, prop, source, None, &mut out);
     out
 }
 

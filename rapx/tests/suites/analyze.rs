@@ -639,6 +639,14 @@ fn contract_simple() {
     let block = contract_block(&output, "make_slice_via_helper");
     assert_contain(
         block,
+        "contract: Allocated(data, u8, len)  (from ValidPtr(data, T, len))",
+    );
+    assert_contain(
+        block,
+        "contract: InBound(data, u8, len)  (from ValidPtr(data, T, len))",
+    );
+    assert_contain(
+        block,
         "from: make_slice_via_helper@bb0 -> slice_helper@bb0 -> std::slice::from_raw_parts",
     );
 }
@@ -731,16 +739,34 @@ fn contract_dump_json() {
     assert_contain(&json, "ValidPtr");
     assert_contain(&json, "contract");
     assert_contain(&json, "provenances");
-    // Compound-expanded properties are rendered as primitives with their
-    // compound origin annotated, never folded. Check per API: multi-candidate
-    // return transfers may legitimately repeat the origin on each candidate.
-    assert_contain(&json, "ValidPtr(data, T, len)");
     let block = json_api_block(&json, "make_slice_via_helper");
+    // Every supported atom in ValidPtr is a candidate, including both atoms
+    // nested in its disjunction. The outer compound supplies their origin.
+    let report: serde_json::Value = serde_json::from_str(&json).expect("parse contract JSON");
+    let api = report["apis"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["api"] == "make_slice_via_helper")
+        .expect("make_slice_via_helper API entry");
+    let mut valid_ptr_contracts: Vec<&str> = api["contracts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["origin"] == "ValidPtr(data, T, len)")
+        .map(|entry| entry["contract"].as_str().unwrap())
+        .collect();
+    valid_ptr_contracts.sort_unstable();
     assert_eq!(
-        block.matches("ValidPtr(data, T, len)").count(),
-        1,
-        "expected one ValidPtr origin annotation on make_slice_via_helper:\n{json}"
+        valid_ptr_contracts,
+        [
+            "Allocated(data, u8, len)",
+            "InBound(data, u8, len)",
+            "NonNull(data)"
+        ],
+        "unexpected ValidPtr candidates:\n{json}"
     );
+    assert_not_contain(block, "Size(");
 }
 
 #[test]

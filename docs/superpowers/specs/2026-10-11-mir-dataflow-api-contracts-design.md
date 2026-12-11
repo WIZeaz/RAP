@@ -102,7 +102,7 @@ impl<'tcx> ApiContractKind<'tcx> {
 
 ### 转换规则（`Property` → `ApiContract`）
 
-- `And` 拍平递归；`Or` 静默丢弃；
+- `And` 和 `Or` 都拍平递归，收集各分支中所有可表示的原子，形成可能相关条件的过近似候选集合；不支持的分支只跳过自身，不影响兄弟分支；
 - **arity 校验**：`Atom` 的 `args` 必须严格匹配对应 variant 的形状
   （如 `Allocated = [Expr(ptr), Ty(t), Expr(len)]`；`ValidNum = [Predicates(_)]` 或
   `[Expr(target), Predicates(_)]`），不符 → 静默丢弃；
@@ -117,8 +117,9 @@ impl<'tcx> ApiContractKind<'tcx> {
 
 ### 集合语义与标志
 
-`ApiContracts { contracts: Vec<ApiContract>, flags: Incompleteness }`，所有 contract 之间是
-**And** 关系（平铺集合，无 Or/嵌套）。
+`ApiContracts { contracts: Vec<ApiContract>, flags: Incompleteness }` 是平铺的**候选集合**，不保留
+`And`/`Or` 结构，供 API 摘要与 testgen 匹配使用；不能将其中所有条件都解释为调用者必须同时满足的
+前置条件。验证器中的布尔语义不受此候选提取规则影响。
 
 `Incompleteness`：`recursion`（经由环上迭代/深度截断得到）、`indirect_call`（存在解析不出
 callee 的间接调用）、`unresolved_local`（place 归约不到参数/常量不可表示）、
