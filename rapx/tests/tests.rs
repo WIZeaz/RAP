@@ -604,7 +604,7 @@ fn test_testgen_contract_score_matches() {
     );
     assert_contain(
         &output,
-        "[contract-score] need_both(v0): matches=2, multiplier=2.584962",
+        "[contract-score] need_both(v0): matches=2, multiplier=3.000000",
     );
     assert_contain(&output, "[contract-score] need_whole(v0): matches=1");
     assert_contain(

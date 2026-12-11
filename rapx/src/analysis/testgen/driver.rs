@@ -175,6 +175,7 @@ pub fn driver_main(tcx: TyCtxt<'_>) -> Result<()> {
 
     let start = std::time::Instant::now();
     let config = Config::load()?;
+    rap_info!("testgen config = {:?}", config);
     let local_crate_name = tcx.crate_name(LOCAL_CRATE);
     rap_info!("run on crate: {}", local_crate_name);
 
