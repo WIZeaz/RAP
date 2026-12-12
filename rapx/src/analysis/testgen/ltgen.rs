@@ -16,9 +16,19 @@ use rand::rngs::ThreadRng;
 use rand::{self, Rng};
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::{self, Ty, TyCtxt, TyKind};
+use serde::Deserialize;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ops::{AddAssign, MulAssign};
+
+#[derive(Copy, Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Strategy {
+    Standard,
+    Uniform,
+    #[default]
+    Contract,
+}
 
 pub struct LtGenBuilder<'tcx, 'a, R: Rng> {
     tcx: TyCtxt<'tcx>,
@@ -29,7 +39,7 @@ pub struct LtGenBuilder<'tcx, 'a, R: Rng> {
     mutation_query: &'a MutationQuery<'tcx>,
     contract_query: &'a ContractQuery<'tcx>,
     api_graph: ApiDependencyGraph<'tcx>,
-    disable_contract: bool,
+    strategy: Strategy,
 }
 
 impl<'tcx, 'a> LtGenBuilder<'tcx, 'a, ThreadRng> {
@@ -49,7 +59,7 @@ impl<'tcx, 'a> LtGenBuilder<'tcx, 'a, ThreadRng> {
             mutation_query,
             contract_query,
             api_graph: api_graph,
-            disable_contract: false,
+            strategy: Strategy::default(),
         }
     }
 }
@@ -65,7 +75,7 @@ impl<'tcx, 'a, R: Rng> LtGenBuilder<'tcx, 'a, R> {
             self.max_complexity,
             self.max_iteration,
             self.api_graph,
-            self.disable_contract,
+            self.strategy,
         )
     }
 
@@ -84,8 +94,8 @@ impl<'tcx, 'a, R: Rng> LtGenBuilder<'tcx, 'a, R> {
         self
     }
 
-    pub fn disable_contract(mut self, disable: bool) -> Self {
-        self.disable_contract = disable;
+    pub fn strategy(mut self, strategy: Strategy) -> Self {
+        self.strategy = strategy;
         self
     }
 }
@@ -97,7 +107,7 @@ pub struct Config {
     top_k: usize,
     alpha: f64, // drop decay factor
     initial_drop_prob: f64,
-    disable_contract: bool,
+    strategy: Strategy,
 }
 
 fn get_initial_drop_prob() -> f64 {
@@ -231,7 +241,7 @@ impl<'tcx, 'a, R: Rng> LtGen<'tcx, 'a, R> {
         max_complexity: usize,
         max_iteration: usize,
         api_graph: ApiDependencyGraph<'tcx>,
-        disable_contract: bool,
+        strategy: Strategy,
     ) -> Self {
         let config = Config {
             max_complexity,
@@ -240,7 +250,7 @@ impl<'tcx, 'a, R: Rng> LtGen<'tcx, 'a, R> {
             top_k: 20,
             alpha: 0.9,
             initial_drop_prob: get_initial_drop_prob(),
-            disable_contract,
+            strategy,
         };
         let mut global = GlobalState::new(&api_graph);
         let (num_total_mutation_use, num_total_mutation_use_with_contract) =

@@ -4,9 +4,9 @@ use crate::analysis::api_dependency::graph::{TransformKind, TyWrapper};
 use crate::analysis::testgen::context::{ApiCall, DUMMY_INPUT_VAR, Var};
 use crate::analysis::testgen::context_builder::{ContextBuilder, VarState, is_ty_moved_on_call};
 use crate::analysis::testgen::contract_score::{
-    ContractArg, apply_contract_weight, contract_match_count, contract_weight_multiplier,
+    ContractArg, calc_contract_score, contract_match_count,
 };
-use crate::analysis::testgen::ltgen::LtGen;
+use crate::analysis::testgen::ltgen::{LtGen, Strategy};
 use crate::analysis::testgen::utils;
 use itertools::Itertools;
 use petgraph::graph::NodeIndex;
@@ -400,13 +400,9 @@ impl<'tcx, 'a, R: Rng> LtGen<'tcx, 'a, R> {
     ///
     /// `weight = global_penalty * arg_score * contract_multiplier`
     ///
-    /// When `disable_contract` is set, the multiplier is forced to 1 (match
+    /// With the standard strategy, the multiplier is forced to 1 (match
     /// counts are still computed and logged).
-    fn scored_candidates(
-        &self,
-        builder: &ContextBuilder<'tcx, 'a>,
-        uniform_dist: bool,
-    ) -> Vec<ScoredAction<'tcx>> {
+    fn scored_candidates(&self, builder: &ContextBuilder<'tcx, 'a>) -> Vec<ScoredAction<'tcx>> {
         let mut candidates = Vec::new();
 
         for idx in 0..self.api_graph.num_api() {
@@ -424,9 +420,7 @@ impl<'tcx, 'a, R: Rng> LtGen<'tcx, 'a, R> {
                 let current_actions = current_actions
                     .into_iter()
                     .map(|action| {
-                    let delta_c = if self.config.disable_contract {
-                        0
-                    } else {
+                    let delta_c = if matches!(self.config.strategy, Strategy::Contract) {
                         // Pending Ref transforms point back to these same use roots.
                         let call = ApiCall {
                             fn_did: action.fn_did,
@@ -444,8 +438,10 @@ impl<'tcx, 'a, R: Rng> LtGen<'tcx, 'a, R> {
                                 .map(|relation| (relation, relation.with_contract)),
                             |relation| self.global.is_mutation_use_with_contract_covered(relation),
                         )
+                    } else {
+                        0
                     };
-                    let weight = if uniform_dist {
+                    let weight = if matches!(self.config.strategy, Strategy::Uniform) {
                         1.0
                     } else {
                         // calculate score for each action
@@ -460,35 +456,34 @@ impl<'tcx, 'a, R: Rng> LtGen<'tcx, 'a, R> {
                         //     .expect(&format!("visit unexpected node: {:?}", action.node))
                         //     as f32;
 
-                        let contract_args = action
-                            .providers
-                            .iter()
-                            .map(|provider| ContractArg {
-                                var: provider.var,
-                                pending_borrows: provider
-                                    .transforms
-                                    .iter()
-                                    .filter(|transform| matches!(transform, TransformKind::Ref(_)))
-                                    .count(),
-                            })
-                            .collect_vec();
-                        let match_count = contract_match_count(builder, &contracts, &contract_args);
-                        let base_weight = global_penalty * arg_score;
-                        let scored_matches = if self.config.disable_contract {
-                            0
+                        let contract_matches = if matches!(self.config.strategy, Strategy::Contract) {
+                            let contract_args = action
+                                .providers
+                                .iter()
+                                .map(|provider| ContractArg {
+                                    var: provider.var,
+                                    pending_borrows: provider
+                                        .transforms
+                                        .iter()
+                                        .filter(|transform| matches!(transform, TransformKind::Ref(_)))
+                                        .count(),
+                                })
+                                .collect_vec();
+                            contract_match_count(builder, &contracts, &contract_args)
                         } else {
-                            match_count
+                            0
                         };
-                        let multiplier = contract_weight_multiplier(scored_matches);
-                        let weight = apply_contract_weight(base_weight, scored_matches);
+
+                        let contract_score = calc_contract_score(contract_matches);
+                        let weight = (global_penalty * arg_score * contract_score).clamp(0.0, 1000.0);
 
                         rap_trace!(
-                            "weight of {}: base={:.2}, matches={}, multiplier={:.2}, weight={:.2}",
+                            "weight of {} = {:.2} = {:.2}(global_penalty) * {:.2}(arg_score) * {:.2}(contract_score)",
                             action.pretty_str(self.tcx),
-                            base_weight,
-                            match_count,
-                            multiplier,
-                            weight
+                            weight,
+                            global_penalty,
+                            arg_score,
+                            contract_score,
                         );
 
                         weight
@@ -536,8 +531,7 @@ impl<'tcx, 'a, R: Rng> LtGen<'tcx, 'a, R> {
                 .join(", ")
         );
 
-        let uniform_dist = utils::is_env_var_exist("TESTGEN_DISABLE_WEIGHT");
-        let candidates = self.scored_candidates(builder, uniform_dist);
+        let candidates = self.scored_candidates(builder);
 
         rap_debug!("# eligible actions = {}", candidates.len());
 

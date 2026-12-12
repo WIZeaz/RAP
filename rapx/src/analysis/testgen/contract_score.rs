@@ -15,13 +15,9 @@ pub(crate) fn paths_overlap(depends: &[FieldIdx], mutated: &[FieldIdx]) -> bool 
     depends.starts_with(mutated) || mutated.starts_with(depends)
 }
 
-pub(crate) fn contract_weight_multiplier(match_count: usize) -> f32 {
+pub(crate) fn calc_contract_score(match_count: usize) -> f32 {
     // 1.0 + (1.0 + match_count as f32).log2()
     1.0 + match_count as f32
-}
-
-pub(crate) fn apply_contract_weight(base_weight: f32, match_count: usize) -> f32 {
-    (base_weight * contract_weight_multiplier(match_count)).clamp(0.0, 1000.0)
 }
 
 pub(crate) fn contract_match_count<'tcx, 'a>(
@@ -84,21 +80,14 @@ mod tests {
 
     #[test]
     fn contract_weight_multiplier_is_logarithmic() {
-        assert_eq!(contract_weight_multiplier(0), 1.0);
-        assert_eq!(contract_weight_multiplier(1), 2.0);
-        assert!((contract_weight_multiplier(2) - 2.584_962_4).abs() < 1e-6);
+        assert_eq!(calc_contract_score(0), 1.0);
+        assert_eq!(calc_contract_score(1), 2.0);
+        assert!((calc_contract_score(2) - 2.584_962_4).abs() < 1e-6);
 
-        let first_increment = contract_weight_multiplier(1) - contract_weight_multiplier(0);
-        let second_increment = contract_weight_multiplier(2) - contract_weight_multiplier(1);
-        let third_increment = contract_weight_multiplier(3) - contract_weight_multiplier(2);
+        let first_increment = calc_contract_score(1) - calc_contract_score(0);
+        let second_increment = calc_contract_score(2) - calc_contract_score(1);
+        let third_increment = calc_contract_score(3) - calc_contract_score(2);
         assert!(second_increment < first_increment);
         assert!(third_increment < second_increment);
-    }
-
-    #[test]
-    fn contract_weight_preserves_base_and_clamps() {
-        assert_eq!(apply_contract_weight(3.0, 0), 3.0);
-        assert_eq!(apply_contract_weight(3.0, 1), 6.0);
-        assert_eq!(apply_contract_weight(1000.0, 1), 1000.0);
     }
 }

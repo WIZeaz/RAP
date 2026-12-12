@@ -1,5 +1,5 @@
 use crate::analysis::alias::{self, AliasAnalysis, FnAliasMap};
-use crate::analysis::testgen::ltgen::LtGenBuilder;
+use crate::analysis::testgen::ltgen::{LtGenBuilder, Strategy};
 use crate::analysis::testgen::syn::impls::FuzzDriverSynImpl;
 use crate::analysis::testgen::syn::input::RandomGen;
 use crate::analysis::testgen::syn::project::{CargoProjectBuilder, PocProject, RsProjectOption};
@@ -31,9 +31,9 @@ struct Config {
     pub terminate_on_ub: bool,
     #[serde(default = "default_skip_thresh")]
     pub skip_thresh: usize,
-    /// Ignore contract matches when weighting actions; stats still record them.
+    /// Select the action weighting strategy.
     #[serde(default)]
-    pub disable_contract: bool,
+    pub strategy: Strategy,
 }
 
 #[derive(Copy, Clone, Debug, Deserialize)]
@@ -262,7 +262,7 @@ pub fn driver_main(tcx: TyCtxt<'_>) -> Result<()> {
     )
     .max_complexity(config.max_complexity)
     .max_iteration(config.max_iteration)
-    .disable_contract(config.disable_contract)
+    .strategy(config.strategy)
     .build();
 
     ltgen.log_depth_map();
@@ -446,8 +446,28 @@ fn write_stats_csv_row(
 }
 
 #[cfg(test)]
-mod stats_tests {
+mod tests {
     use super::*;
+
+    #[test]
+    fn strategy_defaults_to_contract_and_accepts_variants() {
+        let parse = |strategy: &str| {
+            toml::from_str::<Config>(&format!(
+                "max_complexity = 10\nmax_iteration = 100\nmax_run = 1\noverride = true\n{strategy}"
+            ))
+            .unwrap()
+        };
+
+        assert!(matches!(parse("").strategy, Strategy::Contract));
+        assert!(matches!(
+            parse("strategy = \"standard\"").strategy,
+            Strategy::Standard
+        ));
+        assert!(matches!(
+            parse("strategy = \"uniform\"").strategy,
+            Strategy::Uniform
+        ));
+    }
 
     #[test]
     fn csv_keeps_cumulative_snapshots() {

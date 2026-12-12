@@ -24,7 +24,7 @@ use crate::analysis::mutation::query::MutationQuery;
 use crate::analysis::testgen::context::{ApiCall, DUMMY_INPUT_VAR, StmtKind, Var};
 use crate::analysis::testgen::context_builder::ContextBuilder;
 use crate::analysis::testgen::contract_score::{
-    ContractArg, contract_match_count, contract_weight_multiplier,
+    ContractArg, calc_contract_score, contract_match_count,
 };
 use crate::analysis::testgen::utils;
 
@@ -111,7 +111,7 @@ fn exec_entry<'tcx>(
 
     let contracts = contract_query.query_contracts(fn_did, generic_args);
     let matches = contract_match_count(builder, &contracts, &contract_args);
-    let multiplier = contract_weight_multiplier(matches);
+    let multiplier = calc_contract_score(matches);
     rap_info!("[contract-score] {entry}: matches={matches}, multiplier={multiplier:.6}");
 
     let call = ApiCall {
