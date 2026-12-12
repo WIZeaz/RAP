@@ -89,7 +89,7 @@ pub(crate) struct CNumericPredicate<'tcx> {
     pub rhs: CNumExpr<'tcx>,
 }
 
-/// The six supported safety-property kinds, argument shapes fixed per variant.
+/// Supported safety-property kinds, with argument shapes fixed per variant.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ApiContractKind<'tcx> {
     NonNull {
@@ -114,6 +114,32 @@ pub(crate) enum ApiContractKind<'tcx> {
         ptr: CNumExpr<'tcx>,
         ty: Ty<'tcx>,
     },
+    Typed {
+        target: CNumExpr<'tcx>,
+        ty: Ty<'tcx>,
+    },
+    NonOverlap {
+        left: CNumExpr<'tcx>,
+        right: CNumExpr<'tcx>,
+        ty: Ty<'tcx>,
+        count: CNumExpr<'tcx>,
+    },
+    NonOverlapIndices {
+        indices: CNumExpr<'tcx>,
+    },
+    ValidString {
+        target: CNumExpr<'tcx>,
+        ty: Ty<'tcx>,
+        len: CNumExpr<'tcx>,
+    },
+    ValidCStr {
+        target: CNumExpr<'tcx>,
+        len: CNumExpr<'tcx>,
+    },
+    Unwrap {
+        target: CNumExpr<'tcx>,
+        variant: String,
+    },
     /// `ValidNum(size_of(T)*len <= MAX)` => target=None;
     /// `ValidNum(place, [lo, hi])` => target=Some.
     ValidNum {
@@ -129,11 +155,24 @@ impl<'tcx> ApiContractKind<'tcx> {
             Self::NonNull { ptr } => f(ptr),
             Self::Allocated { ptr, len, .. }
             | Self::InBound { ptr, len, .. }
-            | Self::Init { ptr, len, .. } => {
+            | Self::Init { ptr, len, .. }
+            | Self::ValidString {
+                target: ptr, len, ..
+            }
+            | Self::ValidCStr { target: ptr, len } => {
                 f(ptr);
                 f(len);
             }
             Self::Align { ptr, .. } => f(ptr),
+            Self::Typed { target, .. } | Self::Unwrap { target, .. } => f(target),
+            Self::NonOverlap {
+                left, right, count, ..
+            } => {
+                f(left);
+                f(right);
+                f(count);
+            }
+            Self::NonOverlapIndices { indices } => f(indices),
             Self::ValidNum { target, predicates } => {
                 if let Some(t) = target {
                     f(t);
@@ -189,6 +228,37 @@ impl<'tcx> ApiContractKind<'tcx> {
             Self::Align { ptr, ty } => Self::Align {
                 ptr: fe(ptr)?,
                 ty: ft(*ty),
+            },
+            Self::Typed { target, ty } => Self::Typed {
+                target: fe(target)?,
+                ty: ft(*ty),
+            },
+            Self::NonOverlap {
+                left,
+                right,
+                ty,
+                count,
+            } => Self::NonOverlap {
+                left: fe(left)?,
+                right: fe(right)?,
+                ty: ft(*ty),
+                count: fe(count)?,
+            },
+            Self::NonOverlapIndices { indices } => Self::NonOverlapIndices {
+                indices: fe(indices)?,
+            },
+            Self::ValidString { target, ty, len } => Self::ValidString {
+                target: fe(target)?,
+                ty: ft(*ty),
+                len: fe(len)?,
+            },
+            Self::ValidCStr { target, len } => Self::ValidCStr {
+                target: fe(target)?,
+                len: fe(len)?,
+            },
+            Self::Unwrap { target, variant } => Self::Unwrap {
+                target: fe(target)?,
+                variant: variant.clone(),
             },
             Self::ValidNum { target, predicates } => Self::ValidNum {
                 target: match target {
@@ -407,7 +477,10 @@ fn convert_atom<'tcx>(
             },
             _ => return None,
         },
-        PropertyKind::Allocated | PropertyKind::InBound | PropertyKind::Init => {
+        PropertyKind::Allocated
+        | PropertyKind::InBound
+        | PropertyKind::Init
+        | PropertyKind::ValidString => {
             let (ptr, ty, len) = match args.as_slice() {
                 [A::Expr(ptr), A::Ty(ty), A::Expr(len)] => {
                     (convert_expr(tcx, ptr)?, *ty, convert_expr(tcx, len)?)
@@ -417,6 +490,11 @@ fn convert_atom<'tcx>(
             match atom.kind {
                 PropertyKind::Allocated => K::Allocated { ptr, ty, len },
                 PropertyKind::InBound => K::InBound { ptr, ty, len },
+                PropertyKind::ValidString => K::ValidString {
+                    target: ptr,
+                    ty,
+                    len,
+                },
                 _ => K::Init { ptr, ty, len },
             }
         }
@@ -424,6 +502,40 @@ fn convert_atom<'tcx>(
             [A::Expr(ptr), A::Ty(ty)] => K::Align {
                 ptr: convert_expr(tcx, ptr)?,
                 ty: *ty,
+            },
+            _ => return None,
+        },
+        PropertyKind::Typed => match args.as_slice() {
+            [A::Expr(target), A::Ty(ty)] => K::Typed {
+                target: convert_expr(tcx, target)?,
+                ty: *ty,
+            },
+            // A type-only target has no value dependency to propagate.
+            _ => return None,
+        },
+        PropertyKind::NonOverlap => match args.as_slice() {
+            [A::Expr(left), A::Expr(right), A::Ty(ty), A::Expr(count)] => K::NonOverlap {
+                left: convert_expr(tcx, left)?,
+                right: convert_expr(tcx, right)?,
+                ty: *ty,
+                count: convert_expr(tcx, count)?,
+            },
+            [A::Expr(indices)] => K::NonOverlapIndices {
+                indices: convert_expr(tcx, indices)?,
+            },
+            _ => return None,
+        },
+        PropertyKind::ValidCStr => match args.as_slice() {
+            [A::Expr(target), A::Expr(len)] => K::ValidCStr {
+                target: convert_expr(tcx, target)?,
+                len: convert_expr(tcx, len)?,
+            },
+            _ => return None,
+        },
+        PropertyKind::Unwrap => match args.as_slice() {
+            [A::Expr(target), A::Ident(variant)] => K::Unwrap {
+                target: convert_expr(tcx, target)?,
+                variant: variant.clone(),
             },
             _ => return None,
         },
@@ -630,6 +742,46 @@ pub(crate) fn render_contract<'tcx>(
             render_expr(tcx, body, ptr, param_names),
             ty
         ),
+        K::Typed { target, ty } => {
+            format!(
+                "Typed({}, {ty})",
+                render_expr(tcx, body, target, param_names)
+            )
+        }
+        K::NonOverlap {
+            left,
+            right,
+            ty,
+            count,
+        } => format!(
+            "NonOverlap({}, {}, {}, {})",
+            render_expr(tcx, body, left, param_names),
+            render_expr(tcx, body, right, param_names),
+            ty,
+            render_expr(tcx, body, count, param_names)
+        ),
+        K::NonOverlapIndices { indices } => {
+            format!(
+                "NonOverlap({})",
+                render_expr(tcx, body, indices, param_names)
+            )
+        }
+        K::ValidString { target, ty, len } => format!(
+            "ValidString({}, {ty}, {})",
+            render_expr(tcx, body, target, param_names),
+            render_expr(tcx, body, len, param_names)
+        ),
+        K::ValidCStr { target, len } => format!(
+            "ValidCStr({}, {})",
+            render_expr(tcx, body, target, param_names),
+            render_expr(tcx, body, len, param_names)
+        ),
+        K::Unwrap { target, variant } => {
+            format!(
+                "Unwrap({}, {variant})",
+                render_expr(tcx, body, target, param_names)
+            )
+        }
         K::ValidNum { target, predicates } => {
             let preds = predicates
                 .iter()
@@ -663,4 +815,63 @@ pub(crate) fn render_provenance(tcx: TyCtxt<'_>, prov: &Provenance) -> String {
         .collect();
     parts.push(tcx.def_path_str(prov.source));
     parts.join(" -> ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustc_driver::{Callbacks, Compilation};
+    use rustc_hir::def_id::LOCAL_CRATE;
+    use rustc_interface::{Config, interface::Compiler};
+    use rustc_session::config::Input;
+    use rustc_span::FileName;
+
+    #[test]
+    fn contract_typed_skips_type_targets_before_signature_filtering() {
+        struct Check;
+        impl Callbacks for Check {
+            fn config(&mut self, config: &mut Config) {
+                let input = "#![feature(no_core)] #![no_core]";
+                config.input = Input::Str {
+                    name: FileName::anon_source_code(input),
+                    input: input.into(),
+                };
+            }
+
+            fn after_expansion<'tcx>(&mut self, _: &Compiler, tcx: TyCtxt<'tcx>) -> Compilation {
+                use PropertyArg::{Expr, Ident, Ty};
+                let ty = Ty(tcx.types.u8);
+                let src = Expr(ContractExpr::Place(ContractPlace {
+                    base: PlaceBase::Arg(0),
+                    projections: vec![],
+                }));
+                let typed =
+                    |target| Property::new_atom(PropertyKind::Typed, vec![target, ty.clone()]);
+                let init = Property::new_atom(
+                    PropertyKind::Init,
+                    vec![src.clone(), ty.clone(), Expr(ContractExpr::Const(1))],
+                );
+                let property = Property::new_and(vec![
+                    typed(Ident("T".into())),
+                    typed(src),
+                    typed(ty.clone()),
+                    init,
+                ]);
+                let candidates = contracts_from_property(tcx, &property, LOCAL_CRATE.as_def_id());
+                assert_eq!(candidates.len(), 2);
+                assert!(matches!(candidates[0].kind, ApiContractKind::Typed { .. }));
+                assert!(matches!(candidates[1].kind, ApiContractKind::Init { .. }));
+                Compilation::Stop
+            }
+        }
+        // A file name lets `config` replace the input before rustc reads it.
+        rustc_driver::run_compiler(
+            &[
+                "rustc".into(),
+                "--crate-type=lib".into(),
+                "contract_test.rs".into(),
+            ],
+            &mut Check,
+        );
+    }
 }

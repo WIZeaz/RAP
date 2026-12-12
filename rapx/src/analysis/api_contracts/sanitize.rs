@@ -177,7 +177,7 @@ fn sanitize_final_contract<'tcx>(
         | ApiContractKind::InBound { ptr, .. }
         | ApiContractKind::Init { ptr, .. }
         | ApiContractKind::Align { ptr, .. } => ptr,
-        ApiContractKind::ValidNum { .. } => return None,
+        _ => return None,
     };
     let source = match ptr {
         CNumExpr::Place(place) => {

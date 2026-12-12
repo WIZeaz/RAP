@@ -464,3 +464,47 @@ impl AsRef<[u8]> for ByteString {
 pub fn nested_mut_as_ref(s: &mut &mut ByteString) {
     let _ = <&mut &mut ByteString as AsRef<[u8]>>::as_ref(&s);
 }
+
+pub unsafe fn property_copy(out: *mut u32, count: usize, input: *const u32) {
+    unsafe { copy_helper(input, out, count) }
+}
+
+unsafe fn copy_helper<T>(src: *const T, dst: *mut T, n: usize) {
+    unsafe { std::ptr::copy_nonoverlapping(src, dst, n) }
+}
+
+pub unsafe fn property_disjoint(data: &mut [u8], indices: [usize; 2]) -> [&mut u8; 2] {
+    unsafe { data.get_disjoint_unchecked_mut(indices) }
+}
+
+pub unsafe fn property_typed<T: Copy>(src: *const T) -> (T, T) {
+    unsafe { (std::ptr::read(src), std::mem::zeroed::<T>()) }
+}
+
+pub unsafe fn property_string(len: usize, data: *mut u8, cap: usize) -> String {
+    unsafe { string_helper(data, len, cap) }
+}
+
+unsafe fn string_helper(ptr: *mut u8, n: usize, cap: usize) -> String {
+    unsafe { String::from_raw_parts(ptr, n, cap) }
+}
+
+pub unsafe fn property_cstr(bytes: &[u8]) -> &std::ffi::CStr {
+    unsafe { cstr_helper(bytes) }
+}
+
+unsafe fn cstr_helper(data: &[u8]) -> &std::ffi::CStr {
+    unsafe { std::ffi::CStr::from_bytes_with_nul_unchecked(data) }
+}
+
+pub unsafe fn property_cstr_ptr(ptr: *const std::ffi::c_char) -> &'static std::ffi::CStr {
+    unsafe { std::ffi::CStr::from_ptr(ptr) }
+}
+
+pub unsafe fn property_unwrap(value: Option<u8>, result: Result<u8, u16>) -> (u8, u16) {
+    unsafe { unwrap_helper(result, value) }
+}
+
+unsafe fn unwrap_helper(result: Result<u8, u16>, value: Option<u8>) -> (u8, u16) {
+    unsafe { (value.unwrap_unchecked(), result.unwrap_err_unchecked()) }
+}

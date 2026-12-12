@@ -652,6 +652,90 @@ fn contract_simple() {
 }
 
 #[test]
+fn contract_property_candidates() {
+    let fixture = "analyze/contract_simple";
+    let path = std::env::temp_dir().join(format!(
+        "rapx-property-candidates-{}.json",
+        std::process::id()
+    ));
+    std::fs::File::create_new(&path).expect("reserve property contract report");
+    run_with_watchdog(
+        fixture,
+        &[
+            "analyze",
+            "contract",
+            "--glob",
+            "property_*",
+            "--dump",
+            path.to_str().unwrap(),
+        ],
+    );
+    let json = std::fs::read_to_string(&path).expect("read property contract JSON");
+    std::fs::remove_file(path).expect("remove property contract JSON");
+    let report: serde_json::Value =
+        serde_json::from_str(&json).expect("parse property contract JSON");
+    let api = |name: &str| {
+        report["apis"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["api"] == name)
+            .unwrap_or_else(|| panic!("missing API {name}: {json}"))
+    };
+    let candidate = |name: &str, contract: &str| {
+        let api = api(name);
+        api["contracts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["contract"] == contract)
+            .unwrap_or_else(|| panic!("missing {contract} on {name}: {api}"))
+    };
+    let text = run_with_watchdog(fixture, &["analyze", "contract", "--glob", "property_*"]);
+    for (name, contract, depends) in [
+        (
+            "property_copy",
+            "NonOverlap(out, input, u32, count)",
+            &["count", "input", "out"][..],
+        ),
+        ("property_disjoint", "NonOverlap(indices)", &["indices"]),
+        ("property_typed", "Typed(src, T)", &["src"]),
+        ("property_typed", "Init(src, T, 1)", &["src"]),
+        (
+            "property_string",
+            "ValidString(data, u8, len)",
+            &["data", "len"],
+        ),
+        ("property_cstr", "ValidCStr(bytes, len(bytes))", &["bytes"]),
+        ("property_cstr_ptr", "ValidCStr(ptr, 1)", &["ptr"]),
+        ("property_unwrap", "Unwrap(value, Some)", &["value"]),
+        ("property_unwrap", "Unwrap(result, Err)", &["result"]),
+    ] {
+        assert_eq!(
+            candidate(name, contract)["depends"],
+            serde_json::json!(depends),
+            "{contract}"
+        );
+        assert_contain(
+            contract_block(&text, name),
+            &format!("contract: {contract}"),
+        );
+    }
+    let copy = candidate("property_copy", "NonOverlap(out, input, u32, count)");
+    assert_contain(&copy["provenances"].to_string(), "copy_helper");
+    let typed_api = api("property_typed");
+    assert_not_contain(&typed_api["contracts"].to_string(), "zeroed");
+    assert!(
+        typed_api["flags"]
+            .as_object()
+            .unwrap()
+            .values()
+            .all(|flag| flag == false),
+        "{typed_api}"
+    );
+}
+
+#[test]
 fn contract_glob_filter() {
     let output = run_with_args("analyze/contract_simple", CMD_ANALYZE_CONTRACT_GLOB);
     assert_contain(&output, "make_slice_via_helper");
@@ -1112,7 +1196,11 @@ fn contract_packed_reference_field_address() {
 fn contract_sanitize_nested_generic() {
     let output = run_with_args("analyze/contract_simple", CMD_ANALYZE_CONTRACT);
     assert_contain(&output, "API: ref_cast_slice:");
-    assert_not_contain(&output, "API: ref_nested_generic:");
+    let remaining: Vec<_> = contract_block(&output, "ref_nested_generic")
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("contract: "))
+        .collect();
+    assert_eq!(remaining, ["Typed(r, u8)"]);
 }
 
 #[test]
