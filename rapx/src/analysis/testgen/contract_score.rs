@@ -1,6 +1,4 @@
 use rustc_abi::FieldIdx;
-use rustc_hash::FxHashSet;
-use rustc_middle::mir::Place;
 
 use super::context::Var;
 use super::context_builder::ContextBuilder;
@@ -25,18 +23,10 @@ pub(crate) fn contract_match_count<'tcx, 'a>(
     contracts: &ApiContracts<'tcx>,
     args: &[ContractArg],
 ) -> usize {
-    let depends: FxHashSet<Place<'tcx>> = contracts
-        .contracts
-        .iter()
-        .flat_map(|contract| contract.depends())
-        .collect();
-    depends
-        .into_iter()
+    contracts
+        .input_places()
         .filter(|place| {
-            let Some(arg_no) = place.local.as_usize().checked_sub(1) else {
-                return false;
-            };
-            let Some(arg) = args.get(arg_no) else {
+            let Some(arg) = args.get(place.local.as_usize() - 1) else {
                 return false;
             };
             if arg.var.is_dummy() {

@@ -735,6 +735,314 @@ fn contract_property_candidates() {
     );
 }
 
+fn address_api(name: &str) -> serde_json::Value {
+    let dir = "analyze/contract_addresses";
+    let file = format!("target/{name}-{}.json", std::process::id());
+    let path = project_path(dir).join(&file);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::File::create_new(&path).unwrap();
+    run_with_watchdog(
+        dir,
+        &["analyze", "contract", "--glob", name, "--dump", &file],
+    );
+    let mut report: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(report["apis"][0]["api"], name, "{report}");
+    report["apis"][0].take()
+}
+
+#[test]
+fn contract_diamond_pairs_origins_with_paths() {
+    let api = address_api("diamond");
+    let block = regex::Regex::new(r"@bb[0-9]+").unwrap();
+    let mut evidence = Vec::new();
+    for c in api["contracts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["contract"] == "NonNull(p)")
+    {
+        let mut paths: Vec<_> = c["provenances"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| block.replace_all(p.as_str().unwrap(), ""))
+            .collect();
+        paths.sort_unstable();
+        evidence.push((c["origin"].as_str(), paths));
+    }
+    evidence.sort_unstable();
+    let slice = "diamond -> std::slice::from_raw_parts";
+    let direct = "diamond -> input_read -> std::ptr::read";
+    let via = "diamond -> via -> input_read -> std::ptr::read";
+    assert_eq!(
+        serde_json::json!(evidence),
+        serde_json::json!([
+            [null, [slice]],
+            ["ValidPtr(data, T, len)", [slice]],
+            ["ValidPtr(src, T, 1)", [direct, via]]
+        ])
+    );
+}
+
+#[test]
+fn contract_hidden_dependencies_merge_only_matching_reports() {
+    let api = address_api("hidden_lengths");
+    assert_eq!(api["flags"]["partial_contract"], true);
+    let init: Vec<_> = api["contracts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["contract"].as_str().unwrap().starts_with("Init("))
+        .map(|c| (&c["contract"], &c["depends"], &c["partial"]))
+        .collect();
+    assert_eq!(
+        serde_json::json!(init),
+        serde_json::json!([
+            ["Init(p, u8, ?)", ["a", "b", "p"], true],
+            ["Init(q, u8, ?)", ["c", "q"], true]
+        ])
+    );
+}
+
+#[test]
+fn contract_stack_slots_are_not_external_addresses() {
+    for name in ["take_local", "take_copy"] {
+        let api = address_api(name);
+        assert!(api["contracts"].as_array().unwrap().is_empty(), "{api}");
+        assert_eq!(api["flags"]["unresolved_local"], true, "{api}");
+    }
+
+    let api = address_api("copied_pointer");
+    let contracts = api["contracts"].as_array().unwrap();
+    assert_eq!(contracts.len(), 6, "{api}");
+    for contract in contracts {
+        assert_eq!(contract["depends"], serde_json::json!(["y"]));
+        assert_eq!(contract["provenances"].as_array().unwrap().len(), 2);
+    }
+}
+
+#[test]
+fn contract_stack_slot_pointer_keeps_independent_length() {
+    let api = address_api("local_with_length");
+    assert_eq!(api["flags"]["unresolved_local"], true);
+    assert_eq!(api["flags"]["partial_contract"], true);
+    let contracts: Vec<_> = api["contracts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| (&c["contract"], &c["depends"], &c["partial"]))
+        .collect();
+    assert_eq!(
+        serde_json::json!(contracts),
+        serde_json::json!([
+            ["Allocated(?, u8, n)", ["n"], true],
+            ["InBound(?, u8, n)", ["n"], true],
+            ["Init(?, u8, n)", ["n"], true],
+            [
+                "ValidNum(size_of(u8) Mul n Le 9223372036854775807)",
+                ["n"],
+                false
+            ]
+        ])
+    );
+}
+
+fn address_contracts(api: &serde_json::Value) -> Vec<&str> {
+    api["contracts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["contract"].as_str().unwrap())
+        .collect()
+}
+
+#[test]
+fn contract_direct_field_write_preserves_address_conditions() {
+    let api = address_api("write_field");
+    assert_eq!(
+        address_contracts(&api),
+        [
+            "Align(&raw const *(p).0, u8)",
+            "Allocated(&raw const *(p).0, u8, 1)",
+            "InBound(&raw const *(p).0, u8, 1)",
+            "NonNull(&raw const *(p).0)",
+        ]
+    );
+    assert!(
+        api["flags"]
+            .as_object()
+            .unwrap()
+            .values()
+            .all(|f| f == false),
+        "{api}"
+    );
+
+    // An independent pointer still requires all of its old contents.
+    let alias = address_api("maybe_alias");
+    assert_eq!(
+        address_contracts(&alias),
+        [
+            "Align(p, u8)",
+            "Allocated(p, u8, 1)",
+            "InBound(p, u8, 1)",
+            "Init(p, u8, 1)",
+            "NonNull(p)",
+            "Typed(p, u8)",
+        ]
+    );
+}
+
+#[test]
+fn contract_static_read_write_keep_zero_input_conditions() {
+    // Before P5b2 static_read had only incompleteness flags and no contracts.
+    let read = address_api("static_read");
+    assert_eq!(
+        address_contracts(&read),
+        [
+            "Align(SLOT, u32)",
+            "Allocated(SLOT, u32, 1)",
+            "InBound(SLOT, u32, 1)",
+            "Init(SLOT, u32, 1)",
+            "NonNull(SLOT)",
+            "Typed(SLOT, u32)",
+        ]
+    );
+    assert!(
+        read["flags"]
+            .as_object()
+            .unwrap()
+            .values()
+            .all(|f| f == false)
+    );
+    assert!(
+        read["contracts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["depends"] == serde_json::json!([]))
+    );
+
+    let write = address_api("static_write");
+    assert_eq!(
+        address_contracts(&write),
+        [
+            "Align(SLOT, u32)",
+            "Allocated(SLOT, u32, 1)",
+            "InBound(SLOT, u32, 1)",
+            "NonNull(SLOT)",
+        ]
+    );
+    assert!(
+        write["flags"]
+            .as_object()
+            .unwrap()
+            .values()
+            .all(|f| f == false)
+    );
+    assert!(!write["contracts"].to_string().contains("Init("));
+}
+
+#[test]
+fn contract_fixed_addresses_keep_identity_offset_and_number() {
+    // Before P5b2 these range contracts all used `?` for the pointer;
+    // fixed_number had no contracts. The two static forms must remain distinct.
+    let prefix = address_api("fixed_prefix");
+    assert_eq!(
+        address_contracts(&prefix),
+        [
+            "Allocated(BUF, u8, n)",
+            "InBound(BUF, u8, n)",
+            "Init(BUF, u8, n)",
+            "ValidNum(size_of(u8) Mul n Le 9223372036854775807)",
+        ]
+    );
+    assert!(
+        prefix["contracts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["depends"] == serde_json::json!(["n"]))
+    );
+
+    let offset = address_api("static_offset");
+    assert_eq!(
+        address_contracts(&offset),
+        [
+            "Align(BUF + 1 bytes, u8)",
+            "Allocated(BUF + 1 bytes, u8, n)",
+            "InBound(BUF + 1 bytes, u8, n)",
+            "Init(BUF + 1 bytes, u8, n)",
+            "NonNull(BUF + 1 bytes)",
+            "NonNull(BUF + 1 bytes)",
+            "ValidNum(size_of(u8) Mul n Le 9223372036854775807)",
+        ]
+    );
+    for kind in ["Allocated", "InBound", "Init"] {
+        let contract = offset["contracts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["contract"].as_str().unwrap().starts_with(kind))
+            .unwrap();
+        assert_eq!(contract["depends"], serde_json::json!(["n"]));
+    }
+
+    let number = address_api("fixed_number");
+    assert_eq!(
+        address_contracts(&number),
+        [
+            "Align((4096 as *const u32), u32)",
+            "Allocated((4096 as *const u32), u32, 1)",
+            "InBound((4096 as *const u32), u32, 1)",
+            "Init((4096 as *const u32), u32, 1)",
+            "NonNull((4096 as *const u32))",
+            "Typed((4096 as *const u32), u32)",
+        ]
+    );
+    assert!(
+        number["flags"]
+            .as_object()
+            .unwrap()
+            .values()
+            .all(|f| f == false)
+    );
+    for api in [prefix, offset, number] {
+        assert!(!api.to_string().contains("AllocId"));
+        assert!(!api.to_string().contains("DefId"));
+        assert!(!api.to_string().contains("Init(?"));
+    }
+}
+
+#[test]
+fn contract_wide_static_offset_is_an_unambiguous_byte_offset() {
+    let api = address_api("wide_read");
+    assert_eq!(
+        address_contracts(&api),
+        [
+            "Align(WIDE + 2 bytes, u16)",
+            "Allocated(WIDE + 2 bytes, u16, 1)",
+            "InBound(WIDE + 2 bytes, u16, 1)",
+            "Init(WIDE + 2 bytes, u16, 1)",
+            "NonNull(WIDE + 2 bytes)",
+            "Typed(WIDE + 2 bytes, u16)",
+        ]
+    );
+    assert!(!api.to_string().contains("WIDE[2]"));
+}
+
+#[test]
+fn contract_direct_statics_and_plain_numbers_add_no_contracts() {
+    for name in ["direct_*", "plain_number"] {
+        let output = run_with_watchdog(
+            "analyze/contract_addresses",
+            &["analyze", "contract", "--glob", name],
+        );
+        assert_not_contain(&output, "contract:");
+    }
+}
+
 #[test]
 fn contract_glob_filter() {
     let output = run_with_args("analyze/contract_simple", CMD_ANALYZE_CONTRACT_GLOB);
@@ -991,13 +1299,21 @@ fn contract_call_destination_overwrite() {
 #[test]
 fn contract_partial_write() {
     let output = run_with_args("analyze/contract_simple", CMD_ANALYZE_CONTRACT);
-    // `(*p).a = x` overwrites the field the ptr::write contract constrains:
-    // the contract must not survive backward past the partial write.
-    assert_contain(&output, "API: partial_write:");
+    // The direct field write satisfies no old-content precondition, but the
+    // field's address, allocation and range still have to be valid.
     let block = contract_block(&output, "partial_write");
-    assert_not_contain(block, "*(p).0");
-    assert_not_contain(block, "  contract: ");
-    assert_contain(block, "unsupported_assign: true");
+    for contract in [
+        "Align(&raw mut *(p).a, u8)",
+        "Allocated(&raw mut *(p).a, u8, 1)",
+        "InBound(&raw mut *(p).a, u8, 1)",
+        "NonNull(&raw mut *(p).a)",
+    ] {
+        assert_contain(block, contract);
+    }
+    assert_not_contain(block, "Init(");
+    assert_not_contain(block, "unsupported_assign: true");
+    assert_not_contain(block, "partial_contract: true");
+    assert_not_contain(block, "incomplete:");
 }
 
 #[test]
@@ -1321,6 +1637,65 @@ fn contract_permuted_type_arguments() {
 }
 
 #[test]
+fn contract_preserves_expression_and_argument_identity() {
+    let output = run_with_watchdog("analyze/contract_nested_env", CMD_ANALYZE_CONTRACT);
+    let grouped = contract_block(&output, "grouped_length");
+    assert_contain(grouped, "Init(p, u8, (n Add a) Mul b)");
+    assert_contain(grouped, "Init(p, u8, n Add (a Mul b))");
+    let args = contract_block(&output, "destructured");
+    assert_contain(args, "NonNull(arg0.0)");
+    assert_contain(args, "NonNull(arg1.0)");
+}
+
+#[test]
+fn contract_generic_element_alignment_and_range() {
+    let output = run_with_watchdog("analyze/contract_nested_env", CMD_ANALYZE_CONTRACT);
+    let array = contract_block(&output, "array_element");
+    assert_contain(array, "Init(a, T, 1)");
+    assert_not_contain(array, "Align(");
+    let slice = contract_block(&output, "nested_slice");
+    assert_contain(slice, "size_of(u16) Mul len(s.0)");
+    assert_not_contain(slice, "Init(");
+    let raw = run_with_watchdog(
+        "analyze/contract_nested_env",
+        CMD_ANALYZE_CONTRACT_NO_SANITIZE,
+    );
+    assert_contain(contract_block(&raw, "array_element"), "Align(a, T)");
+    assert_contain(
+        contract_block(&raw, "nested_slice"),
+        "Init(s.0, u16, len(s.0))",
+    );
+}
+
+#[test]
+fn contract_deep_projection_preserves_partial_and_dependencies() {
+    let dir = "analyze/contract_nested_env";
+    let path = project_path(dir).join("target/deep.json");
+    let _ = std::fs::remove_file(&path);
+    run_with_watchdog(dir, &["analyze", "contract", "--dump", "target/deep.json"]);
+    let report: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let api = report["apis"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["api"] == "deep_actual")
+        .unwrap();
+    let init = api["contracts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["contract"] == "Init(p, u8, ?)")
+        .unwrap_or_else(|| panic!("{api}"));
+    assert_eq!(api["flags"]["partial_contract"], true);
+    assert_eq!(init["partial"], true);
+    assert_eq!(
+        init["depends"],
+        serde_json::json!(["p", "s.next.next.next.next"])
+    );
+    assert_eq!(init["provenances"].as_array().unwrap().len(), 1);
+}
+
+#[test]
 fn contract_cache_separates_root_typing_environments() {
     let output = run_with_watchdog("analyze/contract_nested_env", CMD_ANALYZE_CONTRACT);
     for (api, expected, other) in [
@@ -1510,6 +1885,7 @@ fn contract_ret_transfer_imprecise_degrades() {
     let output = run_with_args("analyze/contract_simple", CMD_ANALYZE_CONTRACT);
     let block = contract_block(&output, "use_offset_ptr");
     assert_contain(block, "Init(?, u8, len)");
+    assert_contain(block, "Allocated(?, u8, len)");
     assert_contain(block, "(partial)");
     assert_contain(block, "unknown_return: true");
     assert_contain(block, "partial_contract: true");
@@ -2158,7 +2534,10 @@ fn mutation_depend_and_widening() {
     assert_contain(block, "unsupported_rvalue: true");
 
     let block = mutation_block(&output, "loop_accum");
-    assert_contain(block, "mutates: *p = Depend([*p])");
+    // k flows through Range.end = k -> _6 -> &mut _6 -> Iterator::next; the
+    // unknown next call conservatively merges all Deref old values with argument
+    // dependencies (spec:351), so k is a data dependency, not switchInt control dependence.
+    assert_contain(block, "mutates: *p = Depend([*p, k])");
     assert_contain(block, "widened: true");
 
     let block = mutation_block(&output, "unknown_ret");

@@ -1204,7 +1204,7 @@
         {
           "place": "*p",
           "fields": [],
-          "value": "Depend([*p])"
+          "value": "Depend([*p, k])"
         }
       ],
       "returns": []

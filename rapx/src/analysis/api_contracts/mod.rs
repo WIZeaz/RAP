@@ -3,13 +3,15 @@
 
 pub mod contract;
 pub mod dataflow;
+pub(crate) mod expr;
 pub mod query;
 pub mod sanitize;
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::rc::Rc;
 
 use glob::Pattern;
+use indexmap::{IndexMap, IndexSet};
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::{self, TyCtxt};
@@ -18,7 +20,10 @@ use serde::Serialize;
 use crate::analysis::Analysis;
 use crate::analysis::api_dependency::{self, ApiDependencyGraph, is_def_id_public};
 
-use contract::{ApiContracts, Incompleteness, render_contract, render_place, render_provenance};
+use contract::{
+    ApiContracts, Incompleteness, kind_dependencies, render_contract, render_place,
+    render_provenance,
+};
 use query::ContractQuery;
 
 pub struct ApiContractsAnalyzer<'tcx> {
@@ -27,8 +32,6 @@ pub struct ApiContractsAnalyzer<'tcx> {
     dump: Option<PathBuf>,
     mono: bool,
     query: ContractQuery<'tcx>,
-    report: Vec<ApiReport<'tcx>>,
-    stats: Stats,
 }
 
 /// Dump statistics: contracts remaining after sanitize, and how many the
@@ -47,14 +50,37 @@ struct Options<'a> {
     glob: Option<&'a str>,
 }
 
-struct ApiReport<'tcx> {
-    api: DefId,
-    monos: Vec<MonoReport<'tcx>>,
+#[derive(Serialize)]
+struct Report<'a> {
+    stats: Stats,
+    options: Options<'a>,
+    apis: Vec<ApiReport>,
 }
 
-struct MonoReport<'tcx> {
-    args: ty::GenericArgsRef<'tcx>,
-    contracts: Rc<ApiContracts<'tcx>>,
+#[derive(Serialize)]
+#[serde(untagged)]
+enum ApiReport {
+    Plain(InstanceReport),
+    Group {
+        api: String,
+        monos: Vec<InstanceReport>,
+    },
+}
+
+#[derive(Serialize)]
+struct InstanceReport {
+    api: String,
+    flags: Incompleteness,
+    contracts: Vec<ContractReport>,
+}
+
+#[derive(Serialize)]
+struct ContractReport {
+    contract: String,
+    origin: Option<String>,
+    provenances: Vec<String>,
+    depends: BTreeSet<String>,
+    partial: bool,
 }
 
 impl<'tcx> Analysis for ApiContractsAnalyzer<'tcx> {
@@ -72,20 +98,25 @@ impl<'tcx> Analysis for ApiContractsAnalyzer<'tcx> {
             graph.build(&config);
             graph
         });
-        self.analyze(graph.as_ref());
-        if self.dump.is_none() {
-            self.emit_text();
+        let report = self.analyze(graph.as_ref());
+        if let Some(path) = &self.dump {
+            let json = serde_json::to_string_pretty(&report)
+                .expect("failed to serialize API contracts report");
+            std::fs::write(path, json)
+                .unwrap_or_else(|err| panic!("failed to write {}: {err}", path.display()));
+            rap_info!("API contracts report dumped to {}", path.display());
+        } else {
+            report.emit_text();
         }
-        self.emit_json();
     }
 }
 
 impl<'tcx> ApiContractsAnalyzer<'tcx> {
-    fn analyze(&mut self, graph: Option<&ApiDependencyGraph<'tcx>>) {
-        let track_stats = self.dump.is_some();
+    fn analyze(&self, graph: Option<&ApiDependencyGraph<'tcx>>) -> Report<'_> {
+        let mut apis = Vec::new();
         // Counterfactual pass for the stats: rerun the same queries without
         // the sanitize rules to count what they filtered.
-        let unfiltered = (track_stats && self.query.sanitize)
+        let unfiltered = (self.dump.is_some() && self.query.sanitize)
             .then(|| ContractQuery::new(self.tcx).with_sanitize(false));
         let mut found = 0;
         let mut retained = 0;
@@ -98,32 +129,50 @@ impl<'tcx> ApiContractsAnalyzer<'tcx> {
             let mut monos = Vec::new();
             for args in instances {
                 let contracts = self.query.query_contracts(api, args);
-                if track_stats {
-                    let kept = self.render_api_contracts(api, &contracts).len();
-                    retained += kept;
-                    found += match &unfiltered {
-                        Some(query) => self
-                            .render_api_contracts(api, &query.query_contracts(api, args))
-                            .len(),
-                        None => kept,
-                    };
+                if let Some(query) = &unfiltered {
+                    found += self
+                        .render_api_contracts(api, &query.query_contracts(api, args))
+                        .len();
                 }
-                // Skip only instances carrying no information at all: an
-                // instance with incompleteness flags is still worth reporting.
-                if contracts.contracts.is_empty() && contracts.flags == Incompleteness::default() {
+                // 没有候选但带有不完整标志的实例仍然需要报告。
+                if contracts.is_empty() && contracts.flags() == Incompleteness::default() {
                     continue;
                 }
-                monos.push(MonoReport { args, contracts });
+                let rendered = self.render_api_contracts(api, &contracts);
+                retained += rendered.len();
+                let instance = InstanceReport {
+                    api: if self.mono {
+                        self.tcx.def_path_str_with_args(api, args)
+                    } else {
+                        self.tcx.def_path_str(api)
+                    },
+                    flags: contracts.flags(),
+                    contracts: rendered,
+                };
+                if self.mono {
+                    monos.push(instance);
+                } else {
+                    apis.push(ApiReport::Plain(instance));
+                }
             }
-            if !monos.is_empty() || unresolved {
-                self.report.push(ApiReport { api, monos });
+            if self.mono && (!monos.is_empty() || unresolved) {
+                apis.push(ApiReport::Group {
+                    api: self.tcx.def_path_str(api),
+                    monos,
+                });
             }
         }
-        if track_stats {
-            self.stats = Stats {
+        Report {
+            stats: Stats {
                 num_contract: retained,
                 num_sanitize: found.saturating_sub(retained),
-            };
+            },
+            options: Options {
+                mono: self.mono,
+                sanitize: self.query.sanitize,
+                glob: self.glob.as_ref().map(Pattern::as_str),
+            },
+            apis,
         }
     }
 
@@ -138,8 +187,6 @@ impl<'tcx> ApiContractsAnalyzer<'tcx> {
             dump,
             mono: false,
             query: ContractQuery::new(tcx),
-            report: Vec::new(),
-            stats: Stats::default(),
         }
     }
 
@@ -174,220 +221,91 @@ impl<'tcx> ApiContractsAnalyzer<'tcx> {
         apis
     }
 
-    fn param_names(&self, api: DefId) -> Vec<String> {
-        crate::helpers::name::parse_signature(self.tcx, api).0
-    }
-
-    /// Render every distinct contract individually (no folding by compound
-    /// origin): each primitive renders in its own form, origin attached as an
-    /// annotation. Folding by origin would falsely imply the whole compound
-    /// holds when only part of its expansion survived.
-    ///
-    /// Contracts identical in (text, origin) but differing only in provenance
-    /// (e.g. Kleene-iteration variants on recursion) are merged, listing every
-    /// provenance chain — no semantic content is folded away.
+    // 相同文本和来源共用一个报告项，保留所有路径的首次出现顺序及依赖并集。
     fn render_api_contracts(
         &self,
         api: DefId,
         contracts: &ApiContracts<'tcx>,
-    ) -> Vec<(String, Option<String>, Vec<String>, Vec<String>, bool)> {
-        let names = self.param_names(api);
+    ) -> Vec<ContractReport> {
+        if contracts.is_empty() {
+            return Vec::new();
+        }
+        let names = crate::helpers::name::parse_signature(self.tcx, api).0;
         let body = self.tcx.optimized_mir(api);
-        let mut out: Vec<(String, Option<String>, Vec<String>, Vec<String>, bool)> = Vec::new();
-        for c in &contracts.contracts {
-            let text = render_contract(self.tcx, body, c, &names);
-            let origin = c
-                .origin
-                .as_ref()
-                .map(|o| format!("{}({})", o.name, o.args.join(", ")));
-            let prov = render_provenance(self.tcx, &c.provenance);
-            let mut depends: Vec<String> = c
-                .depends
-                .iter()
-                .map(|p| render_place(self.tcx, body, p, &names))
-                .collect();
-            depends.sort();
-            depends.dedup();
-            let partial = c.kind.contains_internal_local();
-            match out
-                .iter_mut()
-                .find(|(t, o, _, _, _)| *t == text && *o == origin)
-            {
-                Some((_, _, provs, existing_depends, _)) => {
-                    if !provs.contains(&prov) {
-                        provs.push(prov);
-                    }
-                    existing_depends.extend(depends);
-                    existing_depends.sort();
-                    existing_depends.dedup();
-                }
-                None => out.push((text, origin, vec![prov], depends, partial)),
+        let mut groups = IndexMap::new();
+        for (kind, evidence) in contracts.iter() {
+            let text = render_contract(self.tcx, body, kind, &names);
+            let depends = kind_dependencies(kind);
+            let is_partial = kind.contains_unknown();
+            for evidence in evidence {
+                let origin = evidence
+                    .origin
+                    .as_ref()
+                    .map(|o| format!("{}({})", o.name, o.args.join(", ")));
+                let (paths, deps, partial) = groups
+                    .entry((text.clone(), origin))
+                    .or_insert_with(|| (IndexSet::new(), BTreeSet::new(), false));
+                paths.insert(render_provenance(self.tcx, &evidence.provenance));
+                deps.extend(
+                    depends
+                        .iter()
+                        .map(|p| render_place(self.tcx, body, p, &names)),
+                );
+                *partial |= is_partial;
             }
         }
-        out
+        groups
+            .into_iter()
+            .map(
+                |((contract, origin), (paths, depends, partial))| ContractReport {
+                    contract,
+                    origin,
+                    provenances: paths.into_iter().collect(),
+                    depends,
+                    partial,
+                },
+            )
+            .collect()
     }
+}
 
-    fn push_text(
-        &self,
-        out: &mut String,
-        api: DefId,
-        contracts: &ApiContracts<'tcx>,
-        indent: &str,
-    ) {
-        let flags = contracts.flags;
-        if flags != Default::default() {
-            out.push_str(&format!("{indent}incomplete: {flags:?}\n"));
-        }
-        for (text, origin, provs, _, partial) in self.render_api_contracts(api, contracts) {
-            match origin {
-                Some(o) => out.push_str(&format!("{indent}contract: {text}  (from {o})")),
-                None => out.push_str(&format!("{indent}contract: {text}")),
-            }
-            if partial {
-                out.push_str("  (partial)");
-            }
-            out.push('\n');
-            for prov in provs {
-                out.push_str(&format!("{indent}  from: {prov}\n"));
-            }
-        }
-    }
-
+impl Report<'_> {
     fn emit_text(&self) {
         let mut out = String::from("API Contracts Report:\n");
-        for report in &self.report {
-            out.push_str(&format!("API: {}:\n", self.tcx.def_path_str(report.api)));
-            if self.mono {
-                for mono in &report.monos {
-                    out.push_str(&format!(
-                        "  Mono: {}:\n",
-                        self.tcx.def_path_str_with_args(report.api, mono.args)
-                    ));
-                    self.push_text(&mut out, report.api, &mono.contracts, "    ");
+        for api in &self.apis {
+            match api {
+                ApiReport::Plain(instance) => instance.push_text(&mut out, "API", ""),
+                ApiReport::Group { api, monos } => {
+                    out.push_str(&format!("API: {api}:\n"));
+                    for instance in monos {
+                        instance.push_text(&mut out, "Mono", "  ");
+                    }
                 }
-            } else if let Some(mono) = report.monos.first() {
-                self.push_text(&mut out, report.api, &mono.contracts, "  ");
             }
         }
         rap_info!("{out}");
     }
+}
 
-    fn json_api(
-        &self,
-        api: DefId,
-        args: Option<ty::GenericArgsRef<'tcx>>,
-        contracts: &ApiContracts<'tcx>,
-    ) -> JsonApi {
-        JsonApi {
-            api: args.map_or_else(
-                || self.tcx.def_path_str(api),
-                |args| self.tcx.def_path_str_with_args(api, args),
-            ),
-            flags: contracts.flags,
-            contracts: self
-                .render_api_contracts(api, contracts)
-                .into_iter()
-                .map(
-                    |(contract, origin, provenances, depends, partial)| JsonContract {
-                        contract,
-                        origin,
-                        provenances,
-                        depends,
-                        partial,
-                    },
-                )
-                .collect(),
+impl InstanceReport {
+    fn push_text(&self, out: &mut String, label: &str, indent: &str) {
+        out.push_str(&format!("{indent}{label}: {}:\n", self.api));
+        let indent = format!("{indent}  ");
+        if self.flags != Default::default() {
+            out.push_str(&format!("{indent}incomplete: {:?}\n", self.flags));
+        }
+        for c in &self.contracts {
+            out.push_str(&format!("{indent}contract: {}", c.contract));
+            if let Some(o) = &c.origin {
+                out.push_str(&format!("  (from {o})"));
+            }
+            if c.partial {
+                out.push_str("  (partial)");
+            }
+            out.push('\n');
+            for prov in &c.provenances {
+                out.push_str(&format!("{indent}  from: {prov}\n"));
+            }
         }
     }
-
-    fn emit_json(&self) {
-        let Some(path) = &self.dump else {
-            return;
-        };
-        let options = Options {
-            mono: self.mono,
-            sanitize: self.query.sanitize,
-            glob: self.glob.as_ref().map(Pattern::as_str),
-        };
-        let json = if self.mono {
-            serde_json::to_string_pretty(&JsonGroupedReport {
-                stats: self.stats,
-                options,
-                apis: self
-                    .report
-                    .iter()
-                    .map(|report| JsonGroupedApi {
-                        api: self.tcx.def_path_str(report.api),
-                        monos: report
-                            .monos
-                            .iter()
-                            .map(|mono| self.json_api(report.api, Some(mono.args), &mono.contracts))
-                            .collect(),
-                    })
-                    .collect(),
-            })
-        } else {
-            serde_json::to_string_pretty(&JsonReport {
-                stats: self.stats,
-                options,
-                apis: self
-                    .report
-                    .iter()
-                    .filter_map(|report| {
-                        report
-                            .monos
-                            .first()
-                            .map(|mono| self.json_api(report.api, None, &mono.contracts))
-                    })
-                    .collect(),
-            })
-        }
-        .expect("failed to serialize API contracts report");
-        std::fs::write(path, &json)
-            .unwrap_or_else(|err| panic!("failed to write {}: {err}", path.display()));
-        rap_info!("API contracts report dumped to {}", path.display());
-    }
-}
-
-#[derive(Serialize)]
-struct JsonGroupedReport<'a> {
-    stats: Stats,
-    options: Options<'a>,
-    apis: Vec<JsonGroupedApi>,
-}
-
-#[derive(Serialize)]
-struct JsonGroupedApi {
-    api: String,
-    monos: Vec<JsonApi>,
-}
-
-#[derive(Serialize)]
-struct JsonReport<'a> {
-    stats: Stats,
-    options: Options<'a>,
-    apis: Vec<JsonApi>,
-}
-
-#[derive(Serialize)]
-struct JsonApi {
-    api: String,
-    flags: Incompleteness,
-    contracts: Vec<JsonContract>,
-}
-
-#[derive(Serialize)]
-struct JsonContract {
-    contract: String,
-    /// The compound property this contract was expanded from, if any
-    /// (display metadata; never used for folding).
-    origin: Option<String>,
-    /// Every call path through which this contract was witnessed
-    /// (recursion can produce several variants of one contract).
-    provenances: Vec<String>,
-    /// Input-argument places that may affect this contract, with fields and
-    /// dereferences preserved.
-    depends: Vec<String>,
-    /// Contains `InternalLocal`: informational, not a checkable precondition.
-    partial: bool,
 }

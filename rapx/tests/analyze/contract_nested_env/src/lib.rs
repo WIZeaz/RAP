@@ -85,3 +85,53 @@ pub unsafe fn concrete_dispatch(p: *const u16, q: *const u16) -> u16 {
 pub unsafe fn unresolved_dispatch<D: ContractDispatch<u16>>(p: *const u16) -> *const u16 {
     unsafe { D::forward(p, p) }
 }
+
+fn field_slice<T>(s: (&[T],)) -> &[T] {
+    unsafe { core::slice::from_raw_parts(s.0.as_ptr(), s.0.len()) }
+}
+
+pub fn nested_slice(s: (&[u16],)) -> &[u16] {
+    field_slice(s)
+}
+
+pub unsafe fn array_element<T: Copy, const N: usize>(a: &[T; N]) -> T {
+    unsafe { core::ptr::read(a as *const [T; N] as *const T) }
+}
+
+fn left(n: usize, a: usize, b: usize) -> usize {
+    (n + a) * b
+}
+
+fn right(n: usize, a: usize, b: usize) -> usize {
+    n + a * b
+}
+
+pub unsafe fn grouped_length<'a>(
+    p: *const u8,
+    n: usize,
+    a: usize,
+    b: usize,
+    first: bool,
+) -> &'a [u8] {
+    let len = if first { left(n, a, b) } else { right(n, a, b) };
+    unsafe { core::slice::from_raw_parts(p, len) }
+}
+
+pub unsafe fn destructured((p,): (*const u8,), (q,): (*const u8,)) -> (u8, u8) {
+    unsafe { (core::ptr::read(p), core::ptr::read(q)) }
+}
+
+#[derive(Debug)]
+pub struct Nest<T> {
+    pub next: T,
+}
+
+type Four<T> = Nest<Nest<Nest<Nest<T>>>>;
+
+unsafe fn deep_slice<'a>(p: *const u8, s: Four<Nest<usize>>) -> &'a [u8] {
+    unsafe { core::slice::from_raw_parts(p, s.next.next.next.next.next) }
+}
+
+pub unsafe fn deep_actual<'a>(p: *const u8, s: Four<Four<Nest<usize>>>) -> &'a [u8] {
+    unsafe { deep_slice(p, s.next.next.next.next) }
+}

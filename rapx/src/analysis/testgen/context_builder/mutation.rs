@@ -265,10 +265,8 @@ impl<'tcx, 'a> ContextBuilder<'tcx, 'a> {
         contracts: &ApiContracts<'tcx>,
     ) -> Vec<MutationUseRelation<'tcx>> {
         let contract_args: FxHashSet<usize> = contracts
-            .contracts
-            .iter()
-            .flat_map(|contract| contract.depends())
-            .filter_map(|place| place.local.as_usize().checked_sub(1))
+            .input_places()
+            .map(|place| place.local.as_usize())
             .collect();
         let mut out = Vec::new();
         for (idx, arg) in call.args.iter().copied().enumerate() {
@@ -276,7 +274,7 @@ impl<'tcx, 'a> ContextBuilder<'tcx, 'a> {
                 continue;
             }
             let j = idx + 1;
-            let in_contract = contract_args.contains(&idx);
+            let in_contract = contract_args.contains(&j);
             for var in self.use_roots(arg) {
                 let Some(info) = self.mutation_of(var) else {
                     continue;

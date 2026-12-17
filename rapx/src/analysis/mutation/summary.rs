@@ -3,20 +3,16 @@
 use rustc_abi::FieldIdx;
 use rustc_hash::{FxHashMap, FxHashSet};
 use rustc_hir::def_id::DefId;
-use rustc_middle::mir::{Local, Place, PlaceElem};
+use rustc_middle::mir::{BorrowKind, Local, MutBorrowKind, Place, PlaceElem, RawPtrKind};
 use rustc_middle::ty::{EarlyBinder, GenericArgsRef, Mutability, Ty, TyCtxt, TyKind, TypingEnv};
 use serde::Serialize;
 
 use super::table::{PlaceTemplate, TableEntry, ValueTemplate};
 use crate::analysis::alias::adt_from_ty;
-use crate::analysis::api_contracts::contract::{AddrKind, CNumExpr, map_expr_types};
+use crate::analysis::api_contracts::expr::{Expr, MAX_PROJ_LEN};
 
 #[cfg(not(rapx_has_skip_norm_wip))]
 use crate::compat::SkipNormWip;
-
-/// Cap on projection-chain length after substitution: bounds the place
-/// universe so loop-carried derivation cannot diverge.
-pub(crate) const MAX_PROJ_LEN: usize = 8;
 
 /// Cap on how many single-field ADT hops a pointer-wrapper chain may take.
 /// Bounds the walk (`Box -> Unique -> NonNull -> *const`) on pathological
@@ -25,9 +21,6 @@ pub(crate) const MAX_PTR_WRAPPER_DEPTH: usize = 4;
 
 /// Cap on alternative value expressions kept per place before widening.
 pub(crate) const MAX_CANDIDATES: usize = 4;
-
-/// Cap on expression-tree depth before widening.
-pub(crate) const MAX_EXPR_DEPTH: usize = 8;
 
 /// Coverage annotations (NOT an error type): `values` always holds; flags only
 /// record known gaps. Kept as a struct (not Result) because the dataflow join
@@ -58,42 +51,24 @@ impl Incompleteness {
 /// (after widening) a set of dependency places the value may derive from.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ValueSet<'tcx> {
-    pub exprs: FxHashSet<CNumExpr<'tcx>>,
+    pub exprs: FxHashSet<Expr<'tcx>>,
     pub impact: FxHashSet<Place<'tcx>>,
     pub widened: bool,
 }
 
 impl<'tcx> ValueSet<'tcx> {
-    pub(crate) fn from_expr(e: CNumExpr<'tcx>) -> Self {
-        match e {
-            // `Depend` is output-only: it is materialized from `impact` by
-            // `candidates()`, never stored in `exprs`.
-            CNumExpr::Depend(ps) => Self::unknown(ps.into_iter().collect()),
-            e if expr_depth(&e) > MAX_EXPR_DEPTH => {
-                let mut impact = FxHashSet::default();
-                visit_leaves(&e, &mut |p| {
-                    impact.insert(p);
-                });
-                Self {
-                    exprs: FxHashSet::default(),
-                    impact,
-                    widened: true,
-                }
-            }
-            e => Self {
-                exprs: FxHashSet::from_iter([e]),
-                impact: Default::default(),
-                widened: false,
-            },
+    pub(crate) fn from_expr(e: Expr<'tcx>) -> Self {
+        if !e.is_exact() {
+            return Self::unknown(e.deps());
+        }
+        Self {
+            exprs: FxHashSet::from_iter([e]),
+            ..Self::default()
         }
     }
 
-    pub(crate) fn from_place(p: Place<'tcx>) -> Self {
-        Self::from_expr(CNumExpr::Place(p))
-    }
-
-    pub(crate) fn from_const(n: u128) -> Self {
-        Self::from_expr(CNumExpr::Const(n))
+    pub(crate) fn from_place(tcx: TyCtxt<'tcx>, p: Place<'tcx>) -> Self {
+        Self::from_expr(Expr::read(tcx, p))
     }
 
     pub(crate) fn unknown(impact: FxHashSet<Place<'tcx>>) -> Self {
@@ -111,7 +86,7 @@ impl<'tcx> ValueSet<'tcx> {
     pub(crate) fn deps(&self) -> FxHashSet<Place<'tcx>> {
         let mut out = self.impact.clone();
         for e in &self.exprs {
-            visit_leaves(e, &mut |p| {
+            e.visit_places(|p| {
                 out.insert(p);
             });
         }
@@ -123,7 +98,7 @@ impl<'tcx> ValueSet<'tcx> {
         if !self.widened && (other.widened || other.exprs.len() > MAX_CANDIDATES) {
             let dropped: Vec<_> = self.exprs.drain().collect();
             for e in dropped {
-                visit_leaves(&e, &mut |p| {
+                e.visit_places(|p| {
                     changed |= self.impact.insert(p);
                 });
             }
@@ -132,7 +107,7 @@ impl<'tcx> ValueSet<'tcx> {
         }
         if self.widened {
             for e in &other.exprs {
-                visit_leaves(e, &mut |p| {
+                e.visit_places(|p| {
                     changed |= self.impact.insert(p);
                 });
             }
@@ -143,12 +118,10 @@ impl<'tcx> ValueSet<'tcx> {
                     changed = true;
                 }
             }
-            if self.exprs.len() > MAX_CANDIDATES
-                || self.exprs.iter().any(|e| expr_depth(e) > MAX_EXPR_DEPTH)
-            {
+            if self.exprs.len() > MAX_CANDIDATES || self.exprs.iter().any(|e| !e.is_exact()) {
                 let dropped: Vec<_> = self.exprs.drain().collect();
                 for e in dropped {
-                    visit_leaves(&e, &mut |p| {
+                    e.visit_places(|p| {
                         changed |= self.impact.insert(p);
                     });
                 }
@@ -162,55 +135,12 @@ impl<'tcx> ValueSet<'tcx> {
         changed
     }
 
-    pub(crate) fn candidates(&self) -> Vec<CNumExpr<'tcx>> {
+    pub(crate) fn candidates(&self) -> Vec<Expr<'tcx>> {
         let mut out: Vec<_> = self.exprs.iter().cloned().collect();
         if self.widened || self.exprs.is_empty() || !self.impact.is_empty() {
-            out.push(CNumExpr::Depend(canonical_depend(
-                self.impact.iter().copied(),
-            )));
+            out.push(Expr::unknown(self.impact.iter().copied()));
         }
         out
-    }
-}
-
-/// Canonical (deduped, deterministically sorted) dependency list.
-pub(crate) fn canonical_depend<'tcx>(
-    places: impl IntoIterator<Item = Place<'tcx>>,
-) -> Vec<Place<'tcx>> {
-    let set: FxHashSet<Place<'tcx>> = places.into_iter().collect();
-    let mut out: Vec<_> = set.into_iter().collect();
-    out.sort_by_cached_key(|p| (p.local.as_usize(), format!("{:?}", p.projection)));
-    out
-}
-
-pub(crate) fn expr_depth(e: &CNumExpr<'_>) -> usize {
-    match e {
-        CNumExpr::Place(_)
-        | CNumExpr::Const(_)
-        | CNumExpr::SizeOf(_)
-        | CNumExpr::AlignOf(_)
-        | CNumExpr::Depend(_)
-        | CNumExpr::InternalLocal
-        | CNumExpr::AddrOf { .. } => 1,
-        CNumExpr::Len(x) => 1 + expr_depth(x),
-        CNumExpr::Binary { lhs, rhs, .. } => 1 + expr_depth(lhs).max(expr_depth(rhs)),
-    }
-}
-
-pub(crate) fn visit_leaves<'tcx>(e: &CNumExpr<'tcx>, f: &mut dyn FnMut(Place<'tcx>)) {
-    match e {
-        CNumExpr::Place(p) => f(*p),
-        CNumExpr::AddrOf { place, .. } => f(*place),
-        CNumExpr::Depend(ps) => ps.iter().for_each(|p| f(*p)),
-        CNumExpr::Len(x) => visit_leaves(x, f),
-        CNumExpr::Binary { lhs, rhs, .. } => {
-            visit_leaves(lhs, f);
-            visit_leaves(rhs, f);
-        }
-        CNumExpr::Const(_)
-        | CNumExpr::SizeOf(_)
-        | CNumExpr::AlignOf(_)
-        | CNumExpr::InternalLocal => {}
     }
 }
 
@@ -257,14 +187,11 @@ pub(crate) fn instantiate_summary<'tcx>(
     let place = |p: Place<'tcx>| {
         tcx.instantiate_and_normalize_erasing_regions(args, env, EarlyBinder::bind(tcx, p))
     };
-    let ty = |t: Ty<'tcx>| {
-        tcx.instantiate_and_normalize_erasing_regions(args, env, EarlyBinder::bind(tcx, t))
-    };
     let value = |v: &ValueSet<'tcx>| ValueSet {
         exprs: v
             .exprs
             .iter()
-            .map(|e| map_expr_types(e, &place, &ty))
+            .map(|e| e.instantiate(tcx, args, env))
             .collect(),
         impact: v.impact.iter().copied().map(&place).collect(),
         widened: v.widened,
@@ -543,14 +470,6 @@ fn wrapped_value_elems<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Vec<Plac
 }
 
 /// 地址种类取自 callee 返回类型。
-fn addr_kind(out: Ty<'_>) -> AddrKind {
-    match out.kind() {
-        TyKind::RawPtr(_, Mutability::Mut) => AddrKind::RawMut,
-        TyKind::RawPtr(_, _) => AddrKind::RawConst,
-        TyKind::Ref(_, _, Mutability::Mut) => AddrKind::Mut,
-        _ => AddrKind::Shared,
-    }
-}
 
 /// 实例化值模板：结果是 callee frame 中代表该关系的 `ValueSet`。
 fn instantiate_value<'tcx>(
@@ -564,21 +483,30 @@ fn instantiate_value<'tcx>(
         .instantiate(tcx, callee_args)
         .skip_norm_wip();
     match v {
-        ValueTemplate::Arg(k) => Some(ValueSet::from_place(Place {
-            local: Local::from_usize(k + 1),
-            projection: tcx.mk_place_elems(&[]),
-        })),
-        ValueTemplate::Pointee(k) => Some(ValueSet::from_place(Place {
-            local: Local::from_usize(k + 1),
-            projection: tcx.mk_place_elems(&[PlaceElem::Deref]),
-        })),
+        ValueTemplate::Arg(k) => Some(ValueSet::from_place(
+            tcx,
+            Place {
+                local: Local::from_usize(k + 1),
+                projection: tcx.mk_place_elems(&[]),
+            },
+        )),
+        ValueTemplate::Pointee(k) => Some(ValueSet::from_place(
+            tcx,
+            Place {
+                local: Local::from_usize(k + 1),
+                projection: tcx.mk_place_elems(&[PlaceElem::Deref]),
+            },
+        )),
         ValueTemplate::WrappedValue(k) => {
             let ty = *sig.inputs().skip_binder().get(*k)?;
             let elems = wrapped_value_elems(tcx, ty)?;
-            Some(ValueSet::from_place(Place {
-                local: Local::from_usize(k + 1),
-                projection: tcx.mk_place_elems(&elems),
-            }))
+            Some(ValueSet::from_place(
+                tcx,
+                Place {
+                    local: Local::from_usize(k + 1),
+                    projection: tcx.mk_place_elems(&elems),
+                },
+            ))
         }
         ValueTemplate::AddrOfWrappedValue(k) => {
             let ty = *sig.inputs().skip_binder().get(*k)?;
@@ -587,10 +515,19 @@ fn instantiate_value<'tcx>(
                 local: Local::from_usize(k + 1),
                 projection: tcx.mk_place_elems(&elems),
             };
-            Some(ValueSet::from_expr(CNumExpr::AddrOf {
-                place,
-                kind: addr_kind(sig.output().skip_binder()),
-            }))
+            Some(ValueSet::from_expr(Expr::at(tcx, place, |p| {
+                match sig.output().skip_binder().kind() {
+                    TyKind::RawPtr(_, Mutability::Mut) => Expr::RawPtr(RawPtrKind::Mut, p),
+                    TyKind::RawPtr(_, _) => Expr::RawPtr(RawPtrKind::Const, p),
+                    TyKind::Ref(_, _, Mutability::Mut) => Expr::Ref(
+                        BorrowKind::Mut {
+                            kind: MutBorrowKind::Default,
+                        },
+                        p,
+                    ),
+                    _ => Expr::Ref(BorrowKind::Shared, p),
+                }
+            })))
         }
         ValueTemplate::Depend(ts) => {
             let mut places = Vec::new();
