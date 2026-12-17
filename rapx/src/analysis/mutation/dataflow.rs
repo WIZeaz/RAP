@@ -9,8 +9,8 @@ use rustc_abi::FieldIdx;
 use rustc_hash::{FxHashMap, FxHashSet};
 use rustc_hir::def_id::DefId;
 use rustc_middle::mir::{
-    AggregateKind, BinOp, Body, BorrowKind, Local, Location, Operand, Place, PlaceElem, RawPtrKind,
-    Rvalue, Statement, StatementKind, Terminator, TerminatorKind, UnOp,
+    AggregateKind, BinOp, Body, Local, Location, Operand, Place, PlaceElem, Rvalue, Statement,
+    StatementKind, Terminator, TerminatorKind, UnOp,
 };
 use rustc_middle::ty::{GenericArgsRef, Ty, TyCtxt, TyKind, TypingEnv};
 use rustc_mir_dataflow::fmt::DebugWithContext;
@@ -18,12 +18,12 @@ use rustc_mir_dataflow::{Analysis, Forward, JoinSemiLattice};
 
 use super::query::MutationQuery;
 use super::summary::{
-    Incompleteness, MAX_CANDIDATES, MAX_EXPR_DEPTH, MutationSummary, ResolveOutcome, ValueSet,
-    append_projection, canonical_depend, expr_depth, is_observable, is_ptr_like_ty,
-    is_ptr_wrapper_ty, resolve_place, visit_leaves,
+    Incompleteness, MAX_CANDIDATES, MutationSummary, ResolveOutcome, ValueSet, append_projection,
+    is_observable, is_ptr_like_ty, is_ptr_wrapper_ty, resolve_place,
 };
-use crate::analysis::api_contracts::contract::{AddrKind, CNumExpr};
-use crate::verify::contract::types::NumericBinOp;
+use crate::analysis::api_contracts::expr::{
+    Expr, MAX_EXPR_DEPTH, Op, PlaceExpr, insert_place_dependency, projections_supported,
+};
 
 #[cfg(not(rapx_has_skip_norm_wip))]
 use crate::compat::SkipNormWip;
@@ -394,7 +394,8 @@ impl<'tcx> Analysis<'tcx> for MutationDataflow<'_, 'tcx> {
             if k == 0 {
                 // Aggregate returns are field facts (`_0.0`, `_0.1`): map the
                 // field projection onto the destination, not the whole place.
-                let value = self.subst_value(v, &actual_values, &actual_places, &actuals);
+                let value =
+                    Self::subst_value(self.tcx, v, &actual_values, &actual_places, &actuals);
                 match append_projection(self.tcx, destination, &w.projection) {
                     Some(p) => self.write_concrete(state, p, value),
                     None => state.flags.unresolved_place = true,
@@ -416,7 +417,7 @@ impl<'tcx> Analysis<'tcx> for MutationDataflow<'_, 'tcx> {
                 state.flags.unresolved_place = true;
                 continue;
             }
-            let value = self.subst_value(v, &actual_values, &actual_places, &actuals);
+            let value = Self::subst_value(self.tcx, v, &actual_values, &actual_places, &actuals);
             for a in targets {
                 match append_projection(self.tcx, a, &w.projection[1..]) {
                     Some(p) => self.write_concrete(state, p, value.clone()),
@@ -512,6 +513,21 @@ impl<'tcx> MutationDomain<'tcx> {
         place: &Place<'tcx>,
         depth: usize,
     ) -> Option<ValueSet<'tcx>> {
+        if !projections_supported(place) {
+            let mut deps = FxHashSet::default();
+            insert_place_dependency(tcx, place, &mut deps);
+            let mut impact = FxHashSet::default();
+            for p in deps {
+                if let Some(v) =
+                    Self::read_direct_in(tcx, arg_count, store, derivation, rebound, &p, depth + 1)
+                {
+                    impact.extend(v.deps());
+                } else {
+                    impact.insert(p);
+                }
+            }
+            return Some(ValueSet::unknown(impact));
+        }
         if let Some(v) = store.get(place) {
             return Some(v.clone());
         }
@@ -595,7 +611,7 @@ impl<'tcx> MutationDomain<'tcx> {
                 }
                 return Some(out);
             }
-            return Some(ValueSet::from_place(*place));
+            return Some(ValueSet::from_place(tcx, *place));
         }
         None
     }
@@ -614,82 +630,42 @@ impl<'tcx> MutationDomain<'tcx> {
         original: &Place<'tcx>,
         depth: usize,
     ) -> ValueSet<'tcx> {
-        let mut out = ValueSet::default();
-        let mut impact = v.impact.clone();
+        let mut out = ValueSet {
+            impact: v.impact.clone(),
+            ..ValueSet::default()
+        };
         for e in &v.exprs {
-            match e {
-                CNumExpr::Place(q) => match append_projection(tcx, q, suffix) {
-                    Some(projected) => match Self::read_direct_in(
-                        tcx,
-                        arg_count,
-                        store,
-                        derivation,
-                        rebound,
-                        &projected,
-                        depth + 1,
-                    ) {
-                        Some(pv) => {
-                            out.join(&pv);
-                        }
-                        None => {
-                            impact.insert(projected);
-                            out.widened = true;
-                        }
-                    },
-                    None => {
-                        impact.insert(*q);
-                        impact.insert(*original);
-                        out.widened = true;
-                    }
-                },
-                CNumExpr::AddrOf { place, kind: _ } => match suffix.split_first() {
-                    Some((PlaceElem::Deref, rest)) => match append_projection(tcx, place, rest) {
-                        Some(target) => match Self::read_direct_in(
-                            tcx,
-                            arg_count,
-                            store,
-                            derivation,
-                            rebound,
-                            &target,
-                            depth + 1,
-                        ) {
-                            Some(pv) => {
-                                out.join(&pv);
-                            }
-                            None => {
-                                impact.insert(target);
-                                out.widened = true;
-                            }
-                        },
-                        None => {
-                            impact.insert(*place);
-                            out.widened = true;
-                        }
-                    },
-                    None => {
-                        out.exprs.insert(e.clone());
-                    }
-                    Some(_) => {
-                        impact.insert(*original);
-                        out.widened = true;
-                    }
-                },
-                _ if suffix.is_empty() => {
-                    out.exprs.insert(e.clone());
-                }
-                _ => {
-                    visit_leaves(e, &mut |p| {
-                        impact.insert(p);
-                    });
-                    impact.insert(*original);
+            if suffix.is_empty() {
+                out.exprs.insert(e.clone());
+                continue;
+            }
+            let projected = e.project(tcx, suffix);
+            if let Some(Expr::Read(p)) = &projected
+                && let Some(target) = p.mir()
+            {
+                if let Some(pv) = Self::read_direct_in(
+                    tcx,
+                    arg_count,
+                    store,
+                    derivation,
+                    rebound,
+                    &target,
+                    depth + 1,
+                ) {
+                    out.join(&pv);
+                } else {
+                    out.impact.insert(target);
                     out.widened = true;
                 }
+            } else {
+                out.impact.extend(e.deps());
+                out.impact.insert(*original);
+                out.widened = true;
             }
         }
-        out.impact = impact;
         if v.widened || v.exprs.len() > MAX_CANDIDATES {
             for e in &v.exprs {
-                visit_leaves(e, &mut |p| {
+                e.visit_places(|p| {
                     out.impact.insert(p);
                 });
             }
@@ -983,27 +959,15 @@ impl<'a, 'tcx> MutationDataflow<'a, 'tcx> {
         match rvalue {
             Rvalue::Use(op, _) => self.eval_operand(state, op),
             Rvalue::CopyForDeref(p) => self.read(state, p),
-            Rvalue::Ref(_, borrow, p) => {
-                let kind = match borrow {
-                    BorrowKind::Mut { .. } => AddrKind::Mut,
-                    BorrowKind::Shared | BorrowKind::Fake(_) => AddrKind::Shared,
-                };
-                self.addr_of_value(state, p, kind)
-            }
-            Rvalue::RawPtr(kind, p) => {
-                let kind = match kind {
-                    RawPtrKind::Mut => AddrKind::RawMut,
-                    RawPtrKind::Const | RawPtrKind::FakeForPtrMetadata => AddrKind::RawConst,
-                };
-                self.addr_of_value(state, p, kind)
-            }
+            Rvalue::Ref(_, kind, p) => self.addr_of_value(state, p, |p| Expr::Ref(*kind, p)),
+            Rvalue::RawPtr(kind, p) => self.addr_of_value(state, p, |p| Expr::RawPtr(*kind, p)),
             Rvalue::BinaryOp(op, ops) => {
                 let (a, b) = &**ops;
                 self.eval_binary(state, op, a, b)
             }
             Rvalue::UnaryOp(UnOp::Neg, op) => {
                 let v = self.eval_operand(state, op);
-                eval_binary_values(NumericBinOp::Sub, &ValueSet::from_const(0), &v)
+                map_values(&v, |x| Some(Expr::Unary(UnOp::Neg, Box::new(x))))
             }
             Rvalue::UnaryOp(_, op) => {
                 let deps = self.eval_operand(state, op).deps();
@@ -1033,6 +997,11 @@ impl<'a, 'tcx> MutationDataflow<'a, 'tcx> {
                     ValueSet::unknown(deps)
                 }
             }
+            Rvalue::Cast(kind @ rustc_middle::mir::CastKind::IntToInt, op, ty) => {
+                map_values(&self.eval_operand(state, op), |x| {
+                    Some(Expr::Cast(*kind, Box::new(x), *ty))
+                })
+            }
             Rvalue::Cast(_, op, _) => self.eval_operand(state, op),
             _ => {
                 let deps = self.rvalue_deps(state, rvalue);
@@ -1050,8 +1019,11 @@ impl<'a, 'tcx> MutationDataflow<'a, 'tcx> {
         &self,
         state: &MutationDomain<'tcx>,
         place: &Place<'tcx>,
-        kind: AddrKind,
+        access: impl Fn(PlaceExpr<'tcx>) -> Expr<'tcx>,
     ) -> ValueSet<'tcx> {
+        if !projections_supported(place) {
+            return self.read(state, place);
+        }
         // A thin `AddrOf` captures only the data address. For unsized pointees
         // (`&[T]`, `&str`, trait objects) the value also carries metadata
         // (length/vtable); emitting `&*p` would silently drop the length
@@ -1077,7 +1049,7 @@ impl<'a, 'tcx> MutationDataflow<'a, 'tcx> {
             ResolveOutcome::Places(ps) if !ps.is_empty() => {
                 let mut out = ValueSet::default();
                 for p in ps {
-                    out.join(&ValueSet::from_expr(CNumExpr::AddrOf { place: p, kind }));
+                    out.join(&ValueSet::from_expr(Expr::at(self.tcx, p, &access)));
                 }
                 out
             }
@@ -1085,10 +1057,7 @@ impl<'a, 'tcx> MutationDataflow<'a, 'tcx> {
             // the borrowed expression's data dependencies so an unresolved
             // pointee does not collapse to `Depend([])`.
             _ => {
-                let mut out = ValueSet::from_expr(CNumExpr::AddrOf {
-                    place: *place,
-                    kind,
-                });
+                let mut out = ValueSet::from_expr(Expr::at(self.tcx, *place, access));
                 // Only for deref-sourced borrows (`&(*tmp)`): reborrowing a
                 // value through an unresolved pointer is where the pointee's
                 // input dependencies would otherwise be lost. A plain
@@ -1108,10 +1077,9 @@ impl<'a, 'tcx> MutationDataflow<'a, 'tcx> {
     fn eval_operand(&self, state: &MutationDomain<'tcx>, op: &Operand<'tcx>) -> ValueSet<'tcx> {
         match op {
             Operand::Copy(p) | Operand::Move(p) => self.read(state, p),
-            Operand::Constant(c) => match c.const_.try_to_scalar_int() {
-                Some(int) => ValueSet::from_const(int.to_bits(int.size())),
-                None => ValueSet::unknown(Default::default()),
-            },
+            Operand::Constant(c) if c.const_.try_to_scalar_int().is_some() => {
+                ValueSet::from_expr(Expr::Const(c.const_))
+            }
             _ => ValueSet::unknown(Default::default()),
         }
     }
@@ -1136,20 +1104,14 @@ impl<'a, 'tcx> MutationDataflow<'a, 'tcx> {
         }
     }
 
-    fn numeric_bin_op(op: BinOp) -> Option<NumericBinOp> {
-        Some(match op {
-            BinOp::Add | BinOp::AddUnchecked | BinOp::AddWithOverflow => NumericBinOp::Add,
-            BinOp::Sub | BinOp::SubUnchecked | BinOp::SubWithOverflow => NumericBinOp::Sub,
-            BinOp::Mul | BinOp::MulUnchecked | BinOp::MulWithOverflow => NumericBinOp::Mul,
-            BinOp::Div => NumericBinOp::Div,
-            BinOp::Rem => NumericBinOp::Rem,
-            BinOp::BitXor => NumericBinOp::BitXor,
-            BinOp::BitAnd => NumericBinOp::BitAnd,
-            BinOp::BitOr => NumericBinOp::BitOr,
-            BinOp::Shl | BinOp::ShlUnchecked => NumericBinOp::Shl,
-            BinOp::Shr | BinOp::ShrUnchecked => NumericBinOp::Shr,
-            _ => return None,
-        })
+    fn numeric_bin_op(op: BinOp) -> Option<Op> {
+        use BinOp::*;
+        match op {
+            Add | AddUnchecked | AddWithOverflow | Sub | SubUnchecked | SubWithOverflow | Mul
+            | MulUnchecked | MulWithOverflow | Div | Rem | BitXor | BitAnd | BitOr | Shl
+            | ShlUnchecked | Shr | ShrUnchecked => Some(Op::Mir(op)),
+            _ => None,
+        }
     }
 
     /// Union of the value dependencies of every place operand of `rvalue`.
@@ -1287,7 +1249,7 @@ impl<'a, 'tcx> MutationDataflow<'a, 'tcx> {
 
     /// Substitute a callee-frame value relation into the caller frame.
     fn subst_value(
-        &self,
+        tcx: TyCtxt<'tcx>,
         v: &ValueSet<'tcx>,
         actual_values: &[Option<ValueSet<'tcx>>],
         actual_places: &[Option<Place<'tcx>>],
@@ -1295,16 +1257,19 @@ impl<'a, 'tcx> MutationDataflow<'a, 'tcx> {
     ) -> ValueSet<'tcx> {
         let mut out = ValueSet::default();
         for e in &v.exprs {
-            match self.subst_expr(e, actual_values, actual_places, actual_targets) {
+            match Self::subst_expr(tcx, e, actual_values, actual_places, actual_targets) {
                 Some(s) => {
                     out.join(&s);
                 }
                 None => {
                     let mut impact = FxHashSet::default();
-                    visit_leaves(e, &mut |p| {
-                        if p.local.as_usize() > actual_values.len() {
-                            impact.insert(p);
-                        }
+                    e.visit_places(|p| {
+                        impact.extend(Self::subst_depend_place(
+                            tcx,
+                            &p,
+                            actual_values,
+                            actual_targets,
+                        ));
                     });
                     out.join(&ValueSet::unknown(impact));
                 }
@@ -1312,7 +1277,7 @@ impl<'a, 'tcx> MutationDataflow<'a, 'tcx> {
         }
         for p in &v.impact {
             out.impact.extend(Self::subst_depend_place(
-                self.tcx,
+                tcx,
                 p,
                 actual_values,
                 actual_targets,
@@ -1322,9 +1287,9 @@ impl<'a, 'tcx> MutationDataflow<'a, 'tcx> {
             // A widened fact carries no precise expression, but the leaves of
             // any expression it still holds remain dependencies.
             for e in &v.exprs {
-                visit_leaves(e, &mut |p| {
+                e.visit_places(|p| {
                     out.impact.extend(Self::subst_depend_place(
-                        self.tcx,
+                        tcx,
                         &p,
                         actual_values,
                         actual_targets,
@@ -1338,144 +1303,65 @@ impl<'a, 'tcx> MutationDataflow<'a, 'tcx> {
     }
 
     fn subst_expr(
-        &self,
-        e: &CNumExpr<'tcx>,
+        tcx: TyCtxt<'tcx>,
+        e: &Expr<'tcx>,
         actual_values: &[Option<ValueSet<'tcx>>],
         actual_places: &[Option<Place<'tcx>>],
         actual_targets: &[Option<FxHashSet<Place<'tcx>>>],
     ) -> Option<ValueSet<'tcx>> {
-        use CNumExpr::*;
-        match e {
-            Place(p) => {
-                let k = p.local.as_usize();
-                if k == 0 {
-                    return Some(ValueSet::from_expr(Depend(Vec::new())));
-                }
-                if k > actual_values.len() {
-                    return Some(ValueSet::from_place(*p));
-                }
-                let Some(v) = &actual_values[k - 1] else {
-                    // Constant argument: nothing to map the parameter to.
-                    return Some(ValueSet::from_expr(Depend(Vec::new())));
-                };
-                let mut out = ValueSet::default();
-                for c in v.candidates() {
-                    match &c {
-                        Place(q) => match append_projection(self.tcx, q, &p.projection) {
-                            Some(projected) => {
-                                out.join(&ValueSet::from_place(projected));
-                            }
-                            None => {
-                                out.join(&ValueSet::from_expr(Depend(Vec::new())));
-                            }
-                        },
-                        AddrOf { place: q, kind } => {
-                            if p.projection.is_empty() {
-                                out.join(&ValueSet::from_expr(AddrOf {
-                                    place: *q,
-                                    kind: *kind,
-                                }));
-                            } else if matches!(p.projection.first(), Some(PlaceElem::Deref)) {
-                                // Dereferencing the address reads the referent.
-                                match append_projection(self.tcx, q, &p.projection[1..]) {
-                                    Some(projected) => {
-                                        out.join(&ValueSet::from_place(projected));
-                                    }
-                                    None => {
-                                        out.join(&ValueSet::from_expr(Depend(Vec::new())));
-                                    }
-                                }
-                            } else {
-                                let mut ps = Vec::new();
-                                visit_leaves(&c, &mut |l| ps.push(l));
-                                out.join(&ValueSet::from_expr(Depend(canonical_depend(ps))));
-                            }
-                        }
-                        other => {
-                            if p.projection.is_empty() {
-                                out.join(&ValueSet::from_expr(other.clone()));
-                            } else {
-                                let mut ps = Vec::new();
-                                visit_leaves(&c, &mut |l| ps.push(l));
-                                out.join(&ValueSet::from_expr(Depend(canonical_depend(ps))));
-                            }
-                        }
+        e.fold(
+            &mut |leaf| {
+                let Some(p) = leaf.mir_place() else {
+                    if let Expr::Unknown(ps) = leaf {
+                        let deps = ps
+                            .iter()
+                            .flat_map(|p| {
+                                Self::subst_depend_place(tcx, &p, actual_values, actual_targets)
+                            })
+                            .collect();
+                        return Some(ValueSet::unknown(deps));
                     }
-                }
-                Some(out)
-            }
-            AddrOf { place: p, kind } => {
-                let k = p.local.as_usize();
-                if k > actual_places.len() {
-                    return Some(ValueSet::from_expr(e.clone()));
-                }
-                if k == 0 {
-                    return Some(ValueSet::from_expr(Depend(Vec::new())));
-                }
-                let mut targets: Vec<rustc_middle::mir::Place<'tcx>> = Vec::new();
-                if matches!(p.projection.first(), Some(PlaceElem::Deref)) {
-                    let Some(Some(ts)) = actual_targets.get(k - 1) else {
-                        return Some(ValueSet::from_expr(Depend(Vec::new())));
-                    };
-                    for t in ts {
-                        match append_projection(self.tcx, t, &p.projection[1..]) {
-                            Some(q) => targets.push(q),
-                            None => return Some(ValueSet::from_expr(Depend(Vec::new()))),
-                        }
+                    return Some(ValueSet::from_expr(leaf.clone()));
+                };
+                let k = p.local.as_usize().checked_sub(1)?;
+                let actual = actual_values.get(k)?;
+                let mut out = ValueSet::default();
+                if matches!(leaf, Expr::Read(_)) {
+                    let v = actual.as_ref()?;
+                    for c in v.candidates() {
+                        let value = c
+                            .project(tcx, p.projection)
+                            .map(ValueSet::from_expr)
+                            .unwrap_or_else(|| ValueSet::unknown(c.deps()));
+                        out.join(&value);
                     }
                 } else {
-                    let Some(Some(a)) = actual_places.get(k - 1) else {
-                        return Some(ValueSet::from_expr(Depend(Vec::new())));
+                    let mut add = |base: &Place<'tcx>, suffix: &[PlaceElem<'tcx>]| {
+                        let target = append_projection(tcx, base, suffix)?;
+                        out.join(&ValueSet::from_expr(Expr::at(tcx, target, |p| {
+                            leaf.with_place(p)
+                        })));
+                        Some(())
                     };
-                    match append_projection(self.tcx, a, &p.projection) {
-                        Some(q) => targets.push(q),
-                        None => return Some(ValueSet::from_expr(Depend(Vec::new()))),
+                    if let [PlaceElem::Deref, rest @ ..] = &p.projection[..] {
+                        for t in actual_targets.get(k)?.as_ref()? {
+                            add(t, rest)?;
+                        }
+                    } else {
+                        add(actual_places.get(k)?.as_ref()?, p.projection)?;
+                    }
+                    if out.exprs.is_empty() {
+                        out.widened = true;
                     }
                 }
-                if targets.is_empty() {
-                    return Some(ValueSet::from_expr(Depend(Vec::new())));
-                }
-                let mut out = ValueSet::default();
-                for t in targets {
-                    out.join(&ValueSet::from_expr(AddrOf {
-                        place: t,
-                        kind: *kind,
-                    }));
-                }
                 Some(out)
-            }
-            Const(_) | SizeOf(_) | AlignOf(_) => Some(ValueSet::from_expr(e.clone())),
-            Len(inner) => {
-                let v = self.subst_expr(inner, actual_values, actual_places, actual_targets)?;
-                if !v.is_precise() {
-                    return Some(ValueSet::from_expr(Depend(canonical_depend(v.deps()))));
-                }
-                let mut out = ValueSet::default();
-                for c in v.candidates() {
-                    out.join(&ValueSet::from_expr(Len(Box::new(c))));
-                }
-                Some(out)
-            }
-            Binary { op, lhs, rhs } => {
-                let l = self.subst_expr(lhs, actual_values, actual_places, actual_targets)?;
-                let r = self.subst_expr(rhs, actual_values, actual_places, actual_targets)?;
-                Some(eval_binary_values(*op, &l, &r))
-            }
-            Depend(ps) => {
-                let mut all = FxHashSet::default();
-                for p in ps {
-                    all.extend(Self::subst_depend_place(
-                        self.tcx,
-                        p,
-                        actual_values,
-                        actual_targets,
-                    ));
-                }
-                Some(ValueSet::from_expr(Depend(canonical_depend(all))))
-            }
-            // Contract-only opaque marker: mutation never constructs it.
-            InternalLocal => Some(ValueSet::unknown(Default::default())),
-        }
+            },
+            &|node, x| {
+                let x = x?;
+                Some(map_values(&x, |child| node.with_child(tcx, child, |t| t)))
+            },
+            &|op, a, b| Some(eval_binary_values(op, &a?, &b?)),
+        )
     }
 
     fn subst_depend_place(
@@ -1485,11 +1371,14 @@ impl<'a, 'tcx> MutationDataflow<'a, 'tcx> {
         actual_targets: &[Option<FxHashSet<Place<'tcx>>>],
     ) -> FxHashSet<Place<'tcx>> {
         let k = p.local.as_usize();
-        if k == 0 {
-            return FxHashSet::default();
-        }
-        if k > actual_values.len() {
-            return FxHashSet::from_iter([*p]);
+        if k == 0 || k > actual_values.len() {
+            // Never reinterpret an unbound callee local as a caller local.
+            return actual_values
+                .iter()
+                .flatten()
+                .flat_map(ValueSet::deps)
+                .chain(actual_targets.iter().flatten().flatten().copied())
+                .collect();
         }
         if matches!(p.projection.first(), Some(PlaceElem::Deref)) {
             let mut out = FxHashSet::default();
@@ -1519,90 +1408,66 @@ fn is_overflow_bin_op(op: BinOp) -> bool {
     )
 }
 
-fn eval_binary_values<'tcx>(
-    op: NumericBinOp,
-    a: &ValueSet<'tcx>,
-    b: &ValueSet<'tcx>,
+fn map_values<'tcx>(
+    v: &ValueSet<'tcx>,
+    f: impl Fn(Expr<'tcx>) -> Option<Expr<'tcx>>,
 ) -> ValueSet<'tcx> {
-    let mut out = ValueSet::default();
-    let mut overflow = a.widened || b.widened;
-    'outer: for ea in a.candidates() {
-        for eb in b.candidates() {
-            let Some(e) = mk_binary(op, &ea, &eb) else {
-                overflow = true;
-                break 'outer;
-            };
-            if out.exprs.len() >= MAX_CANDIDATES || expr_depth(&e) > MAX_EXPR_DEPTH {
-                overflow = true;
-                break 'outer;
-            }
-            out.exprs.insert(e);
-        }
+    if !v.is_precise() {
+        return ValueSet::unknown(v.deps());
     }
-    if overflow || out.exprs.is_empty() {
-        let mut deps = a.deps();
-        deps.extend(b.deps());
-        return ValueSet::unknown(deps);
+    let mut out = ValueSet::default();
+    for e in &v.exprs {
+        let Some(mapped) = f(e.clone()) else {
+            return ValueSet::unknown(v.deps());
+        };
+        out.join(&ValueSet::from_expr(mapped));
     }
     out
 }
 
-/// Build a binary value expression, folding constants (wrapping) and
-/// arithmetic identities. `None` = not representable (Depend operand).
-fn mk_binary<'tcx>(
-    op: NumericBinOp,
-    lhs: &CNumExpr<'tcx>,
-    rhs: &CNumExpr<'tcx>,
-) -> Option<CNumExpr<'tcx>> {
-    use CNumExpr::*;
-    use NumericBinOp as Op;
-    if let (Const(a), Const(b)) = (lhs, rhs) {
-        let folded = match op {
-            Op::Add => Some(a.wrapping_add(*b)),
-            Op::Sub => Some(a.wrapping_sub(*b)),
-            Op::Mul => Some(a.wrapping_mul(*b)),
-            // Division by zero is not folded (UB in the source).
-            Op::Div => (*b != 0).then(|| a / *b),
-            Op::Rem => (*b != 0).then(|| a % *b),
-            Op::BitAnd => Some(*a & *b),
-            Op::BitOr => Some(*a | *b),
-            Op::BitXor => Some(*a ^ *b),
-            Op::Shl => Some(a.wrapping_shl(*b as u32)),
-            Op::Shr => Some(a.wrapping_shr(*b as u32)),
-            Op::Min => Some((*a).min(*b)),
-            Op::Max => Some((*a).max(*b)),
-        };
-        if let Some(v) = folded {
-            return Some(Const(v));
+fn eval_binary_values<'tcx>(op: Op, a: &ValueSet<'tcx>, b: &ValueSet<'tcx>) -> ValueSet<'tcx> {
+    let unknown = || {
+        let mut deps = a.deps();
+        deps.extend(b.deps());
+        ValueSet::unknown(deps)
+    };
+    if !a.is_precise() || !b.is_precise() {
+        return unknown();
+    }
+    let mut out = ValueSet::default();
+    for lhs in &a.exprs {
+        for rhs in &b.exprs {
+            let e = mk_binary(op, lhs, rhs);
+            if !e.is_exact() || out.exprs.len() >= MAX_CANDIDATES {
+                return unknown();
+            }
+            out.exprs.insert(e);
         }
     }
-    match (op, lhs, rhs) {
-        (Op::Add, x, Const(0)) | (Op::Add, Const(0), x) => return Some((*x).clone()),
-        (Op::Sub, x, Const(0)) => return Some((*x).clone()),
-        (Op::Mul, x, Const(1)) | (Op::Mul, Const(1), x) => return Some((*x).clone()),
-        (Op::Div, x, Const(1)) => return Some((*x).clone()),
-        (Op::Mul, _, Const(0))
-        | (Op::Mul, Const(0), _)
-        | (Op::BitAnd, _, Const(0))
-        | (Op::BitAnd, Const(0), _) => return Some(Const(0)),
-        (Op::BitOr, x, Const(0))
-        | (Op::BitOr, Const(0), x)
-        | (Op::BitXor, x, Const(0))
-        | (Op::BitXor, Const(0), x) => return Some((*x).clone()),
+    out
+}
+
+fn mk_binary<'tcx>(op: Op, lhs: &Expr<'tcx>, rhs: &Expr<'tcx>) -> Expr<'tcx> {
+    use BinOp::*;
+    // Do not fold typed MIR arithmetic as untyped, wrapping u128 arithmetic.
+    match (op, lhs.integer(), rhs.integer()) {
+        (Op::Mir(Add | Sub | BitOr | BitXor), _, Some(0)) | (Op::Mir(Mul | Div), _, Some(1)) => {
+            return lhs.clone();
+        }
+        (Op::Mir(Add | BitOr | BitXor), Some(0), _) | (Op::Mir(Mul), Some(1), _) => {
+            return rhs.clone();
+        }
+        (Op::Mir(Mul | BitAnd), _, Some(0)) => return rhs.clone(),
+        (Op::Mir(Mul | BitAnd), Some(0), _) => return lhs.clone(),
         _ => {}
     }
-    if matches!(lhs, Depend(_)) || matches!(rhs, Depend(_)) {
-        return None;
-    }
-    Some(Binary {
+    Expr::Binary {
         op,
         lhs: Box::new(lhs.clone()),
         rhs: Box::new(rhs.clone()),
-    })
+    }
 }
 
-/// Keep only signature-rooted leaves; imprecise facts widen to a Depend over
-/// the remaining parameter places.
 fn sanitize<'tcx>(v: ValueSet<'tcx>, arg_count: usize) -> ValueSet<'tcx> {
     let mut out = ValueSet::default();
     let mut impact = FxHashSet::default();
@@ -1613,16 +1478,16 @@ fn sanitize<'tcx>(v: ValueSet<'tcx>, arg_count: usize) -> ValueSet<'tcx> {
     }
     for e in &v.exprs {
         let mut ok = true;
-        visit_leaves(e, &mut |p| {
+        e.visit_places(|p| {
             let i = p.local.as_usize();
             if i < 1 || i > arg_count {
                 ok = false;
             }
         });
-        if ok && expr_depth(e) <= MAX_EXPR_DEPTH {
+        if ok && e.is_exact() {
             out.exprs.insert(e.clone());
         } else {
-            visit_leaves(e, &mut |p| {
+            e.visit_places(|p| {
                 let i = p.local.as_usize();
                 if i >= 1 && i <= arg_count {
                     impact.insert(p);
@@ -1783,10 +1648,15 @@ pub(crate) fn run_body_dataflow<'tcx>(
         }
         for e in &v.exprs {
             match e {
-                CNumExpr::AddrOf { place, .. } => {
-                    out.ret_derives.insert(*place);
+                Expr::Ref(_, p) | Expr::RawPtr(_, p) => {
+                    if let Some(place) = p.mir() {
+                        out.ret_derives.insert(place);
+                    }
                 }
-                CNumExpr::Place(q) => {
+                Expr::Read(p) => {
+                    let Some(ref q) = p.mir() else {
+                        continue;
+                    };
                     let Some(ty) = place_ty_checked(tcx, body, q) else {
                         continue;
                     };
@@ -1811,4 +1681,60 @@ pub(crate) fn run_body_dataflow<'tcx>(
     out.ret_derives
         .retain(|p| (1..=arg_count).contains(&p.local.as_usize()));
     out
+}
+
+#[cfg(test)]
+pub(crate) fn check_call_frame(tcx: TyCtxt<'_>) {
+    let caller = Place::from(Local::from_usize(1));
+    let foreign = Place::from(Local::from_usize(2));
+    let actuals = [Some(ValueSet::from_place(tcx, caller))];
+    for v in [
+        ValueSet::from_place(tcx, foreign),
+        ValueSet::unknown(FxHashSet::from_iter([foreign])),
+    ] {
+        let mapped = MutationDataflow::subst_value(tcx, &v, &actuals, &[Some(caller)], &[None]);
+        assert!(!mapped.is_precise());
+        assert_eq!(mapped.deps(), FxHashSet::from_iter([caller]));
+    }
+
+    // Reading (*alias).0 retains both the alias impact and the unknown field input.
+    let object = Place::from(Local::from_usize(3));
+    let alias = Place::from(Local::from_usize(4));
+    let field = PlaceElem::Field(FieldIdx::ZERO, tcx.types.usize);
+    let mut reference = ValueSet::from_expr(Expr::at(tcx, object, |p| {
+        Expr::Ref(rustc_middle::mir::BorrowKind::Shared, p)
+    }));
+    reference.impact.insert(foreign);
+    let store = FxHashMap::from_iter([
+        (alias, reference),
+        (
+            object.project_deeper(&[field], tcx),
+            ValueSet::unknown(FxHashSet::from_iter([caller])),
+        ),
+    ]);
+    let value = MutationDomain::read_direct_in(
+        tcx,
+        2,
+        &store,
+        &Default::default(),
+        &Default::default(),
+        &alias.project_deeper(&[PlaceElem::Deref, field], tcx),
+        0,
+    )
+    .unwrap();
+    assert!(value.widened && !value.is_precise());
+    assert_eq!(value.impact, FxHashSet::from_iter([caller, foreign]));
+}
+
+#[test]
+fn unknown_does_not_become_an_arithmetic_candidate() {
+    let p = Place::from(Local::from_usize(1));
+    let zero = ValueSet::from_expr(Expr::Literal(0));
+    for unknown in [Expr::unknown([]), Expr::unknown([p])] {
+        let v = ValueSet::from_expr(Expr::Len(Box::new(unknown.clone())));
+        assert!(!v.is_precise() && v.widened && v.exprs.is_empty());
+        assert_eq!(v.candidates(), [unknown]);
+        let product = eval_binary_values(Op::Mir(BinOp::Mul), &zero, &v);
+        assert_eq!(product, v);
+    }
 }

@@ -2,8 +2,8 @@
 //! handling (spec §"过程间查询、递归与终止性").
 //!
 //! Note: on recursive cycles `provenance.path` grows by one prepend per Kleene
-//! iteration, so the loop's convergence check compares only semantic content
-//! (kind+depends+flags), ignoring provenance (see [`semantically_same`]).
+//! iteration, so the loop's convergence check compares only Contract keys and
+//! flags, ignoring evidence (see [`semantically_same`]).
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -14,7 +14,6 @@ use rustc_middle::ty::{GenericArgsRef, TyCtxt, TypingEnv};
 use super::contract::{ApiContracts, Incompleteness, contracts_from_property};
 use super::dataflow::instantiate_contract_types;
 use crate::analysis::mutation::query::MutationQuery;
-use crate::analysis::mutation::summary::canonical_depend;
 use crate::compat::FxHashMap;
 use crate::helpers::mir_utils::is_std_crate_def_id;
 use crate::verify::contract::json::query_json_contracts;
@@ -129,7 +128,7 @@ impl<'tcx> ContractQuery<'tcx> {
         };
         let root = self.root.take().unwrap();
         if root.truncated {
-            Rc::make_mut(&mut result).flags.recursion = true;
+            Rc::make_mut(&mut result).mark_recursive();
         } else {
             self.cache.borrow_mut().insert(key, result.clone());
         }
@@ -197,7 +196,9 @@ impl<'tcx> ContractQuery<'tcx> {
         let mut root = self.root.borrow_mut();
         let root = root.as_mut().unwrap();
         let (_, recursive) = root.active.remove(&key).unwrap();
-        result.flags.recursion |= recursive;
+        if recursive {
+            result.mark_recursive();
+        }
         let result = Rc::new(result);
         root.current.insert((key, depth), result.clone());
         result
@@ -216,12 +217,19 @@ impl<'tcx> ContractQuery<'tcx> {
             let contracts = props
                 .iter()
                 .flat_map(|p| contracts_from_property(self.tcx, p, def_id))
-                .map(|c| instantiate_contract_types(self.tcx, generic_args, typing_env, &c))
+                .map(|(kind, evidence)| {
+                    (
+                        instantiate_contract_types(self.tcx, generic_args, typing_env, kind),
+                        evidence,
+                    )
+                })
                 .collect();
-            Rc::new(ApiContracts {
+            let sig = self.tcx.fn_sig(def_id).skip_binder();
+            Rc::new(ApiContracts::new(
+                sig.inputs().skip_binder().len(),
                 contracts,
-                flags: Incompleteness::default(),
-            })
+                Incompleteness::default(),
+            ))
         });
         self.annotations.borrow_mut().insert(key, result.clone());
         result
@@ -229,40 +237,12 @@ impl<'tcx> ContractQuery<'tcx> {
 }
 
 fn recursive_bottom<'tcx>() -> Rc<ApiContracts<'tcx>> {
-    Rc::new(ApiContracts {
-        contracts: Vec::new(),
-        flags: Incompleteness {
-            recursion: true,
-            ..Default::default()
-        },
-    })
+    let mut bottom = ApiContracts::default();
+    bottom.mark_recursive();
+    Rc::new(bottom)
 }
 
-/// Semantic convergence check for the Kleene loop: compares kind+depends as an
-/// unordered SET plus flags, IGNORING provenance. Provenance grows by one
-/// prepend per iteration on recursive cycles (and the domain set dedups on the
-/// full contract incl. provenance, so one kind may appear with many provenance
-/// variants); neither must prevent termination — hence the dedup below.
-fn semantically_same<'tcx>(a: &ApiContracts<'tcx>, b: &ApiContracts<'tcx>) -> bool {
-    if a.flags != b.flags {
-        return false;
-    }
-    // ApiContractKind and dependency sets derive PartialEq; sort via Debug
-    // strings for determinism. Equal entries have equal Debug strings, so
-    // duplicates are adjacent after sorting and `dedup` yields set semantics.
-    let mut ka: Vec<_> = a
-        .contracts
-        .iter()
-        .map(|c| (c.kind.clone(), canonical_depend(c.depends.iter().copied())))
-        .collect();
-    let mut kb: Vec<_> = b
-        .contracts
-        .iter()
-        .map(|c| (c.kind.clone(), canonical_depend(c.depends.iter().copied())))
-        .collect();
-    ka.sort_by(|x, y| format!("{x:?}").cmp(&format!("{y:?}")));
-    kb.sort_by(|x, y| format!("{x:?}").cmp(&format!("{y:?}")));
-    ka.dedup();
-    kb.dedup();
-    ka == kb
+// 递归时路径会增长；收敛只看语义键和标志，不删报告中的路径。
+fn semantically_same<'a, 'tcx>(a: &'a ApiContracts<'tcx>, b: &'a ApiContracts<'tcx>) -> bool {
+    a.same_semantics(b)
 }

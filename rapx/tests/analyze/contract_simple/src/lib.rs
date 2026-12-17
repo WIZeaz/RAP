@@ -64,8 +64,8 @@ pub struct Pair {
     pub b: u8,
 }
 
-/// Partial write: the contract on `(*p).a` from ptr::write must not survive
-/// backward past `(*p).a = x` (it constrains the overwritten value).
+/// Partial write: ptr::write's address and allocation requirements survive
+/// backward past `(*p).a = x`; no old initialized contents are required.
 pub unsafe fn partial_write(p: *mut Pair, x: u8) {
     unsafe {
         (*p).a = x;
@@ -110,8 +110,8 @@ pub unsafe fn local_nonnull<'a>(n: &'a NonNull<u8>) -> &'a [u8] {
     unsafe { core::slice::from_raw_parts(n.as_ptr(), 1) }
 }
 
-/// Partial write: contracts on the overwritten field degrade to `?`; the
-/// independent len operand survives as a partial contract.
+/// Partial write: arbitrary-length initialization degrades to `?`; the
+/// independent len operand and precise address/range conditions survive.
 pub unsafe fn internalized_after_field_write(p: *mut Pair, len: usize) {
     unsafe {
         (*p).a = 0;

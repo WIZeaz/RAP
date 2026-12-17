@@ -1,5 +1,93 @@
 {
+  "stats": {
+    "num_contract": 291,
+    "num_sanitize": 62
+  },
+  "options": {
+    "mono": false,
+    "sanitize": true,
+    "glob": null
+  },
   "apis": [
+    {
+      "api": "<ByteString as std::convert::AsRef<[u8]>>::as_ref",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unresolved_local": true,
+        "unsupported_assign": false,
+        "unknown_return": false,
+        "partial_contract": false
+      },
+      "contracts": [
+        {
+          "contract": "Align(*(self).0, u8)",
+          "origin": null,
+          "provenances": [
+            "<ByteString as std::convert::AsRef<[u8]>>::as_ref@bb0 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "*(self).0"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "Allocated(*(self).0, u8, 1)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "<ByteString as std::convert::AsRef<[u8]>>::as_ref@bb0 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "*(self).0"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "InBound(*(self).0, u8, 1)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "<ByteString as std::convert::AsRef<[u8]>>::as_ref@bb0 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "*(self).0"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "Init(*(self).0, u8, 1)",
+          "origin": null,
+          "provenances": [
+            "<ByteString as std::convert::AsRef<[u8]>>::as_ref@bb0 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "*(self).0"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "NonNull(*(self).0)",
+          "origin": null,
+          "provenances": [
+            "<ByteString as std::convert::AsRef<[u8]>>::as_ref@bb0 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "*(self).0"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "NonNull(*(self).0)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "<ByteString as std::convert::AsRef<[u8]>>::as_ref@bb0 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "*(self).0"
+          ],
+          "partial": false
+        }
+      ]
+    },
     {
       "api": "array_ref_slice",
       "flags": {
@@ -23,6 +111,28 @@
         "partial_contract": false
       },
       "contracts": [
+        {
+          "contract": "Allocated(a, u8, 4)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "array_ref_too_long@bb0 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "a"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "InBound(a, u8, 4)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "array_ref_too_long@bb0 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "a"
+          ],
+          "partial": false
+        },
         {
           "contract": "Init(a, u8, 4)",
           "origin": null,
@@ -50,6 +160,28 @@
         {
           "contract": "Align(ptr, i32)",
           "origin": null,
+          "provenances": [
+            "bar_nonnull@bb1 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "ptr"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "Allocated(ptr, i32, 3)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "bar_nonnull@bb1 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "ptr"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "InBound(ptr, i32, 3)",
+          "origin": "ValidPtr(data, T, len)",
           "provenances": [
             "bar_nonnull@bb1 -> std::slice::from_raw_parts"
           ],
@@ -94,6 +226,28 @@
           "partial": false
         },
         {
+          "contract": "Allocated(ptr, i32, 3)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "bar_nonnull_forwarded@bb1 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "ptr"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "InBound(ptr, i32, 3)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "bar_nonnull_forwarded@bb1 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "ptr"
+          ],
+          "partial": false
+        },
+        {
           "contract": "Init(ptr, i32, 3)",
           "origin": null,
           "provenances": [
@@ -129,6 +283,30 @@
           "partial": false
         },
         {
+          "contract": "Allocated(*(v).buf.inner.ptr.pointer, i32, *(v).len)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "bar_vec@bb2 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "*(v).buf.inner.ptr.pointer",
+            "*(v).len"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "InBound(*(v).buf.inner.ptr.pointer, i32, *(v).len)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "bar_vec@bb2 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "*(v).buf.inner.ptr.pointer",
+            "*(v).len"
+          ],
+          "partial": false
+        },
+        {
           "contract": "Init(*(v).buf.inner.ptr.pointer, i32, *(v).len)",
           "origin": null,
           "provenances": [
@@ -158,12 +336,47 @@
       "flags": {
         "recursion": false,
         "indirect_call": false,
-        "unresolved_local": true,
+        "unresolved_local": false,
         "unsupported_assign": true,
         "unknown_return": false,
         "partial_contract": true
       },
       "contracts": [
+        {
+          "contract": "Align(&raw const *(p).a, u8)",
+          "origin": null,
+          "provenances": [
+            "internalized_after_field_write@bb3 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "*(p).a"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "Allocated(&raw const *(p).a, u8, len)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "internalized_after_field_write@bb3 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "*(p).a",
+            "len"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "InBound(&raw const *(p).a, u8, len)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "internalized_after_field_write@bb3 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "*(p).a",
+            "len"
+          ],
+          "partial": false
+        },
         {
           "contract": "Init(?, u8, len)",
           "origin": null,
@@ -175,6 +388,28 @@
             "len"
           ],
           "partial": true
+        },
+        {
+          "contract": "NonNull(&raw const *(p).a)",
+          "origin": null,
+          "provenances": [
+            "internalized_after_field_write@bb3 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "*(p).a"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "NonNull(&raw const *(p).a)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "internalized_after_field_write@bb3 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "*(p).a"
+          ],
+          "partial": false
         },
         {
           "contract": "ValidNum(size_of(u8) Mul len Le 9223372036854775807)",
@@ -200,6 +435,30 @@
         "partial_contract": true
       },
       "contracts": [
+        {
+          "contract": "Allocated(?, u8, len)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "internalized_after_int_arith@bb1 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "len",
+            "q"
+          ],
+          "partial": true
+        },
+        {
+          "contract": "InBound(?, u8, len)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "internalized_after_int_arith@bb1 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "len",
+            "q"
+          ],
+          "partial": true
+        },
         {
           "contract": "Init(?, u8, len)",
           "origin": null,
@@ -237,6 +496,30 @@
       },
       "contracts": [
         {
+          "contract": "Allocated(?, u8, len Add 1)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "kill_keeps_temp_operand@bb2 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "len",
+            "p"
+          ],
+          "partial": true
+        },
+        {
+          "contract": "InBound(?, u8, len Add 1)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "kill_keeps_temp_operand@bb2 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "len",
+            "p"
+          ],
+          "partial": true
+        },
+        {
           "contract": "Init(?, u8, len Add 1)",
           "origin": null,
           "provenances": [
@@ -249,7 +532,7 @@
           "partial": true
         },
         {
-          "contract": "ValidNum(size_of(u8) Mul len Add 1 Le 9223372036854775807)",
+          "contract": "ValidNum(size_of(u8) Mul (len Add 1) Le 9223372036854775807)",
           "origin": null,
           "provenances": [
             "kill_keeps_temp_operand@bb2 -> std::slice::from_raw_parts"
@@ -275,6 +558,28 @@
         {
           "contract": "Align(*(n).ptr, u8)",
           "origin": null,
+          "provenances": [
+            "local_nonnull@bb1 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "*(n).ptr"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "Allocated(*(n).ptr, u8, 1)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "local_nonnull@bb1 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "*(n).ptr"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "InBound(*(n).ptr, u8, 1)",
+          "origin": "ValidPtr(data, T, len)",
           "provenances": [
             "local_nonnull@bb1 -> std::slice::from_raw_parts"
           ],
@@ -337,6 +642,30 @@
           ],
           "depends": [
             "data"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "Allocated(data, u8, len)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "make_slice@bb0 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "data",
+            "len"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "InBound(data, u8, len)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "make_slice@bb0 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "data",
+            "len"
           ],
           "partial": false
         },
@@ -410,6 +739,30 @@
           "partial": false
         },
         {
+          "contract": "Allocated(data, u8, len)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "make_slice_via_helper@bb0 -> slice_helper@bb0 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "data",
+            "len"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "InBound(data, u8, len)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "make_slice_via_helper@bb0 -> slice_helper@bb0 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "data",
+            "len"
+          ],
+          "partial": false
+        },
+        {
           "contract": "Init(data, u8, len)",
           "origin": null,
           "provenances": [
@@ -457,6 +810,85 @@
       ]
     },
     {
+      "api": "nested_mut_as_ref",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unresolved_local": true,
+        "unsupported_assign": false,
+        "unknown_return": false,
+        "partial_contract": false
+      },
+      "contracts": [
+        {
+          "contract": "Align(*(*(s)).0, u8)",
+          "origin": null,
+          "provenances": [
+            "nested_mut_as_ref@bb0 -> <&mut T as std::convert::AsRef<U>>::as_ref@bb0 -> <&mut T as std::convert::AsRef<U>>::as_ref@bb0 -> <ByteString as std::convert::AsRef<[u8]>>::as_ref@bb0 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "*(*(s)).0"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "Allocated(*(*(s)).0, u8, 1)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "nested_mut_as_ref@bb0 -> <&mut T as std::convert::AsRef<U>>::as_ref@bb0 -> <&mut T as std::convert::AsRef<U>>::as_ref@bb0 -> <ByteString as std::convert::AsRef<[u8]>>::as_ref@bb0 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "*(*(s)).0"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "InBound(*(*(s)).0, u8, 1)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "nested_mut_as_ref@bb0 -> <&mut T as std::convert::AsRef<U>>::as_ref@bb0 -> <&mut T as std::convert::AsRef<U>>::as_ref@bb0 -> <ByteString as std::convert::AsRef<[u8]>>::as_ref@bb0 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "*(*(s)).0"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "Init(*(*(s)).0, u8, 1)",
+          "origin": null,
+          "provenances": [
+            "nested_mut_as_ref@bb0 -> <&mut T as std::convert::AsRef<U>>::as_ref@bb0 -> <&mut T as std::convert::AsRef<U>>::as_ref@bb0 -> <ByteString as std::convert::AsRef<[u8]>>::as_ref@bb0 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "*(*(s)).0"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "NonNull(*(*(s)).0)",
+          "origin": null,
+          "provenances": [
+            "nested_mut_as_ref@bb0 -> <&mut T as std::convert::AsRef<U>>::as_ref@bb0 -> <&mut T as std::convert::AsRef<U>>::as_ref@bb0 -> <ByteString as std::convert::AsRef<[u8]>>::as_ref@bb0 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "*(*(s)).0"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "NonNull(*(*(s)).0)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "nested_mut_as_ref@bb0 -> <&mut T as std::convert::AsRef<U>>::as_ref@bb0 -> <&mut T as std::convert::AsRef<U>>::as_ref@bb0 -> <ByteString as std::convert::AsRef<[u8]>>::as_ref@bb0 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "*(*(s)).0"
+          ],
+          "partial": false
+        }
+      ]
+    },
+    {
       "api": "overwrite_param",
       "flags": {
         "recursion": false,
@@ -470,6 +902,28 @@
         {
           "contract": "Align(p, u8)",
           "origin": null,
+          "provenances": [
+            "overwrite_param@bb1 -> std::ptr::write"
+          ],
+          "depends": [
+            "p"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "Allocated(p, u8, 1)",
+          "origin": "ValidPtr(dst, T, 1)",
+          "provenances": [
+            "overwrite_param@bb1 -> std::ptr::write"
+          ],
+          "depends": [
+            "p"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "InBound(p, u8, 1)",
+          "origin": "ValidPtr(dst, T, 1)",
           "provenances": [
             "overwrite_param@bb1 -> std::ptr::write"
           ],
@@ -503,7 +957,7 @@
       },
       "contracts": [
         {
-          "contract": "Align(*(s).f, u64)",
+          "contract": "Align(&raw const *(s).f, u64)",
           "origin": null,
           "provenances": [
             "packed_field_addr@bb0 -> std::slice::from_raw_parts"
@@ -514,32 +968,133 @@
           "partial": false
         },
         {
-          "contract": "Init(*(s).f, u64, 1)",
-          "origin": null,
-          "provenances": [
-            "packed_field_addr@bb0 -> std::slice::from_raw_parts"
-          ],
-          "depends": [
-            "*(s).f"
-          ],
-          "partial": false
-        },
-        {
-          "contract": "NonNull(*(s).f)",
-          "origin": null,
-          "provenances": [
-            "packed_field_addr@bb0 -> std::slice::from_raw_parts"
-          ],
-          "depends": [
-            "*(s).f"
-          ],
-          "partial": false
-        },
-        {
-          "contract": "NonNull(*(s).f)",
+          "contract": "Allocated(&raw const *(s).f, u64, 1)",
           "origin": "ValidPtr(data, T, len)",
           "provenances": [
             "packed_field_addr@bb0 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "*(s).f"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "InBound(&raw const *(s).f, u64, 1)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "packed_field_addr@bb0 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "*(s).f"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "Init(&raw const *(s).f, u64, 1)",
+          "origin": null,
+          "provenances": [
+            "packed_field_addr@bb0 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "*(s).f"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "NonNull(&raw const *(s).f)",
+          "origin": null,
+          "provenances": [
+            "packed_field_addr@bb0 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "*(s).f"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "NonNull(&raw const *(s).f)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "packed_field_addr@bb0 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "*(s).f"
+          ],
+          "partial": false
+        }
+      ]
+    },
+    {
+      "api": "packed_ref_field_addr",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unresolved_local": false,
+        "unsupported_assign": false,
+        "unknown_return": false,
+        "partial_contract": false
+      },
+      "contracts": [
+        {
+          "contract": "Align(&raw const *(s).f, &u64)",
+          "origin": null,
+          "provenances": [
+            "packed_ref_field_addr@bb0 -> std::ptr::read"
+          ],
+          "depends": [
+            "*(s).f"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "Allocated(&raw const *(s).f, &u64, 1)",
+          "origin": "ValidPtr(src, T, 1)",
+          "provenances": [
+            "packed_ref_field_addr@bb0 -> std::ptr::read"
+          ],
+          "depends": [
+            "*(s).f"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "InBound(&raw const *(s).f, &u64, 1)",
+          "origin": "ValidPtr(src, T, 1)",
+          "provenances": [
+            "packed_ref_field_addr@bb0 -> std::ptr::read"
+          ],
+          "depends": [
+            "*(s).f"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "Init(&raw const *(s).f, &u64, 1)",
+          "origin": null,
+          "provenances": [
+            "packed_ref_field_addr@bb0 -> std::ptr::read"
+          ],
+          "depends": [
+            "*(s).f"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "NonNull(&raw const *(s).f)",
+          "origin": "ValidPtr(src, T, 1)",
+          "provenances": [
+            "packed_ref_field_addr@bb0 -> std::ptr::read"
+          ],
+          "depends": [
+            "*(s).f"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "Typed(&raw const *(s).f, &u64)",
+          "origin": null,
+          "provenances": [
+            "packed_ref_field_addr@bb0 -> std::ptr::read"
           ],
           "depends": [
             "*(s).f"
@@ -553,12 +1108,466 @@
       "flags": {
         "recursion": false,
         "indirect_call": false,
-        "unresolved_local": true,
-        "unsupported_assign": true,
+        "unresolved_local": false,
+        "unsupported_assign": false,
         "unknown_return": false,
-        "partial_contract": true
+        "partial_contract": false
       },
-      "contracts": []
+      "contracts": [
+        {
+          "contract": "Align(&raw mut *(p).a, u8)",
+          "origin": null,
+          "provenances": [
+            "partial_write@bb3 -> std::ptr::write"
+          ],
+          "depends": [
+            "*(p).a"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "Allocated(&raw mut *(p).a, u8, 1)",
+          "origin": "ValidPtr(dst, T, 1)",
+          "provenances": [
+            "partial_write@bb3 -> std::ptr::write"
+          ],
+          "depends": [
+            "*(p).a"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "InBound(&raw mut *(p).a, u8, 1)",
+          "origin": "ValidPtr(dst, T, 1)",
+          "provenances": [
+            "partial_write@bb3 -> std::ptr::write"
+          ],
+          "depends": [
+            "*(p).a"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "NonNull(&raw mut *(p).a)",
+          "origin": "ValidPtr(dst, T, 1)",
+          "provenances": [
+            "partial_write@bb3 -> std::ptr::write"
+          ],
+          "depends": [
+            "*(p).a"
+          ],
+          "partial": false
+        }
+      ]
+    },
+    {
+      "api": "property_copy",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unresolved_local": false,
+        "unsupported_assign": false,
+        "unknown_return": false,
+        "partial_contract": false
+      },
+      "contracts": [
+        {
+          "contract": "Align(out, u32)",
+          "origin": null,
+          "provenances": [
+            "property_copy@bb0 -> copy_helper@bb0 -> std::ptr::copy_nonoverlapping"
+          ],
+          "depends": [
+            "out"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "Align(input, u32)",
+          "origin": null,
+          "provenances": [
+            "property_copy@bb0 -> copy_helper@bb0 -> std::ptr::copy_nonoverlapping"
+          ],
+          "depends": [
+            "input"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "Allocated(out, u32, count)",
+          "origin": "ValidPtr(dst, T, count)",
+          "provenances": [
+            "property_copy@bb0 -> copy_helper@bb0 -> std::ptr::copy_nonoverlapping"
+          ],
+          "depends": [
+            "count",
+            "out"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "Allocated(input, u32, count)",
+          "origin": "ValidPtr(src, T, count)",
+          "provenances": [
+            "property_copy@bb0 -> copy_helper@bb0 -> std::ptr::copy_nonoverlapping"
+          ],
+          "depends": [
+            "count",
+            "input"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "InBound(out, u32, count)",
+          "origin": "ValidPtr(dst, T, count)",
+          "provenances": [
+            "property_copy@bb0 -> copy_helper@bb0 -> std::ptr::copy_nonoverlapping"
+          ],
+          "depends": [
+            "count",
+            "out"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "InBound(input, u32, count)",
+          "origin": "ValidPtr(src, T, count)",
+          "provenances": [
+            "property_copy@bb0 -> copy_helper@bb0 -> std::ptr::copy_nonoverlapping"
+          ],
+          "depends": [
+            "count",
+            "input"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "NonNull(out)",
+          "origin": "ValidPtr(dst, T, count)",
+          "provenances": [
+            "property_copy@bb0 -> copy_helper@bb0 -> std::ptr::copy_nonoverlapping"
+          ],
+          "depends": [
+            "out"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "NonNull(input)",
+          "origin": "ValidPtr(src, T, count)",
+          "provenances": [
+            "property_copy@bb0 -> copy_helper@bb0 -> std::ptr::copy_nonoverlapping"
+          ],
+          "depends": [
+            "input"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "NonOverlap(out, input, u32, count)",
+          "origin": null,
+          "provenances": [
+            "property_copy@bb0 -> copy_helper@bb0 -> std::ptr::copy_nonoverlapping"
+          ],
+          "depends": [
+            "count",
+            "input",
+            "out"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "ValidNum(size_of(u32) Mul count Le 9223372036854775807)",
+          "origin": null,
+          "provenances": [
+            "property_copy@bb0 -> copy_helper@bb0 -> std::ptr::copy_nonoverlapping"
+          ],
+          "depends": [
+            "count"
+          ],
+          "partial": false
+        }
+      ]
+    },
+    {
+      "api": "property_cstr",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unresolved_local": false,
+        "unsupported_assign": false,
+        "unknown_return": false,
+        "partial_contract": false
+      },
+      "contracts": [
+        {
+          "contract": "ValidCStr(bytes, len(bytes))",
+          "origin": null,
+          "provenances": [
+            "property_cstr@bb0 -> cstr_helper@bb0 -> std::ffi::CStr::from_bytes_with_nul_unchecked"
+          ],
+          "depends": [
+            "bytes"
+          ],
+          "partial": false
+        }
+      ]
+    },
+    {
+      "api": "property_cstr_ptr",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unresolved_local": false,
+        "unsupported_assign": false,
+        "unknown_return": false,
+        "partial_contract": false
+      },
+      "contracts": [
+        {
+          "contract": "NonNull(ptr)",
+          "origin": null,
+          "provenances": [
+            "property_cstr_ptr@bb0 -> std::ffi::CStr::from_ptr"
+          ],
+          "depends": [
+            "ptr"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "ValidCStr(ptr, 1)",
+          "origin": null,
+          "provenances": [
+            "property_cstr_ptr@bb0 -> std::ffi::CStr::from_ptr"
+          ],
+          "depends": [
+            "ptr"
+          ],
+          "partial": false
+        }
+      ]
+    },
+    {
+      "api": "property_disjoint",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unresolved_local": false,
+        "unsupported_assign": false,
+        "unknown_return": false,
+        "partial_contract": false
+      },
+      "contracts": [
+        {
+          "contract": "NonOverlap(indices)",
+          "origin": null,
+          "provenances": [
+            "property_disjoint@bb0 -> core::slice::<impl [T]>::get_disjoint_unchecked_mut"
+          ],
+          "depends": [
+            "indices"
+          ],
+          "partial": false
+        }
+      ]
+    },
+    {
+      "api": "property_string",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unresolved_local": false,
+        "unsupported_assign": false,
+        "unknown_return": false,
+        "partial_contract": false
+      },
+      "contracts": [
+        {
+          "contract": "Align(data, u8)",
+          "origin": null,
+          "provenances": [
+            "property_string@bb0 -> string_helper@bb0 -> std::string::String::from_raw_parts"
+          ],
+          "depends": [
+            "data"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "Allocated(data, u8, cap)",
+          "origin": null,
+          "provenances": [
+            "property_string@bb0 -> string_helper@bb0 -> std::string::String::from_raw_parts"
+          ],
+          "depends": [
+            "cap",
+            "data"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "InBound(data, u8, len)",
+          "origin": null,
+          "provenances": [
+            "property_string@bb0 -> string_helper@bb0 -> std::string::String::from_raw_parts"
+          ],
+          "depends": [
+            "data",
+            "len"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "Init(data, u8, len)",
+          "origin": null,
+          "provenances": [
+            "property_string@bb0 -> string_helper@bb0 -> std::string::String::from_raw_parts"
+          ],
+          "depends": [
+            "data",
+            "len"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "ValidNum(size_of(u8) Mul len Le 9223372036854775807)",
+          "origin": null,
+          "provenances": [
+            "property_string@bb0 -> string_helper@bb0 -> std::string::String::from_raw_parts"
+          ],
+          "depends": [
+            "len"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "ValidString(data, u8, len)",
+          "origin": null,
+          "provenances": [
+            "property_string@bb0 -> string_helper@bb0 -> std::string::String::from_raw_parts"
+          ],
+          "depends": [
+            "data",
+            "len"
+          ],
+          "partial": false
+        }
+      ]
+    },
+    {
+      "api": "property_typed",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unresolved_local": false,
+        "unsupported_assign": false,
+        "unknown_return": false,
+        "partial_contract": false
+      },
+      "contracts": [
+        {
+          "contract": "Align(src, T)",
+          "origin": null,
+          "provenances": [
+            "property_typed@bb0 -> std::ptr::read"
+          ],
+          "depends": [
+            "src"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "Allocated(src, T, 1)",
+          "origin": "ValidPtr(src, T, 1)",
+          "provenances": [
+            "property_typed@bb0 -> std::ptr::read"
+          ],
+          "depends": [
+            "src"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "InBound(src, T, 1)",
+          "origin": "ValidPtr(src, T, 1)",
+          "provenances": [
+            "property_typed@bb0 -> std::ptr::read"
+          ],
+          "depends": [
+            "src"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "Init(src, T, 1)",
+          "origin": null,
+          "provenances": [
+            "property_typed@bb0 -> std::ptr::read"
+          ],
+          "depends": [
+            "src"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "NonNull(src)",
+          "origin": "ValidPtr(src, T, 1)",
+          "provenances": [
+            "property_typed@bb0 -> std::ptr::read"
+          ],
+          "depends": [
+            "src"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "Typed(src, T)",
+          "origin": null,
+          "provenances": [
+            "property_typed@bb0 -> std::ptr::read"
+          ],
+          "depends": [
+            "src"
+          ],
+          "partial": false
+        }
+      ]
+    },
+    {
+      "api": "property_unwrap",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unresolved_local": false,
+        "unsupported_assign": false,
+        "unknown_return": false,
+        "partial_contract": false
+      },
+      "contracts": [
+        {
+          "contract": "Unwrap(value, Some)",
+          "origin": null,
+          "provenances": [
+            "property_unwrap@bb0 -> unwrap_helper@bb0 -> std::option::Option::<T>::unwrap_unchecked"
+          ],
+          "depends": [
+            "value"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "Unwrap(result, Err)",
+          "origin": null,
+          "provenances": [
+            "property_unwrap@bb0 -> unwrap_helper@bb1 -> std::result::Result::<T, E>::unwrap_err_unchecked"
+          ],
+          "depends": [
+            "result"
+          ],
+          "partial": false
+        }
+      ]
     },
     {
       "api": "read_generic",
@@ -583,6 +1592,28 @@
           "partial": false
         },
         {
+          "contract": "Allocated(p, T, 1)",
+          "origin": "ValidPtr(src, T, 1)",
+          "provenances": [
+            "read_generic@bb0 -> std::ptr::read"
+          ],
+          "depends": [
+            "p"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "InBound(p, T, 1)",
+          "origin": "ValidPtr(src, T, 1)",
+          "provenances": [
+            "read_generic@bb0 -> std::ptr::read"
+          ],
+          "depends": [
+            "p"
+          ],
+          "partial": false
+        },
+        {
           "contract": "Init(p, T, 1)",
           "origin": null,
           "provenances": [
@@ -596,6 +1627,17 @@
         {
           "contract": "NonNull(p)",
           "origin": "ValidPtr(src, T, 1)",
+          "provenances": [
+            "read_generic@bb0 -> std::ptr::read"
+          ],
+          "depends": [
+            "p"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "Typed(p, T)",
+          "origin": null,
           "provenances": [
             "read_generic@bb0 -> std::ptr::read"
           ],
@@ -627,6 +1669,56 @@
           ],
           "depends": [
             "data"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "Allocated(data, u8, ?)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "rec_slice@bb4 -> rec_slice@bb1 -> std::slice::from_raw_parts",
+            "rec_slice@bb4 -> rec_slice@bb4 -> rec_slice@bb1 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "data",
+            "len"
+          ],
+          "partial": true
+        },
+        {
+          "contract": "Allocated(data, u8, len)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "rec_slice@bb1 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "data",
+            "len"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "InBound(data, u8, ?)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "rec_slice@bb4 -> rec_slice@bb1 -> std::slice::from_raw_parts",
+            "rec_slice@bb4 -> rec_slice@bb4 -> rec_slice@bb1 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "data",
+            "len"
+          ],
+          "partial": true
+        },
+        {
+          "contract": "InBound(data, u8, len)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "rec_slice@bb1 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "data",
+            "len"
           ],
           "partial": false
         },
@@ -717,6 +1809,28 @@
           "partial": false
         },
         {
+          "contract": "Allocated(r, AlignedZst, 1)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "ref_align_mismatch@bb0 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "r"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "InBound(r, AlignedZst, 1)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "ref_align_mismatch@bb0 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "r"
+          ],
+          "partial": false
+        },
+        {
           "contract": "Init(r, AlignedZst, 1)",
           "origin": null,
           "provenances": [
@@ -740,6 +1854,28 @@
         "partial_contract": false
       },
       "contracts": [
+        {
+          "contract": "Allocated(r, u8, 2)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "ref_cast_len_two@bb0 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "r"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "InBound(r, u8, 2)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "ref_cast_len_two@bb0 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "r"
+          ],
+          "partial": false
+        },
         {
           "contract": "Init(r, u8, 2)",
           "origin": null,
@@ -790,6 +1926,30 @@
       "contracts": []
     },
     {
+      "api": "ref_nested_generic",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unresolved_local": false,
+        "unsupported_assign": false,
+        "unknown_return": false,
+        "partial_contract": false
+      },
+      "contracts": [
+        {
+          "contract": "Typed(r, u8)",
+          "origin": null,
+          "provenances": [
+            "ref_nested_generic@bb0 -> ref_read_generic@bb0 -> std::ptr::read"
+          ],
+          "depends": [
+            "r"
+          ],
+          "partial": false
+        }
+      ]
+    },
+    {
       "api": "ref_raw_slice",
       "flags": {
         "recursion": false,
@@ -815,6 +1975,28 @@
         {
           "contract": "Align(data, u8)",
           "origin": null,
+          "provenances": [
+            "slice_const_len@bb0 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "data"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "Allocated(data, u8, 8)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "slice_const_len@bb0 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "data"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "InBound(data, u8, 8)",
+          "origin": "ValidPtr(data, T, len)",
           "provenances": [
             "slice_const_len@bb0 -> std::slice::from_raw_parts"
           ],
@@ -881,6 +2063,30 @@
           "partial": false
         },
         {
+          "contract": "Allocated(p, u8, ?)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "slice_len_depend@bb2 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "p",
+            "s"
+          ],
+          "partial": true
+        },
+        {
+          "contract": "InBound(p, u8, ?)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "slice_len_depend@bb2 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "p",
+            "s"
+          ],
+          "partial": true
+        },
+        {
           "contract": "Init(p, u8, ?)",
           "origin": null,
           "provenances": [
@@ -935,6 +2141,30 @@
           ],
           "depends": [
             "p"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "Allocated(p, u8, len(s))",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "slice_len_raw_ptr@bb1 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "p",
+            "s"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "InBound(p, u8, len(s))",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "slice_len_raw_ptr@bb1 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "p",
+            "s"
           ],
           "partial": false
         },
@@ -1021,6 +2251,28 @@
       },
       "contracts": [
         {
+          "contract": "Allocated(s, u8, 1)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "slice_ref_one@bb1 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "s"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "InBound(s, u8, 1)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "slice_ref_one@bb1 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "s"
+          ],
+          "partial": false
+        },
+        {
           "contract": "Init(s, u8, 1)",
           "origin": null,
           "provenances": [
@@ -1044,6 +2296,28 @@
         "partial_contract": true
       },
       "contracts": [
+        {
+          "contract": "Allocated(s, u8, ?)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "slice_ref_too_long@bb3 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "s"
+          ],
+          "partial": true
+        },
+        {
+          "contract": "InBound(s, u8, ?)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "slice_ref_too_long@bb3 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "s"
+          ],
+          "partial": true
+        },
         {
           "contract": "Init(s, u8, ?)",
           "origin": null,
@@ -1078,6 +2352,30 @@
             "p"
           ],
           "partial": false
+        },
+        {
+          "contract": "Allocated(p, u8, ?)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "use_deep_actual@bb0 -> deep_unknown_len_owned@bb1 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "d.next.next.next.next",
+            "p"
+          ],
+          "partial": true
+        },
+        {
+          "contract": "InBound(p, u8, ?)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "use_deep_actual@bb0 -> deep_unknown_len_owned@bb1 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "d.next.next.next.next",
+            "p"
+          ],
+          "partial": true
         },
         {
           "contract": "Init(p, u8, ?)",
@@ -1138,6 +2436,30 @@
           "partial": false
         },
         {
+          "contract": "Allocated(p, u8, ?)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "use_deep_projection@bb0 -> deep_unknown_len@bb1 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "*(d).next.next.next.next",
+            "p"
+          ],
+          "partial": true
+        },
+        {
+          "contract": "InBound(p, u8, ?)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "use_deep_projection@bb0 -> deep_unknown_len@bb1 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "*(d).next.next.next.next",
+            "p"
+          ],
+          "partial": true
+        },
+        {
           "contract": "Init(p, u8, ?)",
           "origin": null,
           "provenances": [
@@ -1174,6 +2496,74 @@
       ]
     },
     {
+      "api": "use_generic_vec_ptr",
+      "flags": {
+        "recursion": false,
+        "indirect_call": false,
+        "unresolved_local": false,
+        "unsupported_assign": false,
+        "unknown_return": false,
+        "partial_contract": false
+      },
+      "contracts": [
+        {
+          "contract": "Align(*(v).buf.inner.ptr.pointer, u64)",
+          "origin": null,
+          "provenances": [
+            "use_generic_vec_ptr@bb1 -> std::ptr::read"
+          ],
+          "depends": [
+            "*(v).buf.inner.ptr.pointer"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "Allocated(*(v).buf.inner.ptr.pointer, u64, 1)",
+          "origin": "ValidPtr(src, T, 1)",
+          "provenances": [
+            "use_generic_vec_ptr@bb1 -> std::ptr::read"
+          ],
+          "depends": [
+            "*(v).buf.inner.ptr.pointer"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "InBound(*(v).buf.inner.ptr.pointer, u64, 1)",
+          "origin": "ValidPtr(src, T, 1)",
+          "provenances": [
+            "use_generic_vec_ptr@bb1 -> std::ptr::read"
+          ],
+          "depends": [
+            "*(v).buf.inner.ptr.pointer"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "Init(*(v).buf.inner.ptr.pointer, u64, 1)",
+          "origin": null,
+          "provenances": [
+            "use_generic_vec_ptr@bb1 -> std::ptr::read"
+          ],
+          "depends": [
+            "*(v).buf.inner.ptr.pointer"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "Typed(*(v).buf.inner.ptr.pointer, u64)",
+          "origin": null,
+          "provenances": [
+            "use_generic_vec_ptr@bb1 -> std::ptr::read"
+          ],
+          "depends": [
+            "*(v).buf.inner.ptr.pointer"
+          ],
+          "partial": false
+        }
+      ]
+    },
+    {
       "api": "use_id_pair",
       "flags": {
         "recursion": false,
@@ -1187,6 +2577,28 @@
         {
           "contract": "Align(s.a, u8)",
           "origin": null,
+          "provenances": [
+            "use_id_pair@bb1 -> std::ptr::write"
+          ],
+          "depends": [
+            "s.a"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "Allocated(s.a, u8, 1)",
+          "origin": "ValidPtr(dst, T, 1)",
+          "provenances": [
+            "use_id_pair@bb1 -> std::ptr::write"
+          ],
+          "depends": [
+            "s.a"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "InBound(s.a, u8, 1)",
+          "origin": "ValidPtr(dst, T, 1)",
           "provenances": [
             "use_id_pair@bb1 -> std::ptr::write"
           ],
@@ -1231,6 +2643,30 @@
           "partial": false
         },
         {
+          "contract": "Allocated(p, u8, n Add 1)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "use_inc@bb1 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "n",
+            "p"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "InBound(p, u8, n Add 1)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "use_inc@bb1 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "n",
+            "p"
+          ],
+          "partial": false
+        },
+        {
           "contract": "Init(p, u8, n Add 1)",
           "origin": null,
           "provenances": [
@@ -1265,7 +2701,7 @@
           "partial": false
         },
         {
-          "contract": "ValidNum(size_of(u8) Mul n Add 1 Le 9223372036854775807)",
+          "contract": "ValidNum(size_of(u8) Mul (n Add 1) Le 9223372036854775807)",
           "origin": null,
           "provenances": [
             "use_inc@bb1 -> std::slice::from_raw_parts"
@@ -1298,6 +2734,32 @@
             "p"
           ],
           "partial": false
+        },
+        {
+          "contract": "Allocated(p, u8, ?)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "use_indexed_actual@bb1 -> opaque_len_callee@bb1 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "*(data)",
+            "idx",
+            "p"
+          ],
+          "partial": true
+        },
+        {
+          "contract": "InBound(p, u8, ?)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "use_indexed_actual@bb1 -> opaque_len_callee@bb1 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "*(data)",
+            "idx",
+            "p"
+          ],
+          "partial": true
         },
         {
           "contract": "Init(p, u8, ?)",
@@ -1359,6 +2821,32 @@
           "partial": false
         },
         {
+          "contract": "Allocated(p, u8, ?)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "use_indexed_len@bb1 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "*(data)",
+            "idx",
+            "p"
+          ],
+          "partial": true
+        },
+        {
+          "contract": "InBound(p, u8, ?)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "use_indexed_len@bb1 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "*(data)",
+            "idx",
+            "p"
+          ],
+          "partial": true
+        },
+        {
           "contract": "Init(p, u8, ?)",
           "origin": null,
           "provenances": [
@@ -1416,6 +2904,34 @@
             "p"
           ],
           "partial": false
+        },
+        {
+          "contract": "Allocated(p, u8, ?)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "use_matrix_actual@bb2 -> opaque_len_callee@bb1 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "*(data)",
+            "i",
+            "j",
+            "p"
+          ],
+          "partial": true
+        },
+        {
+          "contract": "InBound(p, u8, ?)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "use_matrix_actual@bb2 -> opaque_len_callee@bb1 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "*(data)",
+            "i",
+            "j",
+            "p"
+          ],
+          "partial": true
         },
         {
           "contract": "Init(p, u8, ?)",
@@ -1478,6 +2994,34 @@
           "partial": false
         },
         {
+          "contract": "Allocated(p, u8, ?)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "use_matrix_len@bb2 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "*(data)",
+            "i",
+            "j",
+            "p"
+          ],
+          "partial": true
+        },
+        {
+          "contract": "InBound(p, u8, ?)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "use_matrix_len@bb2 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "*(data)",
+            "i",
+            "j",
+            "p"
+          ],
+          "partial": true
+        },
+        {
           "contract": "Init(p, u8, ?)",
           "origin": null,
           "provenances": [
@@ -1538,6 +3082,28 @@
           "partial": false
         },
         {
+          "contract": "Allocated(*(n).ptr, u8, 1)",
+          "origin": "ValidPtr(dst, T, 1)",
+          "provenances": [
+            "use_node_ptr@bb1 -> std::ptr::write"
+          ],
+          "depends": [
+            "*(n).ptr"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "InBound(*(n).ptr, u8, 1)",
+          "origin": "ValidPtr(dst, T, 1)",
+          "provenances": [
+            "use_node_ptr@bb1 -> std::ptr::write"
+          ],
+          "depends": [
+            "*(n).ptr"
+          ],
+          "partial": false
+        },
+        {
           "contract": "NonNull(*(n).ptr)",
           "origin": "ValidPtr(dst, T, 1)",
           "provenances": [
@@ -1573,6 +3139,28 @@
           "partial": false
         },
         {
+          "contract": "Allocated(&raw mut *(n).val, u8, 1)",
+          "origin": "ValidPtr(dst, T, 1)",
+          "provenances": [
+            "use_node_val_ref@bb1 -> std::ptr::write"
+          ],
+          "depends": [
+            "*(n).val"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "InBound(&raw mut *(n).val, u8, 1)",
+          "origin": "ValidPtr(dst, T, 1)",
+          "provenances": [
+            "use_node_val_ref@bb1 -> std::ptr::write"
+          ],
+          "depends": [
+            "*(n).val"
+          ],
+          "partial": false
+        },
+        {
           "contract": "NonNull(&raw mut *(n).val)",
           "origin": "ValidPtr(dst, T, 1)",
           "provenances": [
@@ -1596,6 +3184,30 @@
         "partial_contract": true
       },
       "contracts": [
+        {
+          "contract": "Allocated(?, u8, len)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "use_offset_ptr@bb1 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "len",
+            "q"
+          ],
+          "partial": true
+        },
+        {
+          "contract": "InBound(?, u8, len)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "use_offset_ptr@bb1 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "len",
+            "q"
+          ],
+          "partial": true
+        },
         {
           "contract": "Init(?, u8, len)",
           "origin": null,
@@ -1642,6 +3254,30 @@
             "p"
           ],
           "partial": false
+        },
+        {
+          "contract": "Allocated(p, u8, ?)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "use_opaque_len@bb1 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "n",
+            "p"
+          ],
+          "partial": true
+        },
+        {
+          "contract": "InBound(p, u8, ?)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "use_opaque_len@bb1 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "n",
+            "p"
+          ],
+          "partial": true
         },
         {
           "contract": "Init(p, u8, ?)",
@@ -1700,6 +3336,30 @@
             "p"
           ],
           "partial": false
+        },
+        {
+          "contract": "Allocated(p, u8, ?)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "use_partial_parent@bb1 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "p",
+            "s"
+          ],
+          "partial": true
+        },
+        {
+          "contract": "InBound(p, u8, ?)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "use_partial_parent@bb1 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "p",
+            "s"
+          ],
+          "partial": true
         },
         {
           "contract": "Init(p, u8, ?)",
@@ -1771,6 +3431,50 @@
           "partial": false
         },
         {
+          "contract": "Allocated(a, u8, 1)",
+          "origin": "ValidPtr(dst, T, 1)",
+          "provenances": [
+            "use_pick@bb1 -> std::ptr::write"
+          ],
+          "depends": [
+            "a"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "Allocated(b, u8, 1)",
+          "origin": "ValidPtr(dst, T, 1)",
+          "provenances": [
+            "use_pick@bb1 -> std::ptr::write"
+          ],
+          "depends": [
+            "b"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "InBound(a, u8, 1)",
+          "origin": "ValidPtr(dst, T, 1)",
+          "provenances": [
+            "use_pick@bb1 -> std::ptr::write"
+          ],
+          "depends": [
+            "a"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "InBound(b, u8, 1)",
+          "origin": "ValidPtr(dst, T, 1)",
+          "provenances": [
+            "use_pick@bb1 -> std::ptr::write"
+          ],
+          "depends": [
+            "b"
+          ],
+          "partial": false
+        },
+        {
           "contract": "NonNull(a)",
           "origin": "ValidPtr(dst, T, 1)",
           "provenances": [
@@ -1824,6 +3528,54 @@
           ],
           "depends": [
             "b"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "Allocated(a, u8, len)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "use_pick_len@bb1 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "a",
+            "len"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "Allocated(b, u8, len)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "use_pick_len@bb1 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "b",
+            "len"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "InBound(a, u8, len)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "use_pick_len@bb1 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "a",
+            "len"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "InBound(b, u8, len)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "use_pick_len@bb1 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "b",
+            "len"
           ],
           "partial": false
         },
@@ -1920,6 +3672,30 @@
       },
       "contracts": [
         {
+          "contract": "Allocated(?, u8, len)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "use_precise_then_unknown@bb2 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "len",
+            "q"
+          ],
+          "partial": true
+        },
+        {
+          "contract": "InBound(?, u8, len)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "use_precise_then_unknown@bb2 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "len",
+            "q"
+          ],
+          "partial": true
+        },
+        {
           "contract": "Init(?, u8, len)",
           "origin": null,
           "provenances": [
@@ -1969,6 +3745,50 @@
         {
           "contract": "Align(b, u8)",
           "origin": null,
+          "provenances": [
+            "use_same_place@bb1 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "b"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "Allocated(a, u8, a)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "use_same_place@bb1 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "a"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "Allocated(b, u8, b)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "use_same_place@bb1 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "b"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "InBound(a, u8, a)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "use_same_place@bb1 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "a"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "InBound(b, u8, b)",
+          "origin": "ValidPtr(data, T, len)",
           "provenances": [
             "use_same_place@bb1 -> std::slice::from_raw_parts"
           ],
@@ -2079,6 +3899,30 @@
       },
       "contracts": [
         {
+          "contract": "Allocated(?, u8, len)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "use_unknown_then_unknown@bb2 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "len",
+            "q"
+          ],
+          "partial": true
+        },
+        {
+          "contract": "InBound(?, u8, len)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "use_unknown_then_unknown@bb2 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "len",
+            "q"
+          ],
+          "partial": true
+        },
+        {
           "contract": "Init(?, u8, len)",
           "origin": null,
           "provenances": [
@@ -2121,6 +3965,30 @@
             "use_wrap@bb1 -> std::slice::from_raw_parts"
           ],
           "depends": [
+            "p"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "Allocated(p, T, len)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "use_wrap@bb1 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "len",
+            "p"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "InBound(p, T, len)",
+          "origin": "ValidPtr(data, T, len)",
+          "provenances": [
+            "use_wrap@bb1 -> std::slice::from_raw_parts"
+          ],
+          "depends": [
+            "len",
             "p"
           ],
           "partial": false
@@ -2186,6 +4054,28 @@
         {
           "contract": "Align(p, u8)",
           "origin": null,
+          "provenances": [
+            "write_via_copy@bb0 -> std::ptr::write"
+          ],
+          "depends": [
+            "p"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "Allocated(p, u8, 1)",
+          "origin": "ValidPtr(dst, T, 1)",
+          "provenances": [
+            "write_via_copy@bb0 -> std::ptr::write"
+          ],
+          "depends": [
+            "p"
+          ],
+          "partial": false
+        },
+        {
+          "contract": "InBound(p, u8, 1)",
+          "origin": "ValidPtr(dst, T, 1)",
           "provenances": [
             "write_via_copy@bb0 -> std::ptr::write"
           ],

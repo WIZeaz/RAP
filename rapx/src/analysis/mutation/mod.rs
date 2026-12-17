@@ -18,9 +18,8 @@ use rustc_middle::ty::{self, TyCtxt};
 use serde::Serialize;
 
 use crate::analysis::Analysis;
-use crate::analysis::api_contracts::contract::{AddrKind, CNumExpr};
+use crate::analysis::api_contracts::expr::{Expr, Op};
 use crate::analysis::api_dependency::{self, ApiDependencyGraph, is_def_id_public};
-use crate::verify::contract::types::NumericBinOp;
 
 use query::MutationQuery;
 use summary::{Incompleteness, MutationSummary, ValueSet};
@@ -290,47 +289,8 @@ impl<'tcx> MutationAnalyzer<'tcx> {
         parts.join(" | ")
     }
 
-    /// Render a binary operand. The printer emits no precedence-aware
-    /// parenthesization, so any nested `Binary` is wrapped: without this,
-    /// `(self.a + 1) * 2` would render as `self.a + 1 * 2`. Atoms (places,
-    /// constants, `Depend`, ...) stay unchanged.
-    fn render_operand(&self, api: DefId, e: &CNumExpr<'tcx>) -> String {
-        match e {
-            CNumExpr::Binary { .. } => format!("({})", self.render_expr(api, e)),
-            _ => self.render_expr(api, e),
-        }
-    }
-
-    /// Render one value expression in parameter view (mirrors the contract
-    /// renderer's surface syntax).
-    fn render_expr(&self, api: DefId, e: &CNumExpr<'tcx>) -> String {
-        match e {
-            CNumExpr::Place(p) => self.render_place(api, p),
-            CNumExpr::AddrOf { place, kind } => {
-                let p = self.render_place(api, place);
-                match kind {
-                    AddrKind::Shared => format!("&{p}"),
-                    AddrKind::Mut => format!("&mut {p}"),
-                    AddrKind::RawConst => format!("&raw const {p}"),
-                    AddrKind::RawMut => format!("&raw mut {p}"),
-                }
-            }
-            CNumExpr::Depend(places) => {
-                let parts: Vec<String> = places.iter().map(|p| self.render_place(api, p)).collect();
-                format!("Depend([{}])", parts.join(", "))
-            }
-            CNumExpr::Const(n) => n.to_string(),
-            CNumExpr::SizeOf(t) => format!("size_of({t})"),
-            CNumExpr::AlignOf(t) => format!("align_of({t})"),
-            CNumExpr::Len(inner) => format!("len({})", self.render_expr(api, inner)),
-            CNumExpr::Binary { op, lhs, rhs } => format!(
-                "{} {} {}",
-                self.render_operand(api, lhs),
-                bin_op_str(*op),
-                self.render_operand(api, rhs)
-            ),
-            CNumExpr::InternalLocal => "?".to_string(),
-        }
+    fn render_expr(&self, api: DefId, e: &Expr<'tcx>) -> String {
+        e.render(|p| self.render_place(api, p), bin_op_str, |_| None, true)
     }
 
     /// One rendered write line: `mutates: <place> = <value><suffix>` where
@@ -365,7 +325,7 @@ impl<'tcx> MutationAnalyzer<'tcx> {
         }
         let mut targets: FxHashSet<Place<'tcx>> = FxHashSet::default();
         for e in value.candidates() {
-            if let CNumExpr::AddrOf { place, .. } = e {
+            if let Some(place) = e.address() {
                 targets.insert(place);
             }
         }
@@ -408,10 +368,7 @@ impl<'tcx> MutationAnalyzer<'tcx> {
         let implied: FxHashSet<Place<'tcx>> = rets
             .iter()
             .flat_map(|(_, v)| v.candidates())
-            .filter_map(|e| match e {
-                CNumExpr::AddrOf { place, .. } => Some(place),
-                _ => None,
-            })
+            .filter_map(|e| e.address())
             .collect();
         for (p, v) in &rets {
             out.push_str(&format!(
@@ -490,22 +447,17 @@ impl<'tcx> MutationAnalyzer<'tcx> {
                 let implied: FxHashSet<Place<'tcx>> = rets
                     .iter()
                     .flat_map(|(_, vs)| vs.candidates())
-                    .filter_map(|e| match e {
-                        CNumExpr::AddrOf { place, .. } => Some(place),
-                        _ => None,
-                    })
+                    .filter_map(|e| e.address())
                     .collect();
                 let mut v: Vec<JsonReturn> = Vec::new();
                 for (p, vs) in &rets {
                     let mut pointees: Vec<JsonPointee> = vs
                         .candidates()
                         .into_iter()
-                        .filter_map(|e| match e {
-                            CNumExpr::AddrOf { place, .. } => Some(JsonPointee {
-                                place: self.render_place(api, &place),
-                                fields: self.json_fields(api, &place),
-                            }),
-                            _ => None,
+                        .filter_map(|e| e.address())
+                        .map(|place| JsonPointee {
+                            place: self.render_place(api, &place),
+                            fields: self.json_fields(api, &place),
                         })
                         .collect();
                     pointees.sort_by(|a, b| a.place.cmp(&b.place));
@@ -665,19 +617,22 @@ struct JsonField {
     index: usize,
 }
 
-fn bin_op_str(op: NumericBinOp) -> &'static str {
+fn bin_op_str(op: Op) -> String {
+    use rustc_middle::mir::BinOp::*;
     match op {
-        NumericBinOp::Add => "+",
-        NumericBinOp::Sub => "-",
-        NumericBinOp::Mul => "*",
-        NumericBinOp::Div => "/",
-        NumericBinOp::Rem => "%",
-        NumericBinOp::Min => "min",
-        NumericBinOp::Max => "max",
-        NumericBinOp::BitAnd => "&",
-        NumericBinOp::BitOr => "|",
-        NumericBinOp::BitXor => "^",
-        NumericBinOp::Shl => "<<",
-        NumericBinOp::Shr => ">>",
+        Op::Mir(Add | AddUnchecked | AddWithOverflow) => "+",
+        Op::Mir(Sub | SubUnchecked | SubWithOverflow) => "-",
+        Op::Mir(Mul | MulUnchecked | MulWithOverflow) => "*",
+        Op::Mir(Div) => "/",
+        Op::Mir(Rem) => "%",
+        Op::Min => "min",
+        Op::Max => "max",
+        Op::Mir(BitAnd) => "&",
+        Op::Mir(BitOr) => "|",
+        Op::Mir(BitXor) => "^",
+        Op::Mir(Shl | ShlUnchecked) => "<<",
+        Op::Mir(Shr | ShrUnchecked) => ">>",
+        Op::Mir(other) => return format!("{other:?}"),
     }
+    .to_string()
 }

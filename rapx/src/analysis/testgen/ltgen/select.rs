@@ -1,4 +1,3 @@
-use crate::analysis::api_contracts::contract::CNumExpr;
 use crate::analysis::api_dependency::DepNode;
 use crate::analysis::api_dependency::graph::{TransformKind, TyWrapper};
 use crate::analysis::testgen::context::{ApiCall, DUMMY_INPUT_VAR, Var};
@@ -31,8 +30,6 @@ pub struct Provider {
     pub var: Var,
     pub transforms: Vec<TransformKind>,
 }
-
-// fn get_sensitive_fields_from_expr<'tcx>(expr: CNumExpr<'tcx>) -> Vec
 
 impl std::fmt::Display for Provider {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

@@ -525,14 +525,13 @@ fn estimate_mutation_use<'tcx>(
 
         let contract_args: HashSet<usize> = contract_query
             .query_contracts(did, args)
-            .contracts
-            .iter()
-            .flat_map(|contract| contract.depends())
-            .filter_map(|place| place.local.as_usize().checked_sub(1))
+            .input_places()
+            .map(|place| place.local.as_usize())
             .collect();
         for (n, param_ty) in sig.inputs().iter().enumerate() {
             if !param_ty.is_unit() {
-                consumers.push((did, args, n + 1, *param_ty, contract_args.contains(&n)));
+                let j = n + 1;
+                consumers.push((did, args, j, *param_ty, contract_args.contains(&j)));
             }
         }
     }

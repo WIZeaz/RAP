@@ -5,13 +5,13 @@
 //! `Incompleteness` flags.
 //! See docs/superpowers/specs/2026-11-25-contract-sanitize-design.md.
 
-use rustc_hash::FxHashSet;
 use rustc_middle::mir::{Body, Local, Place, PlaceElem};
 use rustc_middle::ty::{
     EarlyBinder, GenericArgsRef, PseudoCanonicalInput, Ty, TyCtxt, TyKind, TypingEnv,
 };
 
-use super::contract::{ApiContract, ApiContractKind, CNumExpr};
+use super::contract::{Contract, ContractSet};
+use super::expr::Expr;
 use crate::helpers::mir_utils::{catch_panic, eval_array_len, is_std_crate_def_id};
 
 pub(crate) struct SanitizeCx<'tcx> {
@@ -39,22 +39,6 @@ pub(crate) enum SanitizeReason {
     ReferenceRange,
     NonNullGetter,
     NonNullTypeInvariant,
-}
-
-/// Element-range fact of an array/slice reference: the element type, plus
-/// the length a valid reference guarantees — a constant `N` for `[E; N]`,
-/// the exact `Len(source)` for `[E]`.
-enum ElementSource<'tcx> {
-    Array { elem: Ty<'tcx>, count: u64 },
-    Slice { elem: Ty<'tcx>, len: CNumExpr<'tcx> },
-}
-
-impl<'tcx> ElementSource<'tcx> {
-    fn elem(&self) -> Ty<'tcx> {
-        match self {
-            Self::Array { elem, .. } | Self::Slice { elem, .. } => *elem,
-        }
-    }
 }
 
 impl<'tcx> SanitizeCx<'tcx> {
@@ -85,28 +69,6 @@ impl<'tcx> SanitizeCx<'tcx> {
         }
     }
 
-    /// The element-range fact when the (already instantiated) referent is an
-    /// array or slice. `source` is the reference place the slice length fact
-    /// names; it is instantiated into the query frame before being compared
-    /// with contract expressions.
-    fn element_source(
-        &self,
-        referent: Ty<'tcx>,
-        source: &Place<'tcx>,
-    ) -> Option<ElementSource<'tcx>> {
-        match referent.kind() {
-            TyKind::Array(elem, count) => Some(ElementSource::Array {
-                elem: *elem,
-                count: eval_array_len(self.tcx, count)?,
-            }),
-            TyKind::Slice(elem) => Some(ElementSource::Slice {
-                elem: *elem,
-                len: CNumExpr::Len(Box::new(CNumExpr::Place(*source))),
-            }),
-            _ => None,
-        }
-    }
-
     /// Layout in the CURRENT query env. Unknown layout is `None` — never
     /// treat it as 0/1, which would fabricate alignment proofs.
     fn layout_of(&self, ty: Ty<'tcx>) -> Option<rustc_abi::TyAndLayout<'tcx, Ty<'tcx>>> {
@@ -126,21 +88,21 @@ impl<'tcx> SanitizeCx<'tcx> {
 /// through the regular transfer unchanged.
 pub(crate) fn sanitize_destination<'tcx>(
     cx: &SanitizeCx<'tcx>,
-    set: &mut FxHashSet<ApiContract<'tcx>>,
+    set: &mut ContractSet<'tcx>,
     fact: &SanitizeFact<'tcx>,
 ) {
-    set.retain(|c| sanitize_contract(cx, &c.kind, fact).is_none());
+    set.retain(|kind| sanitize_contract(cx, kind, fact).is_none());
 }
 
 /// Final fallback sanitize on the entry domain: retry the rules that are
 /// provable from the surviving expression structure alone.
-pub(crate) fn sanitize_final<'tcx>(cx: &SanitizeCx<'tcx>, set: &mut FxHashSet<ApiContract<'tcx>>) {
-    set.retain(|c| sanitize_final_contract(cx, &c.kind).is_none());
+pub(crate) fn sanitize_final<'tcx>(cx: &SanitizeCx<'tcx>, set: &mut ContractSet<'tcx>) {
+    set.retain(|kind| sanitize_final_contract(cx, kind).is_none());
 }
 
 fn sanitize_contract<'tcx>(
     cx: &SanitizeCx<'tcx>,
-    kind: &ApiContractKind<'tcx>,
+    kind: &Contract<'tcx>,
     fact: &SanitizeFact<'tcx>,
 ) -> Option<SanitizeReason> {
     match fact {
@@ -152,15 +114,13 @@ fn sanitize_contract<'tcx>(
             // Only a pointer expression that is EXACTLY the bare destination
             // is covered; occurrences in `depends`, under projections, or
             // nested in other expressions are not.
-            let target = CNumExpr::Place(Place::from(*destination));
+            let target = Expr::read(cx.tcx, Place::from(*destination));
             reference_verdict(cx, kind, &target, referent, source)
         }
         SanitizeFact::NonNullGetter { destination } => {
-            let target = CNumExpr::Place(Place::from(*destination));
+            let target = Expr::read(cx.tcx, Place::from(*destination));
             match kind {
-                ApiContractKind::NonNull { ptr } if ptr == &target => {
-                    Some(SanitizeReason::NonNullGetter)
-                }
+                Contract::NonNull { ptr } if ptr == &target => Some(SanitizeReason::NonNullGetter),
                 _ => None,
             }
         }
@@ -169,25 +129,25 @@ fn sanitize_contract<'tcx>(
 
 fn sanitize_final_contract<'tcx>(
     cx: &SanitizeCx<'tcx>,
-    kind: &ApiContractKind<'tcx>,
+    kind: &Contract<'tcx>,
 ) -> Option<SanitizeReason> {
     let ptr = match kind {
-        ApiContractKind::NonNull { ptr }
-        | ApiContractKind::Allocated { ptr, .. }
-        | ApiContractKind::InBound { ptr, .. }
-        | ApiContractKind::Init { ptr, .. }
-        | ApiContractKind::Align { ptr, .. } => ptr,
+        Contract::NonNull { ptr }
+        | Contract::Allocated { ptr, .. }
+        | Contract::InBound { ptr, .. }
+        | Contract::Init { ptr, .. }
+        | Contract::Align { ptr, .. } => ptr,
         _ => return None,
     };
     let source = match ptr {
-        CNumExpr::Place(place) => {
-            if matches!(kind, ApiContractKind::NonNull { .. }) && nonnull_type_invariant(cx, place)
-            {
+        Expr::Read(place) => {
+            let place = place.mir()?;
+            if matches!(kind, Contract::NonNull { .. }) && nonnull_type_invariant(cx, &place) {
                 return Some(SanitizeReason::NonNullTypeInvariant);
             }
-            *place
+            place
         }
-        CNumExpr::AddrOf { place, .. } => reference_deref_source(cx, place)?,
+        Expr::Ref(_, place) | Expr::RawPtr(_, place) => reference_deref_source(cx, &place.mir()?)?,
         _ => return None,
     };
     let TyKind::Ref(_, referent, _) = cx.place_ty(&source).kind() else {
@@ -240,56 +200,52 @@ fn is_std_nonnull<'tcx>(cx: &SanitizeCx<'tcx>, ty: Ty<'tcx>) -> bool {
 /// instantiated `T`; `source` is the reference place behind the pointer.
 fn reference_verdict<'tcx>(
     cx: &SanitizeCx<'tcx>,
-    kind: &ApiContractKind<'tcx>,
-    target: &CNumExpr<'tcx>,
+    kind: &Contract<'tcx>,
+    target: &Expr<'tcx>,
     referent: Ty<'tcx>,
     source: &Place<'tcx>,
 ) -> Option<SanitizeReason> {
     match kind {
-        ApiContractKind::NonNull { ptr } if ptr == target => Some(SanitizeReason::ReferenceNonNull),
-        ApiContractKind::Align { ptr, ty } if ptr == target => {
+        Contract::NonNull { ptr } if ptr == target => Some(SanitizeReason::ReferenceNonNull),
+        Contract::Align { ptr, ty } if ptr == target => {
             // Same type proves alignment even when no layout is available
             // (e.g. a generic `T` under identity args).
             if *ty == referent {
                 return Some(SanitizeReason::ReferenceAlign);
             }
-            // An element pointer of a valid array/slice reference is aligned
-            // for the element type.
-            if let Some(elem) = cx.element_source(referent, source).map(|e| e.elem()) {
-                if *ty == elem {
-                    return Some(SanitizeReason::ReferenceAlign);
-                }
+            // 数组长度未知也不影响元素对齐，不能据此推断元素个数。
+            if matches!(referent.kind(), TyKind::Array(elem, _) | TyKind::Slice(elem) if ty == elem)
+            {
+                return Some(SanitizeReason::ReferenceAlign);
             }
             let src = cx.layout_of(referent)?;
             let dst = cx.layout_of(*ty)?;
             (src.align.abi >= dst.align.abi).then_some(SanitizeReason::ReferenceAlign)
         }
-        ApiContractKind::Allocated { ptr, ty, len }
-        | ApiContractKind::InBound { ptr, ty, len }
-        | ApiContractKind::Init { ptr, ty, len }
+        Contract::Allocated { ptr, ty, len }
+        | Contract::InBound { ptr, ty, len }
+        | Contract::Init { ptr, ty, len }
             if ptr == target =>
         {
             // A reference guarantees exactly one initialized/allocated/
             // in-bounds element of its referent type. Unsized referents
             // (slices) are excluded: `len == 1` is unproved for them.
             if *ty == referent
-                && *len == CNumExpr::Const(1)
+                && len.integer() == Some(1)
                 && referent.is_sized(cx.tcx, cx.typing_env)
             {
                 return Some(SanitizeReason::ReferenceRange);
             }
-            // Array/slice element ranges: an array guarantees a constant
-            // prefix of its `N` elements; a slice guarantees exactly
-            // `Len(source)` — a constant `1` stays unproved for a possibly
-            // empty slice.
-            match cx.element_source(referent, source)? {
-                ElementSource::Array { elem, count } => (*ty == elem
-                    && matches!(*len, CNumExpr::Const(n) if n <= u128::from(count)))
-                .then_some(SanitizeReason::ReferenceRange),
-                ElementSource::Slice { elem, len: exact } => {
-                    (*ty == elem && *len == exact).then_some(SanitizeReason::ReferenceRange)
+            let covered = match referent.kind() {
+                TyKind::Array(elem, count) if ty == elem => {
+                    len.integer()? <= u128::from(eval_array_len(cx.tcx, count)?)
                 }
-            }
+                TyKind::Slice(elem) if ty == elem => {
+                    matches!(len, Expr::Len(e) if **e == Expr::read(cx.tcx, *source))
+                }
+                _ => false,
+            };
+            covered.then_some(SanitizeReason::ReferenceRange)
         }
         _ => None,
     }
