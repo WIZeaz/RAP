@@ -582,8 +582,19 @@ fn test_lifesonar_opaque_type() {
 
 #[test]
 fn test_lifesonar_reexport() {
-    let _ = run_with_args("testgen/reexport", TESTGEN_CMD);
-    assert_lifesonar_result(project_path("testgen/reexport"));
+    let fixture = project_path("testgen/reexport");
+    run_with_watchdog("testgen/reexport", TESTGEN_CMD);
+    // Check every candidate regardless of which calls the generator samples.
+    let graph = std::fs::read_to_string(fixture.join("testgen/api_graph.dot")).unwrap();
+    assert_contain(&graph, "a::bar");
+    assert_contain(&graph, "b::foob");
+    assert_contain(&graph, "::visible");
+    assert_not_contain(&graph, "a::foo");
+    assert_not_contain(&graph, "::hidden");
+    assert_lifesonar_result(&fixture);
+
+    let _ = std::fs::remove_dir_all(fixture.join("testgen"));
+    let _ = std::fs::remove_file(fixture.join("adg_stats.json"));
 }
 
 #[test]
@@ -598,14 +609,20 @@ fn test_testgen_contract_score_matches() {
     );
     assert_contain(&output, "[contract-score] let v0 = make(): matches=0");
     assert_contain(&output, "[contract-score] set_a(v0): matches=0");
+    // Each ptr::read has six distinct contracts on its field. Only set_a
+    // still supplies a, while make still supplies b.
     assert_contain(
         &output,
-        "[contract-score] need_a(v0): matches=1, multiplier=2.000000",
+        "[contract-score] need_a(v0): matches=6, multiplier=7.000000",
     );
+    assert_contain(&output, "[mri] need_a(v0): set_a [1->1] Init");
+    assert!(!output.contains("[mri] need_a(v0): make"));
     assert_contain(
         &output,
-        "[contract-score] need_both(v0): matches=2, multiplier=3.000000",
+        "[contract-score] need_both(v0): matches=12, multiplier=13.000000",
     );
+    assert_contain(&output, "[mri] need_both(v0): make [0->1] Init");
+    assert_contain(&output, "[mri] need_both(v0): set_a [1->1] Init");
     assert_contain(
         &output,
         "[contract-score] need_whole(v0): matches=0, multiplier=1.000000",
@@ -627,7 +644,59 @@ fn test_testgen_contract_score_argument_identity() {
         )],
     );
     assert_contain(&output, "[contract-score] need_second_a(v0, _): matches=0");
-    assert_contain(&output, "[contract-score] need_second_a(_, v0): matches=1");
+    assert_contain(&output, "[contract-score] need_second_a(_, v0): matches=6");
+    assert_contain(&output, "[mri] need_second_a(_, v0): make [0->2] Init");
+}
+
+#[test]
+fn test_testgen_mri_includes_non_contract_parameter_pairs() {
+    let output = run_with_env(
+        "testgen/contract-score",
+        TESTGEN_CMD,
+        &[(
+            "RAPX_TESTGEN_SCRIPT",
+            "let a = make(); let b = make(); need_second_a(a, a); need_second_a(b, a); need_second_a(a, b)",
+        )],
+    );
+    // Only parameter 2 has contracts. Changing the shared first parameter
+    // changes the interaction, while changing only the call site does not.
+    assert_contain(&output, "[mri] need_second_a(a, a): make [0->1,0->2] Init");
+    assert_contain(
+        &output,
+        "[mri-coverage] need_second_a(a, a): count=6, delta=6, covered=6",
+    );
+    assert_contain(
+        &output,
+        "[mri-coverage] need_second_a(b, a): count=6, delta=6, covered=12",
+    );
+    assert_contain(
+        &output,
+        "[mri-coverage] need_second_a(a, b): count=6, delta=0, covered=12",
+    );
+}
+
+#[test]
+fn test_testgen_may_write_paths() {
+    let output = run_with_env(
+        "testgen/mutation-info",
+        TESTGEN_CMD,
+        &[(
+            "RAPX_TESTGEN_SCRIPT",
+            "let out = make_outer(); let s = make(); set_nested(s, out); set_elements(out); set_parts(out)",
+        )],
+    );
+    // Keep the original input number and the field chain through the helper call.
+    assert_contain(
+        &output,
+        "[stmt-comment] mutation: v1[pair, b] => set_nested@arg2\n",
+    );
+    // Two indexed writes map to the same container in the field model.
+    assert_contain(
+        &output,
+        "[stmt-comment] mutation: v1[cells] => set_elements@arg1\n",
+    );
+    // All fields of the generic struct, including pair.a and pair.b, are written.
+    assert_contain(&output, "[mutation-info] v1: [] => set_parts@arg1\n");
 }
 
 #[test]
@@ -693,59 +762,50 @@ fn test_testgen_mutation_info_overwrite() {
     );
 }
 
-/// Mutation-use: passing memory written by an earlier call as a later call's
-/// argument yields `(f, i, j)` — return value is param 0 and borrows count.
-/// `(contract)` marks arguments the callee's contract mentions.
 #[test]
-fn test_testgen_mutation_use_relations() {
+fn test_testgen_mri_coverage_tracks_changes_in_source() {
     let output = run_with_env(
         "testgen/contract-score",
         TESTGEN_CMD,
         &[(
             "RAPX_TESTGEN_SCRIPT",
-            "let v0 = make(); set_a(v0); need_a(v0); need_second_a(v0, _)",
+            "let v0 = make(); need_a(v0); set_a(v0); need_a(v0); set_a(v0); need_a(v0)",
         )],
     );
-    assert_contain(&output, "[mutation-use] let v0 = make(): none");
-    // `set_a` has no contract on arg 1.
-    assert_contain(&output, "[mutation-use] set_a(v0): make@0->1\n");
-
-    let need_a = output
-        .lines()
-        .find(|l| l.contains("[mutation-use] need_a(v0):"))
-        .expect("missing need_a mutation-use line");
-    assert!(
-        need_a.contains("make@0->1 (contract)") && need_a.contains("set_a@1->1 (contract)"),
-        "unexpected need_a line: {need_a}"
-    );
-
-    // `need_second_a`'s contract depends on arg 2, so the relation through
-    // arg 1 is not contract-related.
-    let need_second = output
-        .lines()
-        .find(|l| l.contains("[mutation-use] need_second_a(v0, _):"))
-        .expect("missing need_second_a mutation-use line");
-    assert!(
-        !need_second.contains("(contract)")
-            && need_second.contains("make@0->1")
-            && need_second.contains("set_a@1->1"),
-        "unexpected need_second_a line: {need_second}"
-    );
+    // Repeating set_a at a different statement index preserves the same (I, c).
+    for (delta, covered) in [(6, 6), (6, 12), (0, 12)] {
+        assert_contain(
+            &output,
+            &format!("[mri-coverage] need_a(v0): count=6, delta={delta}, covered={covered}"),
+        );
+    }
 }
 
-/// The API graph of `contract-score` can build two mutation-use relations:
-/// `make -> set_a` (return value) and `set_a -> set_a` (mutated `&mut S` arg).
-/// Neither consumer argument is contract-related, so the contract total is 0.
 #[test]
-fn test_testgen_mutation_use_universe() {
+fn test_testgen_compiled_coverage_reports() {
     let fixture = project_path("testgen/contract-score");
-    let output = run_with_args("testgen/contract-score", TESTGEN_CMD);
-    let _ = std::fs::remove_dir_all(fixture.join("testgen"));
+    let dir = fixture.join("testgen");
+    run_with_args("testgen/contract-score", TESTGEN_CMD);
+    let yaml: serde_yaml::Value =
+        serde_yaml::from_str(&std::fs::read_to_string(dir.join("stats.yaml")).unwrap()).unwrap();
+    let rows: Vec<HashMap<String, usize>> = csv::Reader::from_path(dir.join("stats.csv"))
+        .unwrap()
+        .deserialize()
+        .map(Result::unwrap)
+        .collect();
+    let report = std::fs::read_to_string(dir.join("miri_report.txt")).unwrap();
+    let _ = std::fs::remove_dir_all(dir);
     let _ = std::fs::remove_file(fixture.join("adg_stats.json"));
 
-    assert_contain(
-        &output,
-        "estimated mutation-use relations=2 (contract-related=0)",
-    );
-    assert_contain(&output, "mutation-use coverage=");
+    // The first program selects make -> need_a. Two calls per program leave
+    // no room for a second producer, even when the second program differs.
+    assert_eq!(yaml["results"]["success"], 2);
+    assert_eq!(rows.len(), 2);
+    for key in ["num_covered_contracts", "num_covered_mris"] {
+        assert_eq!(yaml[key], 6);
+        assert_eq!(rows[0][key], 6);
+        assert_eq!(rows[1][key], 6);
+    }
+    assert_contain(&report, "# covered contracts = 6\n");
+    assert_contain(&report, "# covered MRIs = 6\n");
 }

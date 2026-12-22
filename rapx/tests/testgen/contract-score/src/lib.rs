@@ -1,6 +1,7 @@
+// Private fields force generated programs to call make() before borrowing an S.
 pub struct S {
-    pub a: u8,
-    pub b: u8,
+    a: u8,
+    b: u8,
 }
 
 pub fn make() -> S {
@@ -11,7 +12,7 @@ pub fn set_a(s: &mut S) {
     s.a = 1;
 }
 
-pub unsafe fn need_a(s: &S) {
+pub fn need_a(s: &S) {
     let _ = unsafe { core::ptr::read(&raw const s.a) };
 }
 

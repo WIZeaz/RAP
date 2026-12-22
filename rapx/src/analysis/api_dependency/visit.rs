@@ -1,6 +1,5 @@
 use super::graph::ApiDependencyGraph;
 use super::graph::{DepEdge, DepNode};
-use super::is_def_id_public;
 use crate::analysis::api_dependency::mono;
 use crate::helpers::path::{PathResolver, get_path_resolver};
 use crate::{rap_debug, rap_trace};
@@ -135,11 +134,8 @@ impl<'tcx> Visitor<'tcx> for FnVisitor<'tcx> {
             return;
         }
 
-        // determine whether this DefId can be visited from crate outside
-        let can_visit = is_def_id_public(fn_did, self.tcx) || self.resolver.path_exists(fn_did);
-
-        if self.config.pub_only && !can_visit {
-            rap_trace!("skip for non-public");
+        if self.config.pub_only && !self.resolver.path_exists(fn_did) {
+            rap_trace!("skip function without a public path");
             return;
         }
 

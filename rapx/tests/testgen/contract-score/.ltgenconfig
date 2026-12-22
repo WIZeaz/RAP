@@ -1,0 +1,7 @@
+max_complexity = 2
+max_iteration = 10
+max_run = 2
+mode = "dryrun"
+override = true
+skip_thresh = 0
+strategy = "contract"

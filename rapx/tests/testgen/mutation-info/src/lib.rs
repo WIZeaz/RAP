@@ -22,3 +22,30 @@ pub fn read_a(s: &S) -> i32 {
 pub fn set_whole(s: &mut S) {
     *s = S { a: 9, b: 9 };
 }
+
+pub struct Outer<T> {
+    pub pair: T,
+    pub cells: [S; 2],
+}
+
+pub fn make_outer() -> Outer<S> {
+    Outer {
+        pair: make(),
+        cells: [make(), make()],
+    }
+}
+
+pub fn set_nested(_: &S, out: &mut Outer<S>) {
+    set_b(&mut out.pair);
+}
+
+pub fn set_elements(out: &mut Outer<S>) {
+    set_a(&mut out.cells[0]);
+    set_b(&mut out.cells[1]);
+}
+
+pub fn set_parts(out: &mut Outer<S>) {
+    set_a(&mut out.pair);
+    set_b(&mut out.pair);
+    out.cells = [make(), make()];
+}
