@@ -58,6 +58,7 @@ use analysis::{
     range::{PathConstraintMapWrapper, RAResultMapWrapper, RangeAnalysis, default::RangeAnalyzer},
     safety_flow::{SafetyFlowAnalysis, TargetCrate},
     ssa_transform::SSATrans,
+    write::WriteAnalyzer,
 };
 use helpers::show_mir::ShowMir;
 use rustc_ast::ast;
@@ -252,6 +253,9 @@ pub fn start_analyzer(tcx: TyCtxt, callback: &RapCallback) {
                 let mut analyzer =
                     MutationAnalyzer::new(tcx, glob.clone(), dump.clone()).with_mono(*mono);
                 analyzer.run();
+            }
+            AnalysisKind::Write { glob, dump, mono } => {
+                WriteAnalyzer::new(tcx, glob.as_deref(), dump.clone(), *mono).run();
             }
             &AnalysisKind::Dataflow { debug, draw } => {
                 let mut analyzer = DataflowAnalyzer::new(tcx, debug).with_draw(draw);

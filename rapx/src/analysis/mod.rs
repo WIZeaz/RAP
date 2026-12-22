@@ -14,6 +14,7 @@ pub mod safety_flow;
 pub mod scan;
 pub mod ssa_transform;
 pub mod testgen;
+pub mod write;
 
 /// This is a general trait designed for all program analysis features.
 pub trait Analysis {

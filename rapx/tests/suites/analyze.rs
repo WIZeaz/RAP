@@ -2566,3 +2566,195 @@ fn mutation_from_raw_parts_table() {
         assert_contain(block, "returns: ret -> *ptr");
     }
 }
+
+// ===============Write Analysis Tests==============
+static WRITE_REPORT: std::sync::LazyLock<serde_json::Value> = std::sync::LazyLock::new(|| {
+    let dir = "analyze/write";
+    let path = project_path(dir).join("target/write-results.json");
+    let output = run_with_watchdog(
+        dir,
+        &["analyze", "write", "--dump", "target/write-results.json"],
+    );
+    assert_contain(&output, "Write report dumped");
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+});
+
+fn write_fixture_api(name: &str) -> &'static serde_json::Value {
+    WRITE_REPORT["apis"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["api"] == name)
+        .unwrap_or_else(|| panic!("missing write fixture API {name}"))
+}
+
+fn assert_write_paths(name: &str, expected: &[&str]) {
+    let api = write_fixture_api(name);
+    let actual: Vec<_> = api["writes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(actual, expected, "{name}: {api}");
+}
+
+fn assert_no_write_gaps(name: &str) {
+    let api = write_fixture_api(name);
+    let gaps = api["gaps"].as_object().unwrap();
+    assert!(
+        !gaps.is_empty() && gaps.values().all(|v| v == false),
+        "{api}"
+    );
+}
+
+#[test]
+fn write_analysis_nested_loops() {
+    let cases: &[(&str, &[&str])] = &[
+        ("nested_loop_fields", &["(*_1).0.0", "(*_1).0.1"]),
+        ("nested_loop_inner_rebind", &["(*_1).0", "(*_1).1"]),
+        ("nested_loop_outer_rebind", &["(*_1).0", "(*_1).1"]),
+        ("nested_loop_rotate", &["(*_1).0", "(*_1).1", "(*_2).0"]),
+        ("nested_loop_exits", &["(*_1).0", "(*_1).1", "(*_2).1"]),
+        ("nested_loop_call", &["(*_1).0.0"]),
+        ("nested_loop_vec", &["(*_1)[*][*].1"]),
+        ("nested_loop_local", &[]),
+    ];
+    for &(name, paths) in cases {
+        assert_write_paths(name, paths);
+        assert_no_write_gaps(name);
+    }
+    let element = &write_fixture_api("nested_loop_vec")["writes"][0];
+    assert_eq!(element["place"], "grid[*][*].y");
+    assert_eq!(element["fields"], serde_json::json!([1]));
+}
+
+#[test]
+fn write_analysis_paths_and_gaps() {
+    let apis = WRITE_REPORT["apis"].as_array().unwrap();
+    let api = write_fixture_api;
+    let check = assert_write_paths;
+    let gap = |name: &str, flag: &str| {
+        assert_eq!(api(name)["gaps"][flag], true, "{name}: {}", api(name));
+    };
+
+    assert!(
+        !apis
+            .iter()
+            .any(|a| a["api"].as_str().unwrap().ends_with("_dummy"))
+    );
+    for name in [
+        "owned",
+        "owned_vec",
+        "vec_borrow",
+        "get",
+        "returned_pair",
+        "raw",
+        "raw_method",
+        "atomic",
+        "lock",
+        "unknown_slot",
+    ] {
+        check(name, &[]);
+    }
+    check("wrapper", &["(*_1.0).0"]);
+    check("via_wrapper", &["(*_1).0.0"]);
+    check("parent", &["(*_1)", "(*_1).0"]);
+    check("last", &["(*_1).1"]);
+    check("double", &["(*_1)", "(*_2).0"]);
+    check("double_whole", &["(*(*_1))"]);
+    assert_eq!(api("double_whole")["writes"][0]["place"], "**p");
+    check("rebind", &["(*_1).0", "(*_2).0"]);
+    check("maybe_rebind", &["(*_1).0", "(*(*_1).0).0", "(*_2).0"]);
+    check("replace_wrapper", &["(*_1)", "(*_2.0).0"]);
+    check("variants", &["(*_1)<variant0>.0.0", "(*_1)<variant1>.0.0"]);
+    assert_eq!(api("variants")["writes"][0]["place"], "e<Left>.0.x");
+    for name in [
+        "branches",
+        "choose",
+        "looped",
+        "rec_a",
+        "rec_b",
+        "custom_index",
+    ] {
+        check(name, &["(*_1).0", "(*_1).1"]);
+    }
+    check("change_x", &["(*_1).0"]);
+    check("change_y", &["(*_1).1"]);
+    check("nested", &["(*_1).0.0"]);
+    check("projected_return", &["(*_1).1"]);
+    assert_eq!(api("get")["ret_refs"][0]["targets"][0], "(*_1).0");
+    assert_eq!(api("returned_pair")["ret_refs"][1]["slot"], "_0.1");
+    check("array_refs", &["(*_1)", "(*_2)"]);
+    check("replace_array", &["(*_1)", "(*_2).0", "(*_3).0"]);
+    check("replace_element", &["(*_1)[*]", "(*(*_1)[*]).0", "(*_2).0"]);
+    for name in ["array_slice", "slice", "subslice"] {
+        check(name, &["(*_1)[*].0"]);
+    }
+    check("slice_pattern", &["(*_1)[*].0", "(*_1)[*].1"]);
+    for name in ["vec_write", "vec_slice", "as_mut_slice"] {
+        check(name, &["(*_1).1[*].0"]);
+    }
+    check("vec_get", &["(*_1).1[*].1"]);
+    assert_eq!(api("vec_write")["writes"][0]["place"], "s.buf[*].x");
+    assert_eq!(
+        api("vec_write")["writes"][0]["fields"],
+        serde_json::json!([1, 0])
+    );
+    for name in [
+        "nested",
+        "maybe_rebind",
+        "rec_a",
+        "vec_get",
+        "vec_borrow",
+        "change_x",
+    ] {
+        assert_no_write_gaps(name);
+    }
+    for name in [
+        "after_redirect",
+        "restored",
+        "spin",
+        "cell",
+        "foreign",
+        "unknown_branch",
+        "known_unknown",
+        "diverging_instances",
+    ] {
+        check(name, &["(*_1).0"]);
+    }
+    gap("after_redirect", "cross_call_rebinding");
+    gap("after_redirect", "unresolved_ref");
+    gap("diverging_instances", "truncated");
+    gap("unknown_branch", "indirect_call");
+    gap("unknown_slot", "indirect_call");
+    gap("unknown_slot", "unresolved_ref");
+    gap("known_unknown", "indirect_call");
+    gap("cell", "interior_mutability");
+    gap("atomic", "interior_mutability");
+    gap("lock", "interior_mutability");
+    gap("foreign", "unknown_callee");
+    gap("raw", "raw_pointer");
+    gap("raw_method", "raw_pointer");
+}
+
+#[test]
+fn write_analysis_filter_and_text() {
+    let output = run_with_args(
+        "analyze/write",
+        &["analyze", "write", "--glob", "vec_write"],
+    );
+    assert_contain(&output, "Write Report:");
+    assert_contain(&output, "writes: s.buf[*].x  ((*_1).1[*].0)");
+    assert_not_contain(&output, "vec_get");
+}
+
+#[test]
+fn write_analysis_mono() {
+    let output = run_with_args(
+        "analyze/mono",
+        &["analyze", "write", "--mono", "--glob", "write_generic"],
+    );
+    assert_contain(&output, "write_generic::<u8>");
+    assert_contain(&output, "writes: *slot  ((*_1))");
+}

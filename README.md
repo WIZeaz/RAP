@@ -89,6 +89,7 @@ Commands:
   alias       alias analysis (meet-over-paths by default)
   adg         API dependency graphs
   callgraph   callgraph generation
+  write       field-sensitive writes through input references
   dataflow    dataflow graphs
   heapowner   analyze heap-owning types
   paths       path-sensitive CFG paths
@@ -101,6 +102,37 @@ Commands:
 Options:
   -h, --help  Print help
 ```
+
+#### `analyze write`
+
+Run from the crate you want to analyze.
+
+```sh
+cargo rapx analyze write
+cargo rapx analyze write --glob '*update*' --dump api_writes.json
+cargo rapx analyze write --mono
+```
+
+The report lists possible writes through input references, including references
+inside by-value arguments. It keeps whole-object writes and field writes separate.
+For example, assigning to `self.buf[i].x` produces `self.buf[*].x`. The index is
+abstracted while the field after it is retained. A borrow alone produces no write.
+
+`--mono` uses the instances selected by API dependency analysis. Each JSON entry
+in `apis` includes the API, instance, `writes`, returned reference origins
+(`ret_refs`) and boolean coverage flags (`gaps`). Each write records the full
+abstract MIR path, a readable place, the one-based argument number and the
+zero-based field indices. Check the full path when dereferences or variants matter.
+
+Unknown calls, raw pointer writes, standard library interior mutability and
+cross-function reference rebinding can leave gaps. The report preserves known
+writes. An empty write list does not establish purity.
+
+Within RAPx, reuse `analysis::write::WriteAnalysis::new(tcx)` and call
+`query_writes(def_id, generic_args)` on demand. Use `writes()` for full paths
+and `written_fields()` for deduplicated field chains. The initial limits are
+12 projections per path, 16 targets per reference and 32 levels of call
+discovery. Reaching a cutoff sets `gaps.truncated`.
 
 ### `check` command
 

@@ -99,6 +99,18 @@ pub enum AnalysisKind {
         )]
         dump: Option<PathBuf>,
     },
+    /// report field-sensitive writes through input references
+    Write {
+        /// Filter public APIs by glob.
+        #[arg(long)]
+        glob: Option<String>,
+        /// Analyze instances resolved by API dependency analysis.
+        #[arg(long)]
+        mono: bool,
+        /// Write JSON to PATH (default ./api_writes.json).
+        #[arg(long, num_args = 0..=1, default_missing_value = "./api_writes.json", value_name = "PATH")]
+        dump: Option<PathBuf>,
+    },
     /// generate dataflow graphs
     Dataflow {
         /// print debug information during dataflow analysis
