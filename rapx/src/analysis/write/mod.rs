@@ -3,8 +3,10 @@
 //! Reuse a [`WriteAnalysis`] across root queries. Pass the function's generic
 //! arguments to [`WriteAnalysis::query_writes`], or supply the caller's typing
 //! environment with [`WriteAnalysis::query_writes_in`] for a nested instance.
-//! [`WriteSummary::writes`] preserves dereferences, indices and variants.
-//! [`WriteSummary::written_fields`] projects these paths onto argument fields.
+//! [`WriteSummary::writes`] lists the roots of the may-write relation, including
+//! mutable pointees inferred from resolved functions without MIR. Query
+//! [`WriteSummary::may_write()`] for a specific path, including a descendant
+//! of a stored root. [`WriteSummary::written_fields`] projects just the roots.
 //! A partial summary still contains useful writes. An empty result does not
 //! rule out effects outside this analysis's scope.
 mod dataflow;

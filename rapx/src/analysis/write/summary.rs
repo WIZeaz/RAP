@@ -2,7 +2,7 @@ use crate::compat::FxHashMap;
 use serde::Serialize;
 use std::collections::BTreeSet;
 
-use super::{AccessPath, FieldPath};
+use super::{AccessPath, FieldPath, Projection};
 
 pub type PathSet = BTreeSet<AccessPath>;
 pub(super) type RefMap = FxHashMap<AccessPath, Targets>;
@@ -70,16 +70,35 @@ impl Targets {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WriteSummary {
-    pub(super) writes: PathSet,
+    /// Explicit roots from MIR stores, modeled calls and signatures without MIR.
+    /// Descendants are queried lazily via `may_write(path)`.
+    pub may_write: PathSet,
     /// The return slot (possibly a field of _0) maps to input pointees.
     pub ret_refs: FxHashMap<AccessPath, Targets>,
     pub gaps: WriteGaps,
 }
 
 impl WriteSummary {
-    /// Possible external writes, including writes on paths that never return.
+    /// Test a full path relative to the function's inputs. A store to an
+    /// aggregate covers its fields, variants and elements, but replacing a
+    /// reference does not write through it. Check only prefixes after the
+    /// last dereference, retaining explicit child writes in the stored set.
+    pub fn may_write(&self, path: &AccessPath) -> bool {
+        let mut prefix = path.clone();
+        loop {
+            if self.may_write.contains(&prefix) {
+                return true;
+            }
+            match prefix.projection.pop() {
+                Some(Projection::Deref) | None => return false,
+                _ => {}
+            }
+        }
+    }
+
+    /// Stored roots, including writes on paths that never return.
     pub fn writes(&self) -> impl Iterator<Item = &AccessPath> {
-        self.writes.iter()
+        self.may_write.iter()
     }
 
     /// Field chains only. An empty chain may also denote an indexed element.
@@ -89,5 +108,36 @@ impl WriteSummary {
 
     pub fn is_partial(&self) -> bool {
         self.gaps != WriteGaps::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Projection::*;
+    use rustc_abi::{FieldIdx, VariantIdx};
+    use rustc_middle::mir::Local;
+
+    #[test]
+    fn lazy_coverage_respects_projection_and_deref_boundaries() {
+        let x = Field(FieldIdx::ZERO);
+        let y = Field(FieldIdx::from_usize(1));
+        let variant = Downcast(VariantIdx::ZERO);
+        let path = |arg, p: &[Projection]| AccessPath {
+            local: Local::from_usize(arg),
+            projection: p.to_vec(),
+        };
+        let root = path(1, &[Deref, x]);
+        let mut summary = WriteSummary::default();
+        summary.may_write.insert(root.clone());
+        assert!(summary.may_write(&root));
+        assert!(summary.may_write(&path(1, &[Deref, x, IndexAny, variant, y])));
+        assert!(!summary.may_write(&path(1, &[Deref])));
+        assert!(!summary.may_write(&path(1, &[Deref, y])));
+        assert!(!summary.may_write(&path(2, &[Deref, x])));
+        assert!(!summary.may_write(&path(1, &[Deref, x, Deref, y])));
+        assert_eq!(summary.writes().count(), 1);
+        summary.may_write.insert(path(1, &[Deref, x, Deref]));
+        assert!(summary.may_write(&path(1, &[Deref, x, Deref, y])));
     }
 }

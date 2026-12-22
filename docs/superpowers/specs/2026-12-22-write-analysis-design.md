@@ -1,6 +1,6 @@
 # WriteAnalysis 首版设计
 
-2026-12-22 · `contract-fuzz` · 实现前设计
+2026-12-22 · `contract-fuzz`
 
 WriteAnalysis 在 Rust MIR 上计算一个函数实例可能通过输入引用写入的外部内存位置。它供 API 依赖分析和 Testgen 查询，独立于 `analysis/mutation`，不依赖其数据流、摘要或标准库模型。
 
@@ -9,10 +9,10 @@ WriteAnalysis 在 Rust MIR 上计算一个函数实例可能通过输入引用�
 | 已确定的选择 | 首版行为 |
 |---|---|
 | 可见性 | 只报告输入引用可达的外部写入，包括按值参数中携带的引用所指向的内存。排除局部对象、按值取得所有权的对象自身、全局变量及返回槽。 |
-| 写入粒度 | 父路径与子路径同时保留。分别写过所有子字段也不推导出整体写入。 |
+| 写入粒度 | 只存一份 `may_write` 集合。父路径按需覆盖子字段，显式的父写和子写同时保留。分别写过所有子字段也不推导出整体写入。 |
 | 内部可变性 | 暂不建模 `Cell`、`RefCell`、`UnsafeCell`、原子类型和锁等标准库内部可变性操作。 |
 | 引用重绑定 | 支持过程内重绑定。跨过程传递写集合和返回引用来源，不传递写入引用槽的新绑定。 |
-| 覆盖缺口 | 保留已发现的写和缺口原因。未知调用不凭 `&mut` 签名补写。 |
+| 覆盖缺口 | 已解析且无 MIR 的函数按签名近似可变引用可达的写入，同时标记缺口。间接调用或无法确定具体实现时仅标记缺口。 |
 | 查询粒度 | 按需查询函数实例，缓存键包含 `DefId` 和 `GenericArgsRef`。 |
 | 路径表示 | 摘要保留完整的抽象 `AccessPath`。按需导出多级字段链，所有下标统一为 `IndexAny`。 |
 
@@ -20,7 +20,7 @@ WriteAnalysis 在 Rust MIR 上计算一个函数实例可能通过输入引用�
 
 ## 模块与查询接口
 
-建议新增 `rapx/src/analysis/write/`。由 `mod.rs` 暴露查询，`path.rs` 负责路径与可见性，`dataflow.rs` 负责单函数前向分析，`summary.rs` 定义摘要和缺口，`query.rs` 管理实例、缓存和递归，`models.rs` 仅维护首版需要的容器操作。
+实现位于 `rapx/src/analysis/write/`。`mod.rs` 暴露查询，`path.rs` 负责路径与可见性，`dataflow.rs` 负责单函数前向分析，`summary.rs` 定义摘要和缺口，`query.rs` 管理实例、缓存和递归，`models.rs` 处理标准库模型和无 MIR 函数，`types.rs` 枚举引用槽与可变引用目标。
 
 以下类型展示接口约定。MIR `_0` 为返回槽，`_1` 为第一个参数。
 
@@ -37,11 +37,11 @@ enum Projection {
     IndexAny,
 }
 
-type PathSet = FxHashSet<AccessPath>;
+type PathSet = BTreeSet<AccessPath>;
 type QueryKey<'tcx> = (DefId, GenericArgsRef<'tcx>);
 
 struct WriteSummary {
-    writes: PathSet,
+    may_write: PathSet,
     ret_refs: FxHashMap<AccessPath, Targets>,
     gaps: WriteGaps,
 }
@@ -70,7 +70,8 @@ struct Targets {
 ```
 
 - `query_writes(def_id, generic_args)` 返回可复用的实例摘要。批量模式对所有目标 API 使用同一查询服务。
-- `writes()` 提供完整路径。调用点代入、重叠判断和整体替换判断均使用此视图。
+- `writes()` 和 JSON 的 `writes` 枚举集合中保存的完整路径。调用点代入使用此视图。
+- `may_write(&path)` 在查询时检查路径及其前缀。字段、枚举变体和 `IndexAny` 都沿用父路径的覆盖关系。遇到 `Deref` 停止向上查找，写入引用槽本身不会自动覆盖其指向的对象。例如仅存储 `s.pair` 就能匹配 `s.pair.x`，仅存储 `w.slot` 无法匹配 `(*w.slot).x`。
 - `written_fields()` 按需提取根参数和有序的 `FieldIdx` 链。此视图会丢掉解引用层级、下标及枚举变体。空字段链不能单独证明发生了整体替换。
 - `ret_refs` 用返回槽中存放引用的位置作键。例如直接返回引用使用 `_0`，返回 `Option<&mut T>` 时可以使用 `(_0 as Some).0`。值记录该引用指向的输入路径。
 - `gaps` 的各字段默认均为 `false`。发现缺口时将对应字段置为 `true`。分支汇合和跨过程传播共用 `WriteGaps::merge`，逐字段执行 `|=`，返回是否有字段发生变化。`is_partial()` 由这些标记推导。
@@ -119,9 +120,18 @@ struct Targets {
 1. 从调用前状态读取实参。将 callee 路径的形参根替换为实参 Place，逐段解析剩余投影。若实参为 `&mut s.inner`，callee 写 `(*_1).0`，则得到调用者的 `s.inner.0`。代入后重新检查外部可见性。
 2. 合并 callee 写入和缺口。返回引用目标只在正常返回边绑定到 destination。若 destination 自身位于外部内存，单独记录正常返回时对该位置的写入。
 3. 若 callee 可能覆盖调用者的引用槽，保留槽写入，标记跨过程重绑定缺口，并让受影响的绑定失效。首版不导出 `ref_updates`。不能用缺省映射恢复旧来源，也不能从实参顺序猜测新来源。
-4. 对无法解析的调用保留独立已知写，标记原因，未知的返回引用及可能受影响的引用槽进入未知状态。仅传入 `&mut` 不产生已知写。若另有分支提供已知来源，继续保留该候选。
+4. 对函数指针、无法解析的动态分发或调用图截断，保留独立已知写并标记原因。未知的返回引用及可能受影响的引用槽进入未知状态。此类调用不按实参补写。若另有分支提供已知来源，继续保留该候选。
 
 例如 `redirect(w, q)` 在内部执行 `w.slot = q`。调用者随后执行 `w.slot.y = 5` 时，首版能报告 `w.slot` 被写，并标记跨过程重绑定。它无法仅从槽写入推导出 `q.y`，也不能把后一次写归到旧的 `w.slot.y`。相同赋值直接写在调用者中时，过程内映射可以得到 `q.y`。
+
+### 无 MIR 的函数
+
+对已解析的函数实例优先应用显式标准库模型。其余普通函数按 `tcx.is_mir_available(def_id)` 判断，有 MIR 时继续分析函数体，包括第三方和标准库函数。无 MIR 时用实例化后的签名生成摘要，同时设置 `unknown_callee`。
+
+- 按值参数仅查找其内部携带的可变引用。每遇到一个 `&mut`，记录对应的解引用路径并继续寻找内部可变引用。共享引用终止遍历。裸指针仅标记缺口。
+- 普通子字段无需逐一保存。例如 `&mut Pair` 只记录 `*p`，`&mut &mut Pair` 同时记录 `*p` 和 `**p`，`&mut &Pair` 只记录 `*p`。
+- 调用点统一使用调用前的 RefMap 代入这些路径，再使可能被覆盖的引用槽失效。若先执行 `w.slot = q` 再将 `w: &mut Wrapper` 交给无 MIR 的函数，内部引用的目标会解析成 `*q`。
+- 缺口按位传播，调用者不会因为被调函数内部存在缺口，就再次对整个实参做近似。例如 `helper(s)` 内部只调用 `unknown(&mut s.x)` 时，上层调用仍只记录 `s.x`。
 
 ### 数组、切片与 Vec
 
@@ -143,7 +153,7 @@ struct Targets {
 | `if c { w.slot = q }` 后写 `w.slot.x` | 槽写、原目标的 `x`、`q.x` 均保留 |
 | `set(get(&mut s.inner))`，其中 `get` 返回 `x` 的引用 | 只写 `s.inner.x`，`get` 自身无写 |
 | 只借用 `&mut v[i]`，对照写 `v[i].x` | 前者无写，后者保留 `[*].x` |
-| 已知写后调用函数指针、FFI 或 `Cell::set` | 已知写保留，各自记录缺口 |
+| 已知写后调用函数指针、无 MIR 的 FFI 或 `Cell::set` | 已知写保留，各自记录缺口。仅对无 MIR 的 FFI 额外记录可变引用目标 |
 | 跨函数 `redirect` 后再次解引用 | 保留槽写和重绑定缺口，旧绑定失效 |
 | 泛型函数的两种具体实现分别写不同字段 | 两个实例的摘要互不污染 |
 | 相互递归的两个函数分别直接写不同字段 | 两个摘要均达到传递不动点，查询顺序不影响结果 |

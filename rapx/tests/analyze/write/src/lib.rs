@@ -295,6 +295,126 @@ pub unsafe fn foreign(p: &mut Pair) {
         ffi(&mut p.y);
     }
 }
+
+// These declarations have signatures but no MIR. The fixture is only checked.
+extern "Rust" {
+    fn opaque_pair(p: &mut Pair);
+    fn opaque_owned(w: Wrapper<'_>);
+    fn opaque_borrowed(w: &mut Wrapper<'_>);
+    fn opaque_shared(w: &Wrapper<'_>, p: &&mut Pair, v: Pair);
+    fn opaque_double(p: &mut &mut Pair, q: &mut &Pair);
+    fn opaque_elements(ps: &mut [&mut Pair]);
+    fn opaque_raw(p: *mut Pair);
+    fn opaque_chain(node: &mut Node<'_>);
+}
+
+pub fn missing_pair(s: &mut Outer) {
+    unsafe { opaque_pair(&mut s.pair) }
+}
+
+pub fn missing_element(s: &mut Outer, i: usize) {
+    unsafe { opaque_pair(&mut s.buf[i]) }
+}
+
+pub fn missing_owned(w: Wrapper<'_>) {
+    unsafe { opaque_owned(w) }
+}
+
+pub fn missing_borrowed(w: &mut Wrapper<'_>) {
+    unsafe { opaque_borrowed(w) }
+}
+
+pub fn missing_rebound<'a>(w: &mut Wrapper<'a>, q: &'a mut Pair) {
+    w.slot = q;
+    unsafe { opaque_borrowed(w) }
+}
+
+pub fn missing_branch<'a>(w: &mut Wrapper<'a>, q: &'a mut Pair, cond: bool) {
+    if cond {
+        w.slot = q;
+    }
+    unsafe { opaque_borrowed(w) }
+}
+
+pub fn missing_shared(w: &Wrapper<'_>, p: &&mut Pair, v: Pair) {
+    unsafe { opaque_shared(w, p, v) }
+}
+
+pub fn missing_double(p: &mut &mut Pair, q: &mut &Pair) {
+    unsafe { opaque_double(p, q) }
+}
+
+pub fn missing_elements(ps: &mut [&mut Pair]) {
+    unsafe { opaque_elements(ps) }
+}
+
+pub fn missing_raw(p: *mut Pair) {
+    unsafe { opaque_raw(p) }
+}
+
+pub struct Node<'a> {
+    pub next: Option<&'a mut Node<'a>>,
+}
+
+pub fn missing_recursive(node: &mut Node<'_>) {
+    unsafe { opaque_chain(node) }
+}
+
+pub fn missing_local(mut p: Pair) {
+    unsafe { opaque_pair(&mut p) }
+}
+
+pub fn missing_local_ref(q: &mut Pair) {
+    let mut w = Wrapper { slot: q, count: 0 };
+    unsafe { opaque_borrowed(&mut w) }
+}
+
+fn forward(w: &mut Wrapper<'_>) {
+    unsafe { ffi(&mut w.slot.x) }
+}
+
+pub fn missing_forward(w: &mut Wrapper<'_>) {
+    forward(w);
+    // A transitive gap in forward must not invalidate w.slot.
+    w.slot.y = 2;
+}
+
+pub fn external_update(p: &mut (i32, i32)) {
+    write_dep::update(p);
+}
+
+pub fn std_identity(s: &mut Pair) -> &mut i32 {
+    std::convert::identity(&mut s.x)
+}
+
+pub trait Dynamic {
+    fn update(&mut self, p: &mut Pair);
+}
+
+pub fn dynamic_call(d: &mut dyn Dynamic, p: &mut Pair) {
+    d.update(p);
+}
+
+pub trait Assoc {
+    type Value;
+}
+impl Assoc for &mut Pair {
+    type Value = Self;
+}
+pub struct Holder<T: Assoc> {
+    slot: T::Value,
+}
+extern "Rust" {
+    fn opaque_holder(h: Holder<&mut Pair>);
+}
+pub fn missing_associated(h: Holder<&mut Pair>) {
+    unsafe { opaque_holder(h) }
+}
+pub fn replace_associated<'a>(s: &mut Holder<&'a mut Pair>, v: Holder<&'a mut Pair>) {
+    *s = v;
+    s.slot.x = 1;
+}
+
 pub fn spin(p: &mut Pair) -> ! {
     p.x = 1;
     loop {

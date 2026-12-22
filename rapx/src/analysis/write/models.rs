@@ -1,28 +1,67 @@
-//! Leaf summaries for standard container views. Resolve the actual impl first:
-//! a user-defined IndexMut or DerefMut may have its own writes.
+//! Leaf summaries are relative to the callee's input slots. The caller binds
+//! all of them in the pre-call RefMap before invalidating any reference.
 use rustc_abi::FieldIdx;
-use rustc_hir::def_id::DefId;
+use rustc_hir::{def::DefKind, def_id::DefId};
 use rustc_middle::{
-    mir::{Local, Operand, Place, RETURN_PLACE},
-    ty::{self, Ty},
+    mir::{Local, RETURN_PLACE},
+    ty::{self, FnSig, Ty, TyCtxt, TypingEnv},
 };
 use rustc_span::sym;
 
-use super::{AccessPath, Projection, Targets, WriteSummary, types::Frame};
-use crate::compat::Spanned;
+use super::{AccessPath, Projection, QueryKey, Targets, WriteSummary, types::References};
+#[cfg(not(rapx_has_skip_norm_wip))]
+use crate::compat::SkipNormWip;
+use crate::helpers::mir_utils::is_std_crate_def_id;
 
-pub(super) fn standard_call<'tcx>(
-    frame: Frame<'tcx>,
-    id: DefId,
-    args: &[Spanned<Operand<'tcx>>],
-    dest: Place<'tcx>,
-) -> WriteSummary {
-    let tcx = frame.tcx;
+/// An explicit model takes precedence. For every other ordinary function,
+/// availability of MIR determines whether we need a signature approximation.
+pub(super) fn leaf<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    env: TypingEnv<'tcx>,
+    (id, args): QueryKey<'tcx>,
+) -> Option<WriteSummary> {
+    let has_mir = tcx.is_mir_available(id);
+    if !matches!(tcx.def_kind(id), DefKind::Fn | DefKind::AssocFn) {
+        return (!has_mir).then(unknown);
+    }
+    let std = is_std_crate_def_id(tcx, id);
+    let intrinsic = tcx.intrinsic(id).is_some();
+    if has_mir && !std && !intrinsic {
+        return None;
+    }
+
+    let sig = tcx.fn_sig(id);
+    let sig = tcx
+        .try_instantiate_and_normalize_erasing_regions(args, env, sig)
+        .unwrap_or_else(|_| sig.instantiate(tcx, args).skip_norm_wip())
+        .skip_binder();
+    if std && let Some(summary) = standard_call(tcx, id, sig) {
+        return Some(summary);
+    }
+    if !has_mir {
+        let mut summary = unknown();
+        for (i, &ty) in sig.inputs().iter().enumerate() {
+            for projection in References::MutableTargets.collect(tcx, env, ty, &mut summary.gaps) {
+                summary.may_write.insert(AccessPath {
+                    local: Local::from_usize(i + 1),
+                    projection,
+                });
+            }
+        }
+        return Some(summary);
+    }
+    // Intrinsic fallback bodies need not describe the operation performed.
+    if intrinsic {
+        let mut summary = unknown();
+        summary.gaps.raw_pointer = sig.inputs().iter().any(|ty| ty.is_raw_ptr());
+        return Some(summary);
+    }
+    None
+}
+
+fn standard_call<'tcx>(tcx: TyCtxt<'tcx>, id: DefId, sig: FnSig<'tcx>) -> Option<WriteSummary> {
     let mut summary = WriteSummary::default();
-    let arg_ty = |i: usize| {
-        args.get(i)
-            .map(|a| frame.ty(a.node.ty(&frame.body.local_decls, tcx)))
-    };
+    let arg_ty = |i: usize| sig.inputs().get(i).copied();
     let receiver = arg_ty(0).map(Ty::peel_refs);
     let name = tcx.item_name(id);
     let path = tcx.def_path_str(id);
@@ -47,7 +86,7 @@ pub(super) fn standard_call<'tcx>(
         || path.contains("::sync::nonpoison::")
     {
         summary.gaps.interior_mutability = true;
-        return summary;
+        return Some(summary);
     }
     let vec = receiver_item == Some(sym::Vec);
     let slice = matches!(
@@ -60,28 +99,24 @@ pub(super) fn standard_call<'tcx>(
         "index_mut" | "index" if vec || slice => integer,
         "as_mut_slice" | "as_slice" | "deref_mut" | "deref" if vec => false,
         "get_mut" | "get" | "first_mut" | "last_mut" if slice => {
-            let ty::Adt(adt, _) = frame.place_ty(dest).kind() else {
-                return unknown();
+            let ty::Adt(adt, _) = sig.output().kind() else {
+                return None;
             };
             let Some((variant, _)) = adt
                 .variants()
                 .iter_enumerated()
                 .find(|(_, v)| v.name == sym::Some)
             else {
-                return unknown();
+                return None;
             };
             ret.projection = vec![
                 Projection::Downcast(variant),
                 Projection::Field(FieldIdx::ZERO),
             ];
-            integer || args.len() == 1
+            integer || sig.inputs().len() == 1
         }
-        "len" | "is_empty" | "capacity" if vec || slice => return summary,
-        _ => {
-            let mut s = unknown();
-            s.gaps.raw_pointer = receiver.is_some_and(|t| t.is_raw_ptr());
-            return s;
-        }
+        "len" | "is_empty" | "capacity" if vec || slice => return Some(summary),
+        _ => return None,
     };
     let mut target = AccessPath::new(Local::from_usize(1));
     target.projection.push(Projection::Deref);
@@ -89,10 +124,10 @@ pub(super) fn standard_call<'tcx>(
         target.projection.push(Projection::IndexAny);
     }
     summary.ret_refs.insert(ret, Targets::one(target));
-    summary
+    Some(summary)
 }
 
-pub(super) fn unknown() -> WriteSummary {
+fn unknown() -> WriteSummary {
     let mut s = WriteSummary::default();
     s.gaps.unknown_callee = true;
     s

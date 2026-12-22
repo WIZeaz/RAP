@@ -2630,6 +2630,81 @@ fn write_analysis_nested_loops() {
 }
 
 #[test]
+fn write_analysis_missing_mir() {
+    let cases: &[(&str, &[&str])] = &[
+        ("foreign", &["(*_1).0", "(*_1).1"]),
+        ("missing_pair", &["(*_1).0"]),
+        ("missing_element", &["(*_1).1[*]"]),
+        ("missing_owned", &["(*_1.0)"]),
+        ("missing_borrowed", &["(*_1)", "(*(*_1).0)"]),
+        ("missing_rebound", &["(*_1)", "(*_1).0", "(*_2)"]),
+        (
+            "missing_branch",
+            &["(*_1)", "(*_1).0", "(*(*_1).0)", "(*_2)"],
+        ),
+        ("missing_shared", &[]),
+        ("missing_double", &["(*_1)", "(*(*_1))", "(*_2)"]),
+        ("missing_elements", &["(*_1)", "(*(*_1)[*])"]),
+        ("missing_raw", &[]),
+        ("missing_local", &[]),
+        ("missing_local_ref", &["(*_1)"]),
+        ("missing_forward", &["(*(*_1).0).0", "(*(*_1).0).1"]),
+        ("missing_associated", &["(*_1.0)"]),
+    ];
+    for &(name, paths) in cases {
+        assert_write_paths(name, paths);
+        let api = write_fixture_api(name);
+        assert_eq!(api["gaps"]["unknown_callee"], true, "{api}");
+        assert_eq!(api["gaps"]["unresolved_ref"], false, "{api}");
+    }
+    assert_eq!(
+        write_fixture_api("missing_raw")["gaps"]["raw_pointer"],
+        true
+    );
+    assert_eq!(
+        write_fixture_api("missing_forward")["gaps"]["cross_call_rebinding"],
+        false
+    );
+    let recursive = write_fixture_api("missing_recursive");
+    assert_eq!(recursive["gaps"]["truncated"], true);
+    assert_eq!(recursive["writes"][0]["path"], "(*_1)");
+    assert!(recursive["writes"].as_array().unwrap().len() > 1);
+    assert_write_paths("dynamic_call", &[]);
+    assert_eq!(
+        write_fixture_api("dynamic_call")["gaps"]["unknown_callee"],
+        true
+    );
+    assert_write_paths("replace_associated", &["(*_1)", "(*_2.0).0"]);
+    assert_no_write_gaps("replace_associated");
+    assert_write_paths("std_identity", &[]);
+    assert_no_write_gaps("std_identity");
+    assert_eq!(
+        write_fixture_api("std_identity")["ret_refs"][0]["targets"][0],
+        "(*_1).0"
+    );
+}
+
+#[test]
+fn write_analysis_external_mir_availability() {
+    let run = |flags| {
+        run_with_env(
+            "analyze/write",
+            &["analyze", "write", "--glob", "external_update"],
+            &[("CARGO_ENCODED_RUSTFLAGS", flags)],
+        )
+    };
+    let opaque = run("-Zalways-encode-mir=no");
+    assert_contain(&opaque, "writes: *p  ((*_1))");
+    assert_not_contain(&opaque, "writes: p.1");
+    assert_contain(&opaque, "partial: unknown_callee");
+
+    let visible = run("-Zalways-encode-mir=yes");
+    assert_contain(&visible, "writes: p.1  ((*_1).1)");
+    assert_not_contain(&visible, "writes: *p");
+    assert_not_contain(&visible, "partial:");
+}
+
+#[test]
 fn write_analysis_paths_and_gaps() {
     let apis = WRITE_REPORT["apis"].as_array().unwrap();
     let api = write_fixture_api;
@@ -2716,7 +2791,6 @@ fn write_analysis_paths_and_gaps() {
         "restored",
         "spin",
         "cell",
-        "foreign",
         "unknown_branch",
         "known_unknown",
         "diverging_instances",
@@ -2733,7 +2807,6 @@ fn write_analysis_paths_and_gaps() {
     gap("cell", "interior_mutability");
     gap("atomic", "interior_mutability");
     gap("lock", "interior_mutability");
-    gap("foreign", "unknown_callee");
     gap("raw", "raw_pointer");
     gap("raw_method", "raw_pointer");
 }

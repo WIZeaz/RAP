@@ -6,7 +6,7 @@ use rustc_middle::{
         self, AggregateKind, BasicBlock, Body, CallReturnPlaces, Location, Operand, Place,
         PlaceElem, RETURN_PLACE, Rvalue, Statement, StatementKind, Terminator, TerminatorKind,
     },
-    ty::{self, Ty},
+    ty::Ty,
 };
 use rustc_mir_dataflow::{Analysis, Forward, JoinSemiLattice, fmt::DebugWithContext};
 use std::rc::Rc;
@@ -16,11 +16,13 @@ use super::{
     Projection::{self, *},
     Targets, WriteGaps, WriteSummary,
     summary::{PathSet, RefMap},
-    types::{Frame, slots},
+    types::{Frame, References},
 };
 use crate::compat::{FxHashMap, Spanned};
 
-type Calls = FxHashMap<BasicBlock, Rc<WriteSummary>>;
+// A resolved instance without MIR still has a signature summary. Only
+// unresolved calls and discovery cutoffs lack a summary altogether.
+type Calls = FxHashMap<BasicBlock, Result<Rc<WriteSummary>, WriteGaps>>;
 // Relative paths to reference slots in a value, paired with their pointees.
 type Bindings = FxHashMap<Vec<Projection>, Targets>;
 
@@ -29,7 +31,7 @@ struct Domain {
     reachable: bool,
     args: usize,
     refs: RefMap,
-    writes: PathSet,
+    may_write: PathSet,
     gaps: WriteGaps,
     // Prepared from pre-call bindings. Consumed on the success edge only;
     // this scratch value is never joined into a successor's entry state.
@@ -74,7 +76,7 @@ impl Domain {
         if dst.unknown || dst.known.is_empty() {
             self.gaps.unresolved_ref = true;
         }
-        self.writes
+        self.may_write
             .extend(dst.known.iter().filter(|p| p.external(self.args)).cloned());
     }
 
@@ -112,15 +114,15 @@ impl JoinSemiLattice for Domain {
         if !self.reachable {
             self.reachable = true;
             self.refs.clone_from(&other.refs);
-            self.writes.clone_from(&other.writes);
+            self.may_write.clone_from(&other.may_write);
             self.gaps = other.gaps;
             return true;
         }
         let before = self.gaps;
         self.gaps.merge(other.gaps);
-        let n = self.writes.len();
-        self.writes.extend(other.writes.iter().cloned());
-        let mut changed = n != self.writes.len();
+        let n = self.may_write.len();
+        self.may_write.extend(other.may_write.iter().cloned());
+        let mut changed = n != self.may_write.len();
         // A key absent on either side may still denote the entry referent.
         for (key, v) in &mut self.refs {
             let rhs = other.read(key);
@@ -165,7 +167,7 @@ impl<'tcx> Flow<'_, 'tcx> {
 
     fn copy_refs(&self, s: &mut Domain, src: Place<'tcx>) -> Bindings {
         let mut out = Bindings::default();
-        for slot in slots(self.f.tcx, self.f.place_ty(src), &mut s.gaps) {
+        for slot in self.f.slots(self.f.place_ty(src), &mut s.gaps) {
             let mut tail = slot.clone();
             tail.push(Deref);
             out.insert(slot, self.place(s, src, &tail));
@@ -192,7 +194,7 @@ impl<'tcx> Flow<'_, 'tcx> {
             }
             Rvalue::Aggregate(kind, ops) => {
                 // Also clear slots of inactive variants on a whole-value store.
-                for slot in slots(self.f.tcx, ty, &mut s.gaps) {
+                for slot in self.f.slots(ty, &mut s.gaps) {
                     values.insert(slot, Targets::default());
                 }
                 for (i, op) in ops.iter().enumerate() {
@@ -215,7 +217,7 @@ impl<'tcx> Flow<'_, 'tcx> {
                 }
             }
             _ => {
-                for slot in slots(self.f.tcx, ty, &mut s.gaps) {
+                for slot in self.f.slots(ty, &mut s.gaps) {
                     values.insert(slot, Targets::unknown());
                 }
             }
@@ -243,7 +245,7 @@ impl<'tcx> Flow<'_, 'tcx> {
             s.gaps.unresolved_ref = true;
             return;
         };
-        for mut suffix in slots(self.f.tcx, ty, &mut s.gaps) {
+        for mut suffix in self.f.slots(ty, &mut s.gaps) {
             suffix.push(Deref);
             if let Some(key) = dst.append(&suffix, &mut s.gaps) {
                 s.refs.insert(key, Targets::unknown());
@@ -256,9 +258,42 @@ impl<'tcx> Flow<'_, 'tcx> {
         &self,
         s: &mut Domain,
         args: &[Spanned<Operand<'tcx>>],
-        callee: &WriteSummary,
+        call: Result<&WriteSummary, WriteGaps>,
         destination: Place<'tcx>,
     ) {
+        let callee = match call {
+            Ok(summary) => summary,
+            Err(gaps) => {
+                s.gaps.merge(gaps);
+                // Only an unresolved site invalidates all exposed slots. A
+                // forwarded gap in a resolved summary cannot widen its writes.
+                let mut exposed = PathSet::new();
+                for arg in args {
+                    if let Some(p) = arg.node.place() {
+                        let ty = self.f.place_ty(p);
+                        for suffix in References::MutableTargets.collect(
+                            self.f.tcx,
+                            self.f.env,
+                            ty,
+                            &mut s.gaps,
+                        ) {
+                            exposed.extend(self.place(s, p, &suffix).known);
+                        }
+                    }
+                }
+                for dst in exposed {
+                    self.invalidate(s, &dst, false);
+                }
+                let slots = self.f.slots(self.f.place_ty(destination), &mut s.gaps);
+                s.pending = Some(
+                    slots
+                        .into_iter()
+                        .map(|slot| (slot, Targets::unknown()))
+                        .collect(),
+                );
+                return;
+            }
+        };
         s.gaps.merge(callee.gaps);
         let mut writes = PathSet::new();
         for w in callee.writes() {
@@ -267,7 +302,7 @@ impl<'tcx> Flow<'_, 'tcx> {
             writes.extend(actual.known);
         }
         let mut ret = Bindings::default();
-        for slot in slots(self.f.tcx, self.f.place_ty(destination), &mut s.gaps) {
+        for slot in self.f.slots(self.f.place_ty(destination), &mut s.gaps) {
             let key = AccessPath {
                 local: RETURN_PLACE,
                 projection: slot.clone(),
@@ -285,28 +320,8 @@ impl<'tcx> Flow<'_, 'tcx> {
             ret.insert(slot, targets);
         }
         s.pending = Some(ret);
-        let mut exposed = PathSet::new();
-        if callee.gaps.unknown_callee || callee.gaps.indirect_call || callee.gaps.truncated {
-            for arg in args {
-                if let Some(p) = arg.node.place() {
-                    for (slot, targets) in self.copy_refs(s, p) {
-                        let Some(mut path) = AccessPath::from_place(p, &mut s.gaps) else {
-                            continue;
-                        };
-                        path.projection.extend(slot);
-                        if matches!(self.f.path_ty(&path).map(|t| t.kind()), Some(ty::Ref(_, _, m)) if m.is_mut())
-                        {
-                            exposed.extend(targets.known);
-                        }
-                    }
-                }
-            }
-        }
         for dst in writes {
             self.invalidate(s, &dst, true);
-        }
-        for dst in exposed {
-            self.invalidate(s, &dst, false);
         }
     }
 }
@@ -359,7 +374,8 @@ impl<'tcx> Analysis<'tcx> for Flow<'_, 'tcx> {
             TerminatorKind::Call {
                 args, destination, ..
             } => {
-                self.call(s, args, &self.calls[&loc.block], *destination);
+                let call = self.calls[&loc.block].as_deref().map_err(|&gaps| gaps);
+                self.call(s, args, call, *destination);
             }
             TerminatorKind::Drop { place, .. }
                 if self.f.place_ty(*place).needs_drop(self.f.tcx, self.f.env) =>
@@ -395,7 +411,7 @@ pub(super) fn run<'tcx>(f: Frame<'tcx>, calls: &Calls) -> WriteSummary {
     for (bb, block) in mir::traversal::reverse_postorder(f.body) {
         cursor.seek_to_block_end(bb);
         let s = cursor.get();
-        out.writes.extend(s.writes.iter().cloned());
+        out.may_write.extend(s.may_write.iter().cloned());
         out.gaps.merge(s.gaps);
         if !matches!(block.terminator().kind, TerminatorKind::Return) {
             continue;

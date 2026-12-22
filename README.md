@@ -124,13 +124,21 @@ in `apis` includes the API, instance, `writes`, returned reference origins
 abstract MIR path, a readable place, the one-based argument number and the
 zero-based field indices. Check the full path when dereferences or variants matter.
 
-Unknown calls, raw pointer writes, standard library interior mutability and
-cross-function reference rebinding can leave gaps. The report preserves known
-writes. An empty write list does not establish purity.
+Explicit library models take priority. For other resolved functions, RAPx
+analyzes available MIR, including dependency and standard library bodies.
+When MIR is unavailable, RAPx records the targets reachable through mutable
+references in the signature and sets `gaps.unknown_callee`. This includes
+references inside by-value arguments. Shared borrows stop the traversal.
+Unresolved indirect calls, raw pointers, interior mutability and cross-function
+reference rebinding can still leave gaps. An empty list does not establish purity.
 
 Within RAPx, reuse `analysis::write::WriteAnalysis::new(tcx)` and call
-`query_writes(def_id, generic_args)` on demand. Use `writes()` for full paths
-and `written_fields()` for deduplicated field chains. The initial limits are
+`query_writes(def_id, generic_args)` on demand. Use `summary.may_write(&path)`
+to test a specific input path. A write to `s.pair` covers `s.pair.x` and
+`s.pair.y` lazily. Coverage stops at each dereference, so assigning a
+reference slot alone does not write through it. The JSON `writes` array and
+`summary.writes()` list the stored roots. `written_fields()` projects those
+roots onto deduplicated field chains. The initial limits are
 12 projections per path, 16 targets per reference and 32 levels of call
 discovery. Reaching a cutoff sets `gaps.truncated`.
 

@@ -7,11 +7,8 @@ use rustc_middle::{
 };
 use std::{collections::VecDeque, rc::Rc};
 
-use super::{WriteSummary, dataflow, models, types::Frame};
-use crate::{
-    compat::{FxHashMap, FxHashSet},
-    helpers::mir_utils::is_std_crate_def_id,
-};
+use super::{WriteGaps, WriteSummary, dataflow, models, types::Frame};
+use crate::compat::{FxHashMap, FxHashSet};
 
 pub type QueryKey<'tcx> = (DefId, GenericArgsRef<'tcx>);
 type Cache<'tcx> = FxHashMap<QueryKey<'tcx>, Rc<WriteSummary>>;
@@ -23,11 +20,6 @@ const MAX_ROUNDS: usize = 64;
 pub struct WriteAnalysis<'tcx> {
     tcx: TyCtxt<'tcx>,
     cache: FxHashMap<TypingEnv<'tcx>, Cache<'tcx>>,
-}
-
-enum Callee<'tcx> {
-    Instance(QueryKey<'tcx>),
-    Leaf(Rc<WriteSummary>),
 }
 
 impl<'tcx> WriteAnalysis<'tcx> {
@@ -55,8 +47,12 @@ impl<'tcx> WriteAnalysis<'tcx> {
         if let Some(hit) = cache.get(&root) {
             return hit.clone();
         }
-        if !tcx.is_mir_available(id) || tcx.intrinsic(id).is_some() {
-            return Rc::new(models::unknown());
+        if let Some(leaf) = models::leaf(tcx, env, root) {
+            let summary = Rc::new(leaf);
+            if !summary.gaps.truncated {
+                cache.insert(root, summary.clone());
+            }
+            return summary;
         }
 
         let mut graph = DiGraph::<_, ()>::new();
@@ -64,6 +60,7 @@ impl<'tcx> WriteAnalysis<'tcx> {
         let mut nodes = FxHashMap::from_iter([(root, start)]);
         let mut work = VecDeque::from([(start, 0)]);
         let mut calls = FxHashMap::default();
+        let mut results = Cache::default();
         let frame = |(id, args)| Frame {
             tcx,
             body: tcx.optimized_mir(id),
@@ -75,25 +72,23 @@ impl<'tcx> WriteAnalysis<'tcx> {
             let mut sites = FxHashMap::default();
             for (bb, block) in traversal::reverse_postorder(f.body) {
                 let term = &block.terminator().kind;
-                let TerminatorKind::Call {
-                    func,
-                    args,
-                    destination,
-                    ..
-                } = term
-                else {
+                let TerminatorKind::Call { func, .. } = term else {
                     continue;
                 };
-                let mut callee = resolve(f, func, args, *destination);
-                if let Callee::Instance(key) = callee
+                let mut callee = resolve(f, func);
+                if let Ok(key) = callee
                     && !cache.contains_key(&key)
+                    && !results.contains_key(&key)
                 {
                     if let Some(&target) = nodes.get(&key) {
                         graph.add_edge(node, target, ());
+                    } else if let Some(leaf) = models::leaf(tcx, env, key) {
+                        results.insert(key, Rc::new(leaf));
                     } else if depth >= MAX_DEPTH {
-                        let mut s = WriteSummary::default();
-                        s.gaps.truncated = true;
-                        callee = Callee::Leaf(Rc::new(s));
+                        callee = Err(WriteGaps {
+                            truncated: true,
+                            ..Default::default()
+                        });
                     } else {
                         let target = graph.add_node(key);
                         nodes.insert(key, target);
@@ -108,7 +103,6 @@ impl<'tcx> WriteAnalysis<'tcx> {
 
         // Tarjan yields callees before callers. In-progress summaries are local
         // to this query, so another root cannot see a recursive placeholder.
-        let mut results = Cache::default();
         for component in tarjan_scc(&graph) {
             let members: FxHashSet<_> = component.iter().copied().collect();
             let mut budget = MAX_ROUNDS * members.len();
@@ -130,16 +124,10 @@ impl<'tcx> WriteAnalysis<'tcx> {
                 let key = graph[n];
                 let sites: FxHashMap<BasicBlock, _> = calls[&n]
                     .iter()
-                    .map(|(&bb, callee)| {
-                        (
-                            bb,
-                            match callee {
-                                Callee::Instance(k) => {
-                                    results.get(k).unwrap_or_else(|| &cache[k]).clone()
-                                }
-                                Callee::Leaf(s) => s.clone(),
-                            },
-                        )
+                    .map(|(&bb, &callee)| {
+                        let summary =
+                            callee.map(|k| results.get(&k).unwrap_or_else(|| &cache[&k]).clone());
+                        (bb, summary)
                     })
                     .collect();
                 let next = dataflow::run(frame(key), &sites);
@@ -161,20 +149,20 @@ impl<'tcx> WriteAnalysis<'tcx> {
     }
 }
 
-fn resolve<'tcx>(
-    f: Frame<'tcx>,
-    func: &Operand<'tcx>,
-    args: &[crate::compat::Spanned<Operand<'tcx>>],
-    dest: rustc_middle::mir::Place<'tcx>,
-) -> Callee<'tcx> {
+fn resolve<'tcx>(f: Frame<'tcx>, func: &Operand<'tcx>) -> Result<QueryKey<'tcx>, WriteGaps> {
     let tcx = f.tcx;
+    let unresolved = Err(WriteGaps {
+        unknown_callee: true,
+        ..Default::default()
+    });
     let Some(ty) = f.try_ty(func.ty(&f.body.local_decls, tcx)) else {
-        return Callee::Leaf(Rc::new(models::unknown()));
+        return unresolved;
     };
     let ty::FnDef(id, substs) = ty.kind() else {
-        let mut s = WriteSummary::default();
-        s.gaps.indirect_call = true;
-        return Callee::Leaf(Rc::new(s));
+        return Err(WriteGaps {
+            indirect_call: true,
+            ..Default::default()
+        });
     };
     #[cfg(rapx_ge_99)]
     let substs = substs.skip_binder();
@@ -186,16 +174,10 @@ fn resolve<'tcx>(
                 def: InstanceKind::Item(did),
                 args,
             })) => (did, args),
-            _ => return Callee::Leaf(Rc::new(models::unknown())),
+            _ => return unresolved,
         }
     } else {
         (*id, substs)
     };
-    if is_std_crate_def_id(tcx, id) {
-        Callee::Leaf(Rc::new(models::standard_call(f, id, args, dest)))
-    } else if tcx.is_mir_available(id) && tcx.intrinsic(id).is_none() {
-        Callee::Instance((id, tcx.erase_and_anonymize_regions(substs)))
-    } else {
-        Callee::Leaf(Rc::new(models::unknown()))
-    }
+    Ok((id, tcx.erase_and_anonymize_regions(substs)))
 }
