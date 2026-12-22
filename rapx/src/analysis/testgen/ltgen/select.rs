@@ -1,11 +1,10 @@
 use crate::analysis::api_dependency::DepNode;
 use crate::analysis::api_dependency::graph::{TransformKind, TyWrapper};
-use crate::analysis::testgen::context::{ApiCall, DUMMY_INPUT_VAR, Var};
+use crate::analysis::testgen::context::{DUMMY_INPUT_VAR, Var};
 use crate::analysis::testgen::context_builder::{ContextBuilder, VarState, is_ty_moved_on_call};
-use crate::analysis::testgen::contract_score::{
-    ContractArg, calc_contract_score, contract_match_count,
-};
+use crate::analysis::testgen::contract_score::{self, ContractArg, calc_contract_score};
 use crate::analysis::testgen::ltgen::{LtGen, Strategy};
+use crate::analysis::testgen::mri::{ApiKey, MriSet};
 use crate::analysis::testgen::utils;
 use itertools::Itertools;
 use petgraph::graph::NodeIndex;
@@ -15,7 +14,7 @@ use rand::{self, Rng};
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::{self, Ty, TyCtxt};
 use rustc_type_ir::TypeVisitable;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CallAction<'tcx> {
@@ -65,12 +64,12 @@ impl<'tcx> CallAction<'tcx> {
 }
 
 /// A candidate call together with the two scores the selector needs:
-/// `weight` for the fallback weighted sampling, `delta_c` for the priority
-/// queue (uncovered contract mutation-use relations it would trigger).
+/// `weight` for the fallback weighted sampling, `delta_mri` for the priority
+/// queue (new MRIs it would cover).
 struct ScoredAction<'tcx> {
     action: CallAction<'tcx>,
     weight: f32,
-    delta_c: usize,
+    delta_mri: usize,
 }
 
 fn dedup_preserving_order<T: PartialEq>(items: Vec<T>) -> Vec<T> {
@@ -99,18 +98,8 @@ fn sample_accepted_provider<T, R: Rng>(
     None
 }
 
-fn count_uncovered_contract_relations<T>(
-    relations: impl IntoIterator<Item = (T, bool)>,
-    mut is_covered: impl FnMut(&T) -> bool,
-) -> usize {
-    relations
-        .into_iter()
-        .filter(|(relation, with_contract)| *with_contract && !is_covered(relation))
-        .count()
-}
-
-fn sample_new_coverage_action<R: Rng>(delta_c: &[usize], rng: &mut R) -> Option<usize> {
-    let queue = delta_c
+fn sample_new_coverage_action<R: Rng>(delta_mri: &[usize], rng: &mut R) -> Option<usize> {
+    let queue = delta_mri
         .iter()
         .enumerate()
         .filter_map(|(idx, &delta)| (delta > 0).then_some(idx))
@@ -118,7 +107,7 @@ fn sample_new_coverage_action<R: Rng>(delta_c: &[usize], rng: &mut R) -> Option<
     if queue.is_empty() {
         return None;
     }
-    let weights = queue.iter().map(|&idx| delta_c[idx]).collect_vec();
+    let weights = queue.iter().map(|&idx| delta_mri[idx]).collect_vec();
     let dist = WeightedIndex::new(weights).unwrap();
     Some(queue[rng.sample(dist)])
 }
@@ -163,7 +152,7 @@ fn is_static_str<'tcx>(ty: Ty<'tcx>) -> bool {
 }
 
 impl<'tcx, 'a, R: Rng> LtGen<'tcx, 'a, R> {
-    fn borrow_from(&self, var: Var, builder: &ContextBuilder<'tcx, 'a>) -> (Vec<Var>, Vec<Var>) {
+    fn borrow_from(&self, var: Var, builder: &ContextBuilder<'tcx, '_>) -> (Vec<Var>, Vec<Var>) {
         let src_rid = builder.rid_of(var);
         let mut mut_borrowed = Vec::new();
         let mut borrowed = Vec::new();
@@ -182,7 +171,7 @@ impl<'tcx, 'a, R: Rng> LtGen<'tcx, 'a, R> {
         &self,
         list_of_providers: &[Vec<Provider>],
         is_ty_move: &[bool],
-        builder: &ContextBuilder<'tcx, 'a>,
+        builder: &ContextBuilder<'tcx, '_>,
     ) -> Option<Vec<Provider>> {
         let mut moved_vars = Vec::with_capacity(16);
         let mut mut_borrowed_vars = Vec::with_capacity(16);
@@ -350,7 +339,7 @@ impl<'tcx, 'a, R: Rng> LtGen<'tcx, 'a, R> {
         node: DepNode<'tcx>,
         fn_did: DefId,
         generic_args: ty::GenericArgsRef<'tcx>,
-        builder: &ContextBuilder<'tcx, 'a>,
+        builder: &ContextBuilder<'tcx, '_>,
     ) -> Vec<CallAction<'tcx>> {
         let tcx = self.tcx;
         let num_samples = self.config.num_samples;
@@ -388,120 +377,67 @@ impl<'tcx, 'a, R: Rng> LtGen<'tcx, 'a, R> {
         dedup_preserving_order(res)
     }
 
-    /// search all possible next actions, and calculate their weights.
-    ///
-    /// # Weight Algorithm
-    /// `global_penalty = 1 / (1 + total_reach_of(api))`;
-    /// `arg_score = 1 + sum(steps(args))`;
-    /// `contract_multiplier = 1 + log2(1 + matched_depends)`;
-    ///
-    /// `weight = global_penalty * arg_score * contract_multiplier`
-    ///
-    /// With the standard strategy, the multiplier is forced to 1 (match
-    /// counts are still computed and logged).
-    fn scored_candidates(&self, builder: &ContextBuilder<'tcx, 'a>) -> Vec<ScoredAction<'tcx>> {
-        let mut candidates = Vec::new();
+    pub(super) fn get_mris(
+        &self,
+        builder: &ContextBuilder<'tcx, '_>,
+        action: &CallAction<'tcx>,
+    ) -> MriSet<'tcx> {
+        let contracts = self
+            .contract_query
+            .query_contracts(action.fn_did, action.generic_args);
+        let args = action
+            .providers
+            .iter()
+            .map(|provider| ContractArg {
+                var: provider.var,
+                pending_borrows: provider
+                    .transforms
+                    .iter()
+                    .filter(|transform| matches!(transform, TransformKind::Ref(_)))
+                    .count(),
+            })
+            .collect_vec();
+        let callee = ApiKey::new(self.tcx, action.fn_did, action.generic_args);
+        contract_score::get_mris(builder, callee, &args, contracts.contracts())
+    }
 
+    /// Contract selection uses the same MRI set for priority and fallback.
+    /// Standard keeps the LifeSonar base weight and uniform uses weight 1.
+    fn scored_candidates(&self, builder: &ContextBuilder<'tcx, '_>) -> Vec<ScoredAction<'tcx>> {
+        let mut candidates = Vec::new();
         for idx in 0..self.api_graph.num_api() {
             let node = self.api_graph.api_node_at(idx);
-
-            if let DepNode::Api(fn_did, generic_args) = node {
-                // we currently skip the API with the complex static constraint
-
-                let num_of_reach = self.global.num_reach(node);
-                let global_penalty = 1.0 / (1.0 + num_of_reach as f32);
-                let current_actions =
-                    self.sample_k_eligable_actions(node, fn_did, &generic_args, &builder);
-                let contracts = self.contract_query.query_contracts(fn_did, &generic_args);
-
-                let current_actions = current_actions
-                    .into_iter()
-                    .map(|action| {
-                    let delta_c = if matches!(self.config.strategy, Strategy::Contract) {
-                        // Pending Ref transforms point back to these same use roots.
-                        let call = ApiCall {
-                            fn_did: action.fn_did,
-                            generic_args: action.generic_args,
-                            args: action
-                                .providers
-                                .iter()
-                                .map(|provider| provider.var)
-                                .collect(),
-                        };
-                        let relations = builder.mutation_use_relations(&call, &contracts);
-                        count_uncovered_contract_relations(
-                            relations
-                                .into_iter()
-                                .map(|relation| (relation, relation.with_contract)),
-                            |relation| self.global.is_mutation_use_with_contract_covered(relation),
-                        )
-                    } else {
-                        0
-                    };
-                    let weight = if matches!(self.config.strategy, Strategy::Uniform) {
-                        1.0
-                    } else {
-                        // calculate score for each action
-                        // The arg_score is initialized to 1.0, and then we add the steps for each provider.
-                        let arg_score = action.providers.iter().fold(1.0, |acc, provider| {
-                            acc + builder.step_of(provider.var) as f32
-                        });
-
-                        // FIXME: depth_of sometimes return LARGE_ENOUGH
-                        // let _api_score = self
-                        //     .depth_of(action.node)
-                        //     .expect(&format!("visit unexpected node: {:?}", action.node))
-                        //     as f32;
-
-                        let contract_matches = if matches!(self.config.strategy, Strategy::Contract) {
-                            let contract_args = action
-                                .providers
-                                .iter()
-                                .map(|provider| ContractArg {
-                                    var: provider.var,
-                                    pending_borrows: provider
-                                        .transforms
-                                        .iter()
-                                        .filter(|transform| matches!(transform, TransformKind::Ref(_)))
-                                        .count(),
-                                })
-                                .collect_vec();
-                            contract_match_count(builder, &contracts, &contract_args)
-                        } else {
-                            0
-                        };
-
-                        let contract_score = calc_contract_score(contract_matches);
-                        let weight = (global_penalty * arg_score * contract_score).clamp(0.0, 1000.0);
-
-                        rap_trace!(
-                            "weight of {} = {:.2} = {:.2}(global_penalty) * {:.2}(arg_score) * {:.2}(contract_score)",
-                            action.pretty_str(self.tcx),
-                            weight,
-                            global_penalty,
-                            arg_score,
-                            contract_score,
-                        );
-
-                        weight
-                    };
-
-                    rap_trace!(
-                        "{}: {}: delta_C={}",
-                        self.tcx.def_path_str_with_args(fn_did, generic_args),
-                        action.pretty_str(self.tcx),
-                        delta_c
-                    );
-
-                    ScoredAction {
-                        action,
-                        weight,
-                        delta_c,
-                    }
-                })
-                .collect_vec();
-
-                candidates.extend(current_actions);
+            let DepNode::Api(fn_did, generic_args) = node else {
+                continue;
+            };
+            let global_penalty = 1.0 / (1.0 + self.global.num_reach(node) as f32);
+            for action in self.sample_k_eligable_actions(node, fn_did, generic_args, builder) {
+                let (delta_mri, mri_count) = if matches!(self.config.strategy, Strategy::Contract) {
+                    let mris = self.get_mris(builder, &action);
+                    (self.global.delta_mri(&mris), mris.len())
+                } else {
+                    (0, 0)
+                };
+                let weight = if matches!(self.config.strategy, Strategy::Uniform) {
+                    1.0
+                } else {
+                    let arg_score = action.providers.iter().fold(1.0, |acc, provider| {
+                        acc + builder.step_of(provider.var) as f32
+                    });
+                    (global_penalty * arg_score * calc_contract_score(mri_count)).clamp(0.0, 1000.0)
+                };
+                rap_trace!(
+                    "{}: mris={}, delta_mri={}, weight={:.2}",
+                    action.pretty_str(self.tcx),
+                    mri_count,
+                    delta_mri,
+                    weight
+                );
+                candidates.push(ScoredAction {
+                    action,
+                    weight,
+                    delta_mri,
+                });
             }
         }
         candidates
@@ -509,7 +445,7 @@ impl<'tcx, 'a, R: Rng> LtGen<'tcx, 'a, R> {
 
     pub fn next_call_action(
         &mut self,
-        builder: &mut ContextBuilder<'tcx, 'a>,
+        builder: &mut ContextBuilder<'tcx, '_>,
     ) -> Option<CallAction<'tcx>> {
         rap_debug!(
             "live vars: {}",
@@ -537,16 +473,16 @@ impl<'tcx, 'a, R: Rng> LtGen<'tcx, 'a, R> {
             return None;
         }
 
-        let delta_cs = candidates
+        let deltas = candidates
             .iter()
-            .map(|candidate| candidate.delta_c)
+            .map(|candidate| candidate.delta_mri)
             .collect_vec();
-        if let Some(idx) = sample_new_coverage_action(&delta_cs, &mut *self.rng.borrow_mut()) {
+        if let Some(idx) = sample_new_coverage_action(&deltas, &mut *self.rng.borrow_mut()) {
             let candidate = &candidates[idx];
             rap_debug!(
-                "[priority] select API call: {}, delta_C={}",
+                "[priority] select API call: {}, delta_mri={}",
                 candidate.action.pretty_str(self.tcx),
-                candidate.delta_c
+                candidate.delta_mri
             );
             self.global.num_hit_q += 1;
             return Some(candidate.action.clone());
@@ -605,8 +541,7 @@ impl<'tcx, 'a, R: Rng> LtGen<'tcx, 'a, R> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Provider, count_uncovered_contract_relations, dedup_preserving_order,
-        sample_accepted_provider, sample_new_coverage_action,
+        Provider, dedup_preserving_order, sample_accepted_provider, sample_new_coverage_action,
     };
     use crate::analysis::api_dependency::graph::TransformKind;
     use crate::analysis::testgen::context::Var;
@@ -651,15 +586,22 @@ mod tests {
     }
 
     #[test]
-    fn delta_c_ignores_covered_and_non_contract_relations() {
-        let relations = [(1, true), (2, true), (3, false), (4, true)];
-        let covered = |relation: &i32| *relation == 1;
+    fn priority_sampling_is_proportional_to_new_coverage() {
+        use rand::{SeedableRng, rngs::StdRng};
 
-        assert_eq!(count_uncovered_contract_relations(relations, covered), 2);
+        let mut rng = StdRng::seed_from_u64(42);
+        let mut hits = [0; 3];
+        for _ in 0..10_000 {
+            let index = sample_new_coverage_action(&[1, 0, 3], &mut rng).unwrap();
+            hits[index] += 1;
+        }
+
+        assert_eq!(hits[1], 0);
+        assert!((7_300..=7_700).contains(&hits[2]), "hits: {hits:?}");
     }
 
     #[test]
-    fn q_only_samples_actions_with_new_contract_coverage() {
+    fn q_only_samples_actions_with_new_mri_coverage() {
         let rng = &mut rand::rng();
 
         assert_eq!(sample_new_coverage_action(&[0, 2, 0], rng), Some(1));

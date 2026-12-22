@@ -15,33 +15,40 @@ use std::collections::HashMap;
 
 use anyhow::{Context as _, Result, bail};
 use itertools::Itertools;
-use rustc_hir::def_id::DefId;
+use rustc_hir::{def::DefKind, def_id::DefId};
 use rustc_middle::ty::{GenericArgs, TyCtxt, TyKind};
 
 use crate::analysis::alias::FnAliasMap;
 use crate::analysis::api_contracts::query::ContractQuery;
-use crate::analysis::mutation::query::MutationQuery;
 use crate::analysis::testgen::context::{ApiCall, DUMMY_INPUT_VAR, StmtKind, Var};
 use crate::analysis::testgen::context_builder::ContextBuilder;
-use crate::analysis::testgen::contract_score::{
-    ContractArg, calc_contract_score, contract_match_count,
-};
+use crate::analysis::testgen::contract_score::{ContractArg, calc_contract_score, get_mris};
+use crate::analysis::testgen::mri::{ApiKey, MriSet};
 use crate::analysis::testgen::utils;
+use crate::analysis::write::WriteAnalysis;
 
 pub fn run(tcx: TyCtxt<'_>, script: &str) -> Result<()> {
     let alias_map = FnAliasMap::default();
     // Queries memoize on first use; script mode stays fully lazy.
     let contract_query = ContractQuery::new(tcx);
-    let mutation_query = MutationQuery::new(tcx);
-    let mut builder = ContextBuilder::new(tcx, &alias_map, &mutation_query);
+    let mut write_analysis = WriteAnalysis::new(tcx);
+    let mut builder = ContextBuilder::new(tcx, &alias_map, &mut write_analysis);
     let mut bindings: HashMap<String, Var> = HashMap::new();
+    let mut covered = MriSet::default();
 
     for entry in script.split(';') {
         let entry = entry.trim();
         if entry.is_empty() {
             continue;
         }
-        exec_entry(tcx, &mut builder, &contract_query, &mut bindings, entry)?;
+        exec_entry(
+            tcx,
+            &mut builder,
+            &contract_query,
+            &mut bindings,
+            &mut covered,
+            entry,
+        )?;
     }
 
     builder.dump_mutation_info();
@@ -58,6 +65,7 @@ fn exec_entry<'tcx>(
     builder: &mut ContextBuilder<'tcx, '_>,
     contract_query: &ContractQuery<'tcx>,
     bindings: &mut HashMap<String, Var>,
+    covered: &mut MriSet<'tcx>,
     entry: &str,
 ) -> Result<()> {
     let (binding, call_text) = match entry.split_once('=') {
@@ -81,13 +89,11 @@ fn exec_entry<'tcx>(
     let generic_args = GenericArgs::identity_for_item(tcx, fn_did);
     let fn_sig = utils::fn_sig_with_generic_args(fn_did, generic_args, tcx);
 
-    let mut args = Vec::new();
     let mut contract_args = Vec::new();
     if !args_text.trim().is_empty() {
         for (idx, arg_text) in args_text.split(',').enumerate() {
             let arg_text = arg_text.trim();
             if arg_text == "_" {
-                args.push(DUMMY_INPUT_VAR);
                 contract_args.push(ContractArg {
                     var: DUMMY_INPUT_VAR,
                     pending_borrows: 0,
@@ -97,46 +103,58 @@ fn exec_entry<'tcx>(
             let var = *bindings
                 .get(arg_text)
                 .with_context(|| format!("unbound variable `{arg_text}`"))?;
-            let (arg, pending_borrows) = match fn_sig.inputs()[idx].kind() {
-                TyKind::Ref(_, _, mutability) => (builder.borrow_var(var, *mutability), 1),
-                _ => (var, 0),
-            };
-            args.push(arg);
             contract_args.push(ContractArg {
                 var,
-                pending_borrows,
+                pending_borrows: usize::from(fn_sig.inputs()[idx].is_ref()),
             });
         }
     }
 
     let contracts = contract_query.query_contracts(fn_did, generic_args);
-    let matches = contract_match_count(builder, &contracts, &contract_args);
+    let mris = get_mris(
+        builder,
+        ApiKey::new(tcx, fn_did, generic_args),
+        &contract_args,
+        contracts.contracts(),
+    );
+    let matches = mris.len();
     let multiplier = calc_contract_score(matches);
     rap_info!("[contract-score] {entry}: matches={matches}, multiplier={multiplier:.6}");
+    let delta = mris.difference(covered).count();
+    for mri in &mris {
+        let i = &mri.interaction;
+        let pairs = i
+            .relation
+            .iter()
+            .map(|p| format!("{}->{}", p.i, p.j))
+            .join(",");
+        rap_info!(
+            "[mri] {entry}: {} [{pairs}] {:?}",
+            tcx.def_path_str(i.f.def_id),
+            mri.contract
+        );
+    }
+    covered.extend(mris);
+    rap_info!(
+        "[mri-coverage] {entry}: count={matches}, delta={delta}, covered={}",
+        covered.len()
+    );
 
+    let args = contract_args
+        .iter()
+        .enumerate()
+        .map(|(idx, arg)| match fn_sig.inputs()[idx].kind() {
+            TyKind::Ref(_, _, mutability) if !arg.var.is_dummy() => {
+                builder.borrow_var(arg.var, *mutability)
+            }
+            _ => arg.var,
+        })
+        .collect();
     let call = ApiCall {
         fn_did,
         generic_args,
         args,
     };
-    let uses = builder.mutation_use_relations(&call, &contracts);
-    let uses = if uses.is_empty() {
-        "none".to_owned()
-    } else {
-        uses.iter()
-            .map(|rel| {
-                format!(
-                    "{}@{}->{}{}",
-                    tcx.def_path_str(rel.f),
-                    rel.i,
-                    rel.j,
-                    if rel.with_contract { " (contract)" } else { "" }
-                )
-            })
-            .join(", ")
-    };
-    rap_info!("[mutation-use] {entry}: {uses}");
-
     let ret_var = builder.add_call_stmt(call);
     if let Some(name) = binding {
         bindings.insert(name, ret_var);
@@ -148,6 +166,9 @@ fn exec_entry<'tcx>(
 fn find_fn(tcx: TyCtxt<'_>, name: &str) -> Result<DefId> {
     let mut matches = tcx.mir_keys(()).iter().filter_map(|local_def_id| {
         let def_id = local_def_id.to_def_id();
+        if !matches!(tcx.def_kind(def_id), DefKind::Fn | DefKind::AssocFn) {
+            return None;
+        }
         (tcx.item_name(def_id).as_str() == name).then_some(def_id)
     });
     let Some(def_id) = matches.next() else {

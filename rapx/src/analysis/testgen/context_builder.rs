@@ -1,4 +1,5 @@
 mod build_stmt;
+mod interaction;
 mod lifetime;
 mod mutation;
 mod pattern;
@@ -6,14 +7,15 @@ mod safety;
 mod var_state;
 
 use crate::analysis::alias::FnAliasMap;
-use crate::analysis::mutation::query::MutationQuery;
 use crate::analysis::testgen::context::{Context, DUMMY_UNIT_VAR, ExploitKind, Var};
 use crate::analysis::testgen::context_builder::lifetime::RegionNode;
 use crate::analysis::testgen::utils;
+use crate::analysis::write::WriteAnalysis;
 use lifetime::visit_ty_region_with;
 use lifetime::{RegionGraph, Rid};
 use log::debug;
-pub use mutation::{MutSource, MutationInfo, MutationUseRelation};
+pub(crate) use mutation::MutSource;
+use mutation::MutationInfo;
 use pattern::PatternProvider;
 use rustc_hir::def_id::DefId;
 use rustc_infer::infer::{InferCtxt, TyCtxtInferExt};
@@ -61,8 +63,10 @@ pub struct ContextBuilder<'tcx, 'a> {
     region_graph: RegionGraph,
     pat_provider: PatternProvider<'tcx>,
     alias_map: &'a FnAliasMap,
-    mutation_query: &'a MutationQuery<'tcx>,
-    mutation: HashMap<Var, MutationInfo<'tcx>>,
+    write_analysis: &'a mut WriteAnalysis<'tcx>,
+    mutation: HashMap<Var, MutationInfo>,
+    // Definition-time edges survive moves and subsequent reborrows.
+    borrow_parent: HashMap<Var, Var>,
     explicit_dropped_cnt: usize,
     lack_of_alias: Vec<DefId>,
 }
@@ -71,7 +75,7 @@ impl<'tcx, 'a> ContextBuilder<'tcx, 'a> {
     pub fn new(
         tcx: TyCtxt<'tcx>,
         alias_map: &'a FnAliasMap,
-        mutation_query: &'a MutationQuery<'tcx>,
+        write_analysis: &'a mut WriteAnalysis<'tcx>,
     ) -> Self {
         Self {
             tcx,
@@ -82,8 +86,9 @@ impl<'tcx, 'a> ContextBuilder<'tcx, 'a> {
             var_steps: HashMap::new(),
             pat_provider: PatternProvider::new(tcx),
             alias_map,
-            mutation_query,
+            write_analysis,
             mutation: HashMap::new(),
+            borrow_parent: HashMap::new(),
             explicit_dropped_cnt: 0,
             lack_of_alias: Vec::new(),
         }

@@ -5,6 +5,7 @@ use crate::analysis::testgen::context::{
 use crate::analysis::testgen::context::{Stmt, Var};
 use crate::analysis::testgen::context_builder::var_state::VarState;
 use crate::analysis::testgen::context_builder::{ContextBuilder, is_ty_moved_on_call};
+use crate::analysis::testgen::mri::CallId;
 use crate::analysis::testgen::utils;
 use itertools::Itertools;
 #[cfg(not(rapx_ge_100))]
@@ -31,7 +32,14 @@ impl<'tcx, 'a> ContextBuilder<'tcx, 'a> {
                 StmtKind::Tuple(vars) | StmtKind::Array(vars) | StmtKind::SpecialCall(_, vars) => {
                     vars.iter().fold(0, |acc, &var| acc + self.step_of(var))
                 }
-                StmtKind::Ref(var, _) | StmtKind::AsRef(var) | StmtKind::AsMut(var) => {
+                StmtKind::Ref(var, _) => {
+                    self.borrow_parent.insert(place, *var);
+                    self.step_of(*var)
+                }
+                StmtKind::AsRef(var) | StmtKind::AsMut(var) => {
+                    // The generated view replaces a reference without adding a deref layer.
+                    let parent = self.borrow_parent.get(var).copied().unwrap_or(*var);
+                    self.borrow_parent.insert(place, parent);
                     self.step_of(*var)
                 }
                 StmtKind::Call(api_call) => {
@@ -323,8 +331,9 @@ impl<'tcx, 'a> ContextBuilder<'tcx, 'a> {
             });
 
         // maintain context
+        let call_id = CallId(self.cx.num_stmt());
         self.add_stmt(stmt);
-        let mutations = self.record_call_mutation(&call, var);
+        let mutations = self.record_call_mutation(call_id, &call, var);
         let comment = self.fmt_mutation_records(&mutations);
         self.add_comment_stmt(comment);
         var

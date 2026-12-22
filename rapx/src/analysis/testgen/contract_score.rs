@@ -1,83 +1,91 @@
-use rustc_abi::FieldIdx;
-
+//! Enumerate API interactions, then match each one against the callee's contracts.
 use super::context::Var;
-use super::context_builder::ContextBuilder;
-use crate::analysis::api_contracts::contract::ApiContracts;
+use super::context_builder::{ContextBuilder, MutSource};
+use super::mri::{ApiInteraction, ApiKey, CallId, Mri, MriSet};
+use crate::analysis::api_contracts::contract::Contract;
+use rustc_hash::FxHashMap;
+use rustc_middle::mir::Place;
+use std::cell::LazyCell;
 
 pub(crate) struct ContractArg {
     pub var: Var,
     pub pending_borrows: usize,
 }
 
-pub(crate) fn paths_overlap(depends: &[FieldIdx], mutated: &[FieldIdx]) -> bool {
-    depends.starts_with(mutated) || mutated.starts_with(depends)
+pub(crate) fn calc_contract_score(mri_count: usize) -> f32 {
+    1.0 + mri_count as f32
 }
 
-pub(crate) fn calc_contract_score(match_count: usize) -> f32 {
-    // 1.0 + (1.0 + match_count as f32).log2()
-    1.0 + match_count as f32
-}
-
-pub(crate) fn contract_match_count<'tcx, 'a>(
-    builder: &ContextBuilder<'tcx, 'a>,
-    contracts: &ApiContracts<'tcx>,
+pub(crate) fn get_mris<'a, 'tcx: 'a>(
+    builder: &ContextBuilder<'tcx, '_>,
+    callee: ApiKey<'tcx>,
     args: &[ContractArg],
-) -> usize {
-    contracts
-        .input_places()
-        .filter(|place| {
-            let Some(arg) = args.get(place.local.as_usize() - 1) else {
-                return false;
-            };
-            if arg.var.is_dummy() {
-                return false;
-            }
+    contracts: impl IntoIterator<Item = &'a Contract<'tcx>>,
+) -> MriSet<'tcx> {
+    // Compute dependencies only after the first interaction, once per candidate.
+    let dependencies = LazyCell::new(|| {
+        contracts
+            .into_iter()
+            .map(|c| (c, c.params().collect::<Vec<_>>()))
+            .collect::<Vec<_>>()
+    });
+    let mut sources_by_place = FxHashMap::default();
+    let mut is_modified_by = |place: Place<'tcx>, source: MutSource| {
+        let sources = sources_by_place.entry(place).or_insert_with(|| {
+            // A matching relation pair guarantees a real argument at this position.
+            let arg = &args[place.local.as_usize() - 1];
             builder
                 .resolve_mutation_target(arg.var, &place.projection[..], arg.pending_borrows)
-                .is_some_and(|(target, path)| {
-                    builder
-                        .mutation_of(target)
-                        .is_some_and(|mutation| mutation.overlaps(&path))
+                .map(|(target, path)| builder.effective_sources(target, &path))
+                .unwrap_or_default()
+        });
+        sources.contains(&source)
+    };
+
+    let mut mris = MriSet::default();
+    for (call_id, interaction) in builder.interactions(callee, args) {
+        mris.extend(interaction.get_mris(call_id, &dependencies, &mut is_modified_by));
+    }
+    mris
+}
+
+impl<'tcx> ApiInteraction<'tcx> {
+    /// Check the particular occurrence f_k before deduplicating by (I, c).
+    fn get_mris(
+        &self,
+        call_id: CallId,
+        dependencies: &[(&Contract<'tcx>, Vec<Place<'tcx>>)],
+        mut is_modified_by: impl FnMut(Place<'tcx>, MutSource) -> bool,
+    ) -> impl Iterator<Item = Mri<'tcx>> {
+        dependencies
+            .iter()
+            .filter_map(move |&(contract, ref places)| {
+                let affected = self.relation.iter().any(|pair| {
+                    let source = MutSource {
+                        call_id,
+                        param: pair.i,
+                    };
+                    places.iter().any(|&place| {
+                        place.local.as_usize() == pair.j && is_modified_by(place, source)
+                    })
+                });
+                affected.then(|| Mri {
+                    interaction: self.clone(),
+                    contract: contract.clone(),
                 })
-        })
-        .count()
+            })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn path(indices: &[usize]) -> Vec<FieldIdx> {
-        indices.iter().copied().map(FieldIdx::from_usize).collect()
-    }
-
     #[test]
-    fn whole_and_field_paths_overlap() {
-        assert!(paths_overlap(&path(&[]), &path(&[0])));
-        assert!(paths_overlap(&path(&[0]), &path(&[])));
-    }
-
-    #[test]
-    fn ancestor_and_descendant_paths_overlap() {
-        assert!(paths_overlap(&path(&[0]), &path(&[0, 1])));
-        assert!(paths_overlap(&path(&[0, 1]), &path(&[0])));
-    }
-
-    #[test]
-    fn sibling_paths_do_not_overlap() {
-        assert!(!paths_overlap(&path(&[0]), &path(&[1])));
-    }
-
-    #[test]
-    fn contract_weight_multiplier_is_logarithmic() {
+    fn mri_multiplier_keeps_base_for_zero_and_grows_linearly() {
         assert_eq!(calc_contract_score(0), 1.0);
         assert_eq!(calc_contract_score(1), 2.0);
-        assert!((calc_contract_score(2) - 2.584_962_4).abs() < 1e-6);
-
-        let first_increment = calc_contract_score(1) - calc_contract_score(0);
-        let second_increment = calc_contract_score(2) - calc_contract_score(1);
-        let third_increment = calc_contract_score(3) - calc_contract_score(2);
-        assert!(second_increment < first_increment);
-        assert!(third_increment < second_increment);
+        assert_eq!(calc_contract_score(2), 3.0);
+        assert_eq!(calc_contract_score(3), 4.0);
     }
 }

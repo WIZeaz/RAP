@@ -14,7 +14,7 @@ use rustc_middle::mir::{
 };
 use rustc_middle::ty::{Ty, TyCtxt};
 
-use super::expr::{Expr, Op, canonical_depend, projections_supported};
+use super::expr::{Expr, Op, projections_supported};
 use crate::verify::contract::types::{
     ContractExpr, ContractOrigin, ContractPlace, ContractProjection, PlaceBase, Property,
     PropertyArg, PropertyKind, RelOp,
@@ -161,6 +161,13 @@ pub(crate) enum Contract<'tcx> {
 }
 
 impl<'tcx> Contract<'tcx> {
+    /// 契约依赖的输入位置，保留字段投影，不包含返回槽。
+    pub(crate) fn params(&self) -> impl Iterator<Item = Place<'tcx>> {
+        kind_dependencies(self)
+            .into_iter()
+            .filter(|place| place.local != Local::ZERO)
+    }
+
     // Flattened candidates cannot yet express guards, hazards or state/lifetime
     // effects. Type-only conditions also need a separate publication policy.
     fn is_candidate(&self) -> bool {
@@ -546,15 +553,8 @@ impl<'tcx> ApiContracts<'tcx> {
         self.flags.recursion = true;
     }
 
-    /// 返回槽可以出现在契约中，但不是 testgen 的可控输入。
-    pub(crate) fn input_places(&self) -> impl Iterator<Item = Place<'tcx>> + '_ {
-        canonical_depend(
-            self.contracts
-                .keys()
-                .flat_map(kind_dependencies)
-                .filter(|p| p.local != Local::ZERO),
-        )
-        .into_iter()
+    pub(crate) fn contracts(&self) -> impl Iterator<Item = &Contract<'tcx>> {
+        self.contracts.keys()
     }
 }
 
@@ -1079,7 +1079,7 @@ mod tests {
         let empty = ApiContracts::default();
         assert!(empty.is_empty());
         assert_eq!(empty.flags(), Incompleteness::default());
-        assert_eq!(empty.input_places().count(), 0);
+        assert_eq!(empty.contracts().count(), 0);
 
         let flags = Incompleteness {
             indirect_call: true,
@@ -1095,7 +1095,7 @@ mod tests {
                 ..flags
             }
         );
-        assert_eq!(only_flags.input_places().count(), 0);
+        assert_eq!(only_flags.contracts().count(), 0);
     }
 
     #[test]
@@ -1155,7 +1155,7 @@ mod tests {
         let result = ApiContracts::new(0, leaves, Default::default());
         assert_eq!(result.iter().count(), 3);
         assert_eq!(result.flags(), Incompleteness::default());
-        assert_eq!(result.input_places().count(), 0);
+        assert!(result.contracts().all(|c| c.params().next().is_none()));
     }
 
     fn check_input_places<'tcx>(tcx: TyCtxt<'tcx>, template: &Evidence) {
@@ -1190,7 +1190,7 @@ mod tests {
         let result = ApiContracts::new(1, inputs, Default::default());
         assert_eq!(result.iter().count(), 2);
         assert!(result.flags().partial_contract && result.flags().unresolved_local);
-        let places: Vec<_> = result.input_places().collect();
+        let places: FxHashSet<_> = result.contracts().flat_map(Contract::params).collect();
         assert_eq!(places.len(), 2);
         assert!(places.contains(&a) && places.contains(&b));
     }

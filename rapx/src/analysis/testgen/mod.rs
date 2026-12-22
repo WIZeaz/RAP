@@ -4,6 +4,7 @@ mod contract_score;
 mod driver;
 mod generator;
 mod ltgen;
+mod mri;
 mod script;
 mod syn;
 mod utils;

@@ -1,10 +1,11 @@
 use crate::analysis::alias::{self, AliasAnalysis, FnAliasMap};
+use crate::analysis::testgen::context_builder::ContextBuilder;
 use crate::analysis::testgen::ltgen::{LtGenBuilder, Strategy};
 use crate::analysis::testgen::syn::impls::FuzzDriverSynImpl;
 use crate::analysis::testgen::syn::input::RandomGen;
 use crate::analysis::testgen::syn::project::{CargoProjectBuilder, PocProject, RsProjectOption};
 use crate::analysis::testgen::syn::{SynOption, Synthesizer};
-use crate::analysis::{Analysis, api_dependency};
+use crate::analysis::{Analysis, api_dependency, write::WriteAnalysis};
 use crate::helpers::path::get_path_resolver;
 use anyhow::Result;
 use rustc_hir::def_id::{DefId, LOCAL_CRATE};
@@ -80,10 +81,10 @@ struct Stats {
     num_covered: usize,
     num_hit_q: usize,
     num_miss_q: usize,
-    num_mutation_use: usize,
-    num_mutation_use_with_contract: usize,
-    num_total_mutation_use: usize,
-    num_total_mutation_use_with_contract: usize,
+    /// Distinct (monomorphized API, contract) and (interaction, contract)
+    /// pairs across programs that passed cargo check.
+    num_covered_contracts: usize,
+    num_covered_mris: usize,
     elapsed_secs: usize,
 }
 
@@ -248,22 +249,15 @@ pub fn driver_main(tcx: TyCtxt<'_>) -> Result<()> {
 
     dump_alias_map(&alias_map, alias_file, tcx)?;
 
-    // Queries memoize per (DefId, GenericArgsRef) on first use, so generation
-    // queries them lazily; no pre-warming pass is needed.
+    // Keep both demand-driven analysis caches across generated programs.
     let contract_query = crate::analysis::api_contracts::query::ContractQuery::new(tcx);
-    let mutation_query = crate::analysis::mutation::query::MutationQuery::new(tcx);
+    let mut write_analysis = WriteAnalysis::new(tcx);
 
-    let mut ltgen = LtGenBuilder::new(
-        tcx,
-        &alias_map,
-        &mutation_query,
-        &contract_query,
-        api_dep_graph,
-    )
-    .max_complexity(config.max_complexity)
-    .max_iteration(config.max_iteration)
-    .strategy(config.strategy)
-    .build();
+    let mut ltgen = LtGenBuilder::new(tcx, &contract_query, api_dep_graph)
+        .max_complexity(config.max_complexity)
+        .max_iteration(config.max_iteration)
+        .strategy(config.strategy)
+        .build();
 
     ltgen.log_depth_map();
 
@@ -291,23 +285,16 @@ pub fn driver_main(tcx: TyCtxt<'_>) -> Result<()> {
 
     while config.max_run == 0 || run_count < config.max_run {
         // 1. generate context
-        let cx = ltgen.generate();
+        let mut cx = ContextBuilder::new(tcx, &alias_map, &mut write_analysis);
+        let coverage = ltgen.generate(&mut cx);
 
-        // Dump generation stats immediately: the synth/evaluate steps below
-        // are fallible and slow, but these numbers are already final.
+        // Save generation progress while the new program awaits compilation.
         global_stats.num_total = ltgen.state().num_total_api();
         global_stats.num_estimated = ltgen.state().num_estimate_covered_api();
         global_stats.num_covered = ltgen.state().num_global_covered_api();
         global_stats.num_hit_q = ltgen.state().num_hit_q();
         global_stats.num_miss_q = ltgen.state().num_miss_q();
-        global_stats.num_mutation_use = ltgen.state().num_mutation_use();
-        global_stats.num_mutation_use_with_contract =
-            ltgen.state().num_mutation_use_with_contract();
-        global_stats.num_total_mutation_use = ltgen.state().num_total_mutation_use();
-        global_stats.num_total_mutation_use_with_contract =
-            ltgen.state().num_total_mutation_use_with_contract();
         global_stats.elapsed_secs = start.elapsed().as_secs() as usize;
-        rap_info!("current stats: {:?}", global_stats);
         dump_stats(&global_stats, &stats_path)?;
 
         // 2. synthesize Rust program
@@ -344,7 +331,9 @@ pub fn driver_main(tcx: TyCtxt<'_>) -> Result<()> {
         writeln!(&mut report_file, "{}", delimeter)?;
 
         // 4. exec `cargo check` and `cargo miri run` to evaluate the generated program
-        match check_and_evaluate(&project, &mut report_file, &config) {
+        match check_and_evaluate(&project, &mut report_file, &config, || {
+            ltgen.record_compiled(coverage);
+        }) {
             Ok(eval_result) => {
                 *global_stats.results.entry(eval_result).or_default() += 1;
                 if let EvalResult::UbDetected = eval_result {
@@ -370,7 +359,10 @@ pub fn driver_main(tcx: TyCtxt<'_>) -> Result<()> {
         writeln!(&mut report_file, "{}", delimeter)?;
 
         run_count += 1;
+        global_stats.num_covered_contracts = ltgen.state().num_covered_contracts();
+        global_stats.num_covered_mris = ltgen.state().num_covered_mris();
         global_stats.elapsed_secs = start.elapsed().as_secs() as usize;
+        rap_info!("current stats: {:?}", global_stats);
         dump_stats(&global_stats, &stats_path)?;
         write_stats_csv_row(&mut csv, run_count, &global_stats)?;
         csv.flush()?;
@@ -394,7 +386,7 @@ pub fn driver_main(tcx: TyCtxt<'_>) -> Result<()> {
     Ok(())
 }
 
-const STATS_CSV_HEADER: [&str; 19] = [
+const STATS_CSV_HEADER: [&str; 17] = [
     "run",
     "num_api",
     "num_generic_api",
@@ -404,10 +396,8 @@ const STATS_CSV_HEADER: [&str; 19] = [
     "num_covered",
     "num_hit_q",
     "num_miss_q",
-    "num_mutation_use",
-    "num_mutation_use_with_contract",
-    "num_total_mutation_use",
-    "num_total_mutation_use_with_contract",
+    "num_covered_contracts",
+    "num_covered_mris",
     "success",
     "ub_detected",
     "timeout",
@@ -432,10 +422,8 @@ fn write_stats_csv_row(
         stats.num_covered.to_string(),
         stats.num_hit_q.to_string(),
         stats.num_miss_q.to_string(),
-        stats.num_mutation_use.to_string(),
-        stats.num_mutation_use_with_contract.to_string(),
-        stats.num_total_mutation_use.to_string(),
-        stats.num_total_mutation_use_with_contract.to_string(),
+        stats.num_covered_contracts.to_string(),
+        stats.num_covered_mris.to_string(),
         count(EvalResult::Success).to_string(),
         count(EvalResult::UbDetected).to_string(),
         count(EvalResult::Timeout).to_string(),
@@ -477,15 +465,24 @@ mod tests {
         write_stats_csv_row(&mut csv, 1, &stats).unwrap();
         stats.num_hit_q = 2;
         stats.num_miss_q = 3;
+        stats.num_covered_contracts = 4;
+        stats.num_covered_mris = 5;
         stats.results.insert(EvalResult::Success, 1);
         write_stats_csv_row(&mut csv, 2, &stats).unwrap();
 
-        let csv = String::from_utf8(csv.into_inner().unwrap()).unwrap();
-        let mut lines = csv.lines();
-        assert_eq!(lines.next().unwrap().split(',').count(), 19);
-        assert_eq!(lines.next(), Some("1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0"));
-        assert_eq!(lines.next(), Some("2,0,0,0,0,0,0,2,3,0,0,0,0,1,0,0,0,0,0"));
-        assert_eq!(lines.next(), None);
+        let data = csv.into_inner().unwrap();
+        let mut reader = csv::Reader::from_reader(data.as_slice());
+        let rows: Vec<HashMap<String, usize>> = reader.deserialize().map(Result::unwrap).collect();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["run"], 1);
+        assert_eq!(rows[0]["num_covered_contracts"], 0);
+        assert_eq!(rows[0]["num_covered_mris"], 0);
+        assert_eq!(rows[1]["run"], 2);
+        assert_eq!(rows[1]["num_hit_q"], 2);
+        assert_eq!(rows[1]["num_miss_q"], 3);
+        assert_eq!(rows[1]["num_covered_contracts"], 4);
+        assert_eq!(rows[1]["num_covered_mris"], 5);
+        assert_eq!(rows[1]["success"], 1);
     }
 }
 
@@ -508,6 +505,7 @@ fn check_and_evaluate(
     project: &PocProject,
     log: &mut impl Write,
     config: &Config,
+    on_compiled: impl FnOnce(),
 ) -> io::Result<EvalResult> {
     let project_path = &project.option().project_path;
 
@@ -522,7 +520,8 @@ fn check_and_evaluate(
         rap_info!("`cargo check` success");
     }
 
-    // if this is dryrun, skip evaluataion
+    // A timeout or an error when running Miri does not invalidate compilation.
+    on_compiled();
     if config.mode.is_dryrun() {
         return Ok(EvalResult::Success);
     }
